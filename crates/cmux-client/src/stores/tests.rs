@@ -846,6 +846,81 @@ async fn a_text_typed_after_a_key_goes_out_after_the_key() {
     within("the text", text).await.unwrap().unwrap();
 }
 
+fn refuse(rpc: &RpcClient, request: &RpcRequest) {
+    rpc.handle_incoming(
+        &json!({"id": request.id, "ok": false, "error": {"code": "denied", "message": "no"}})
+            .to_string(),
+    );
+}
+
+/// Swift bug fixed: `sendOK` is two sends, so a key typed while the `OK` text is out can
+/// reach the relay between the text and its Enter. Here OK is one send: Enter (with its
+/// focus) goes after the text reply, and a later key waits until Enter has started.
+#[tokio::test]
+async fn ok_sends_enter_after_its_text_and_before_a_later_key() {
+    let (store, rpc, mut sent) = store_on_client();
+    let ok = store.send_ok("w1", "s1");
+    let tab = store.send_key("w1", "s1", &Key::Tab);
+    assert_eq!(
+        rpc.pending_count(),
+        1,
+        "only the text goes out before its reply"
+    );
+    let (ok, tab) = (tokio::spawn(ok), tokio::spawn(tab));
+    let text = next_request(&mut sent).await;
+    assert_eq!(text.method, "surface.send_text");
+    assert_eq!(text.params["text"], json!("OK"));
+    answer(&rpc, &text);
+    let requests = next_requests(&mut sent, 4).await;
+    assert_eq!(
+        methods_and_keys(&requests),
+        [
+            ("surface.focus".to_owned(), Value::Null),
+            ("surface.send_key".to_owned(), json!("enter")),
+            ("surface.focus".to_owned(), Value::Null),
+            ("surface.send_key".to_owned(), json!("tab")),
+        ]
+    );
+    answer(&rpc, &requests[0]);
+    answer(&rpc, &requests[1]);
+    within("OK", ok).await.unwrap().unwrap();
+    assert_eq!(
+        store.snapshot().input_status,
+        InputStatus::Sent("Sent enter".into())
+    );
+    answer(&rpc, &requests[2]);
+    answer(&rpc, &requests[3]);
+    within("tab", tab).await.unwrap().unwrap();
+}
+
+/// `sendOK` stops at the first failure: a refused text sends no Enter. A key typed after it
+/// still goes out.
+#[tokio::test]
+async fn a_refused_ok_text_sends_no_enter_and_a_later_key_still_goes() {
+    let (store, rpc, mut sent) = store_on_client();
+    let ok = tokio::spawn(store.send_ok("w1", "s1"));
+    let tab = tokio::spawn(store.send_key("w1", "s1", &Key::Tab));
+    let text = next_request(&mut sent).await;
+    refuse(&rpc, &text);
+    assert!(within("OK", ok).await.unwrap().is_err());
+    assert!(matches!(
+        store.snapshot().input_status,
+        InputStatus::Failed(_)
+    ));
+    let requests = next_requests(&mut sent, 2).await;
+    assert_eq!(
+        methods_and_keys(&requests),
+        [
+            ("surface.focus".to_owned(), Value::Null),
+            ("surface.send_key".to_owned(), json!("tab")),
+        ]
+    );
+    answer(&rpc, &requests[0]);
+    answer(&rpc, &requests[1]);
+    within("tab", tab).await.unwrap().unwrap();
+    assert!(sent.try_recv().is_err(), "no Enter went out");
+}
+
 /// Swift switches the identity before its first `await`, so the old surface's rows never
 /// show under the new selection.
 #[tokio::test]

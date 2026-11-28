@@ -664,21 +664,55 @@ impl SurfaceStore {
         if single_line.is_empty() {
             return self.send_key(workspace_id, surface_id, &Key::Enter);
         }
+        let success = format!("Sent {single_line}");
+        self.text_then_enter(workspace_id, surface_id, &single_line, false, success)
+    }
+
+    /// `sendOK` (`WorkspaceView.swift:743-754`): the text `OK`, then Enter once the text is
+    /// accepted; a refused text sends no Enter. Swift bug fixed: Swift's two sends let a key
+    /// typed while the text is out reach the relay between the text and its Enter. Here it is
+    /// one send, so a later send waits until the Enter has started. The status ends as
+    /// Swift's second send does: `Sent enter`, or the first failure.
+    ///
+    /// # Errors
+    ///
+    /// The future returns the first failing call's error, after setting the failed status.
+    pub fn send_ok(
+        &self,
+        workspace_id: &str,
+        surface_id: &str,
+    ) -> BoxFuture<'static, Result<(), RpcCallError>> {
+        let success = format!("Sent {}", Key::Enter.encode());
+        self.text_then_enter(workspace_id, surface_id, "OK", true, success)
+    }
+
+    /// One send of `text`, then Enter once the text is accepted, with the key's
+    /// `surface.focus` when `focus` (Swift's `sendKey`). Later sends wait until the Enter has
+    /// started, or the send has ended.
+    fn text_then_enter(
+        &self,
+        workspace_id: &str,
+        surface_id: &str,
+        text: &str,
+        focus: bool,
+        success: String,
+    ) -> BoxFuture<'static, Result<(), RpcCallError>> {
         let text_params =
-            json!({"workspace_id": workspace_id, "surface_id": surface_id, "text": single_line});
+            json!({"workspace_id": workspace_id, "surface_id": surface_id, "text": text});
+        let focus = focus.then(|| json!({"workspace_id": workspace_id, "surface_id": surface_id}));
         let key_params = json!({"workspace_id": workspace_id, "surface_id": surface_id, "key": Key::Enter.encode()});
         let mut turn = self.begin_input();
         let text = turn.request(None, "surface.send_text", text_params, false);
         Box::pin(async move {
             let result = match text.await.and_then(require_ok) {
                 Ok(_) => turn
-                    .request(None, "surface.send_key", key_params, true)
+                    .request(focus, "surface.send_key", key_params, true)
                     .await
                     .and_then(require_ok)
                     .map(drop),
                 Err(error) => Err(error),
             };
-            turn.end(format!("Sent {single_line}"), result)
+            turn.end(success, result)
         })
     }
 
@@ -750,8 +784,9 @@ enum First {
 /// reaches them, so a text typed after a key can reach the relay while the key waits for its
 /// focus reply, and lands first. A send's input requests (`surface.send_text`, and
 /// `surface.send_key` with its `surface.focus`) start only after the previous send's last
-/// one has, so input reaches the relay in the order it was typed. Only a submit's Enter
-/// waits for a reply, its own text's, and later sends wait until that Enter has started.
+/// one has, so input reaches the relay in the order it was typed. Only a submit's or OK's
+/// Enter waits for a reply, its own text's, and later sends wait until that Enter has
+/// started.
 ///
 /// It also ends the status (Linux addition): Swift's `catch` always ends on `.failed`, and a
 /// send that stops before it ends, by panicking or at shutdown, says [`SEND_STOPPED`]

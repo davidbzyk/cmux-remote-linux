@@ -22,7 +22,6 @@ use cmux_client::app::{AppController, AppDeps};
 use cmux_client::config::{AppConfig, AppOptions, ConfigError, DEFAULT_PORT};
 use cmux_client::credentials::{CredentialBackend, CredentialError, CredentialStatus};
 use cmux_client::stores::{ConnectionState, SurfaceStore};
-use cmux_proto::Key;
 use eframe::egui::{self, Ui};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -618,21 +617,13 @@ impl Wiring {
                 let send = stores.surface.send_key(&workspace_id, &surface_id, &key);
                 self.active_call(shell, ActiveJob::Input, input(send));
             }
-            // `sendOK`: the text, then Enter, stopping at the first failure.
+            // `sendOK`: the text, then Enter, stopping at the first failure, as one send.
             UiAction::SendOk {
                 workspace_id,
                 surface_id,
             } => {
-                let surface = stores.surface;
-                let text = surface.send_text(&workspace_id, &surface_id, "OK");
-                self.active_call(shell, ActiveJob::Input, async move {
-                    text.await.map_err(|error| error.to_string())?;
-                    surface
-                        .send_key(&workspace_id, &surface_id, &Key::Enter)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    Ok(None)
-                });
+                let send = stores.surface.send_ok(&workspace_id, &surface_id);
+                self.active_call(shell, ActiveJob::Input, input(send));
             }
             UiAction::SubmitCommand {
                 workspace_id,

@@ -34,8 +34,9 @@
       (`subscribeAndPinToBottom`'s scroll request);
     - `UnsubscribeSurface`: `unsubscribe`, then `unsubscribe_finished`;
     - `RefreshSurfaces`: `WorkspaceStore::refresh_surfaces`, then `surfaces_refreshed`;
-    - `SendText`, `SendKey`, `SendOk`: `send_text`, `send_key`, or `send_text("OK")` then
-      `send_key(enter)`, then `input_finished`;
+    - `SendText`, `SendKey`, `SendOk`: `send_text`, `send_key`, or `send_ok` (new: the text
+      `OK`, then Enter with its focus once the text is accepted, as one send), then
+      `input_finished`;
     - `SubmitCommand`: `submit_command`, then `submit_finished`;
     - `CreateSurface`: `create_surface`, then `surface_created`, which selects the workspace
       in the store (`workspaceStore.selectedId = workspace.id`, no mark-seen) through the
@@ -50,21 +51,23 @@
   - The ACTIVE calls follow Swift's concurrency. In Swift each call is its own main-actor
     task: the part before its first `await` runs in the order the view made the calls, and
     the replies are awaited side by side. The surface store's `subscribe`, `unsubscribe`,
-    `send_text`, `send_key` and `submit_command` do that part when the wiring calls them, on
+    `send_text`, `send_key`, `send_ok` and `submit_command` do that part when the wiring calls them, on
     the UI thread: `subscribe` switches the selection and blanks the old rows
     (`SurfaceStore.swift:30-33`), a send says Sending, and each starts its first request.
     They return the rest as a future, which runs on its own task, watched with
     `Faults::watch`. A key's `surface.focus` and `surface.send_key` are queued together:
     the relay runs one connection's actions in strict FIFO order, each to completion
     (`Sources/RelayServer/WSActionQueue.swift:3`), so focus lands first as Swift's `await`
-    has it, and Swift ignores the focus result. Only a submit's Enter waits for a reply,
-    its own text's, and it holds later sends until it has started.
+    has it, and Swift ignores the focus result. Only a submit's or OK's Enter waits for a
+    reply, its own text's, and it holds later sends until it has started.
   - Requests reach the relay in the order they were started: `RpcClient::start` (new, with
     tests) queues a request when the call is made, and the queue is written in order.
     Racing subscribes are settled by the store, where the newest selection wins. The workspace
     store's calls and the battery refresh run on their own tasks too.
   - Linux fix: a send's input requests (`surface.send_text`, and `surface.send_key` with its
-    `surface.focus`) start only after the previous send's last one has. In Swift a text typed after a key can reach the
+    `surface.focus`) start only after the previous send's last one has. Swift bug fixed: OK
+    is one send, so a key typed while its text is out lands after its Enter, as for a
+    submit. In Swift a text typed after a key can reach the
     relay while the key waits for its focus reply, and land first.
   - A call that panics raises the internal-error banner and ends that call alone. Its
     result is the banner's message ("internal error: <what> stopped unexpectedly. Restart

@@ -1127,6 +1127,54 @@ fn the_ok_key_sends_ok_then_enter_and_stops_at_a_failure() {
     assert_eq!(wired.relay.methods()[before..], ["surface.send_text"]);
 }
 
+/// Swift bug fixed: a key typed while OK's text is out lands after OK's Enter, not between
+/// the text and the Enter. After a refused text, no Enter goes out and the key still does.
+#[test]
+fn a_key_typed_during_ok_lands_after_its_enter() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let text = wired.relay.hold_next("surface.send_text");
+    let before = wired.relay.methods().len();
+    wired.tap_id("send OK and enter");
+    wired.wait_until("the held OK text", |_| text.started());
+    wired.tap_id("tab");
+    text.release();
+    wired.wait_until("OK and the key to report", |w| {
+        text.finished() && w.app().pending_actions() == 0 && w.status() == "Sent tab"
+    });
+    assert_eq!(
+        wired.relay.methods()[before..],
+        [
+            "surface.send_text",
+            "surface.focus",
+            "surface.send_key",
+            "surface.focus",
+            "surface.send_key"
+        ]
+    );
+    let keys = wired.relay.params_of("surface.send_key");
+    assert_eq!(keys[keys.len() - 2]["key"], "enter");
+    assert_eq!(keys[keys.len() - 1]["key"], "tab");
+
+    wired
+        .relay
+        .fail("surface.send_text", "denied", "not allowed");
+    let before = wired.relay.methods().len();
+    wired.tap_id("send OK and enter");
+    wired.tap_id("tab");
+    wired.wait_until("the refused OK and the key", |w| {
+        w.app().pending_actions() == 0 && w.status() == "Sent tab"
+    });
+    assert_eq!(
+        wired.relay.methods()[before..],
+        ["surface.send_text", "surface.focus", "surface.send_key"]
+    );
+    assert_eq!(
+        wired.relay.params_of("surface.send_key").last().unwrap()["key"],
+        "tab"
+    );
+}
+
 /// Swift starts each key as its own task, and the main actor sends the requests in order
 /// without waiting for replies: a second key reaches the relay while the first one's reply
 /// is still out, and after it.
