@@ -1,19 +1,22 @@
 //! Headless UI tests for ACTIVE, ported from `WorkspaceAccessoryLayoutUITests`,
-//! `TerminalSelectionUITests`, and the ACTIVE parts of `SmokeUITests`. They drive the demo
-//! app without a window or GPU. Swift's fake relay becomes the demo dispatch in
-//! `sample.rs`, which answers each send with the same `Sent …` line.
+//! `TerminalSelectionUITests`, and the ACTIVE parts of `SmokeUITests`, without a window or
+//! GPU. Tests that need the sends answered run the wired app in demo mode, where
+//! cmux-client's demo dispatch answers each send and the store reports the same `Sent …`
+//! line, as Swift's UI tests run on its demo dispatch. Tests that only check the actions a
+//! view queues run the plain shell, which runs nothing.
 
 use cmux_remote::app::CmuxApp;
 use cmux_remote::cli::Options;
 use cmux_remote::theme;
 use cmux_remote::view_model::UiAction;
+use cmux_remote::wiring::WiredApp;
 use eframe::egui::{
     self, Color32, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand,
     PointerButton, Pos2, Rect, Shape, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
 };
 use eframe::epaint::ColorMode;
-use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::{Harness, HarnessBuilder};
 
 mod support;
 
@@ -26,7 +29,35 @@ fn options() -> Options {
     Options { skip_splash: true }
 }
 
-fn harness(app: CmuxApp, size: [f32; 2]) -> Harness<'static, CmuxApp> {
+/// What a test drives: the plain shell, which only queues actions, or the wired demo app,
+/// which runs them.
+trait App: 'static {
+    fn shell(&self) -> &CmuxApp;
+    /// Whether every store call has reported. The plain shell makes none.
+    fn idle(&self) -> bool;
+}
+
+impl App for CmuxApp {
+    fn shell(&self) -> &CmuxApp {
+        self
+    }
+
+    fn idle(&self) -> bool {
+        true
+    }
+}
+
+impl App for WiredApp {
+    fn shell(&self) -> &CmuxApp {
+        WiredApp::shell(self)
+    }
+
+    fn idle(&self) -> bool {
+        self.pending_actions() == 0
+    }
+}
+
+fn builder<S>(size: [f32; 2]) -> HarnessBuilder<S> {
     Harness::builder()
         .with_size(size)
         // A quarter second per frame: the long press, paste wait, and zoom tests count on it.
@@ -35,70 +66,94 @@ fn harness(app: CmuxApp, size: [f32; 2]) -> Harness<'static, CmuxApp> {
         // Demo rows hold box-drawing and Hangul text; the app draws those with system fonts.
         .allow_missing_glyphs()
         .with_context_setup(theme::install)
-        .build_eframe(move |_| app)
 }
 
-/// The demo, applying actions locally, showing ACTIVE for `workspace`.
-fn open(workspace: &str, size: [f32; 2]) -> Harness<'static, CmuxApp> {
-    let mut harness = harness(CmuxApp::new(support::demo(), &options()), size);
+/// The plain shell on the fixed demo view model.
+fn plain(size: [f32; 2]) -> Harness<'static, CmuxApp> {
+    let app = CmuxApp::new(support::demo(), &options());
+    builder(size).build_eframe(move |_| app)
+}
+
+/// Runs frames until the UI is at rest and every store call the frames queued has
+/// reported.
+fn settle<S: App>(harness: &mut Harness<'_, S>) {
     harness.run();
+    if !harness.state().idle() {
+        support::wait_until(harness, "the store calls", |h| h.state().idle());
+        harness.run();
+    }
+}
+
+/// The demo app showing ACTIVE for `workspace`, once its first surface is painted and the
+/// battery is in.
+fn open(workspace: &str, size: [f32; 2]) -> Harness<'static, WiredApp> {
+    let launch = support::demo_launch();
+    let mut harness =
+        builder(size).build_eframe(move |cc| WiredApp::new(&cc.egui_ctx, &options(), launch));
+    support::wait_until(&mut harness, "the demo workspaces", |h| {
+        h.query_by_label(workspace).is_some()
+    });
     harness.get_by_label(workspace).click();
-    harness.run();
+    support::wait_until(&mut harness, "the first surface", |h| {
+        let active = &h.state().shell().vm.active;
+        active.surface.rev > 0 && active.battery.percent.is_some() && h.state().idle()
+    });
+    settle(&mut harness);
     harness
 }
 
 /// The node with an iOS accessibility identifier.
-fn by_id<'h>(harness: &'h Harness<'_, CmuxApp>, id: &'h str) -> egui_kittest::Node<'h> {
+fn by_id<'h, S: App>(harness: &'h Harness<'_, S>, id: &'h str) -> egui_kittest::Node<'h> {
     harness.get_by(move |node| node.author_id() == Some(id))
 }
 
-fn has_id(harness: &Harness<'_, CmuxApp>, id: &str) -> bool {
+fn has_id<S: App>(harness: &Harness<'_, S>, id: &str) -> bool {
     harness
         .query_all_by(|node| node.author_id() == Some(id))
         .next()
         .is_some()
 }
 
-fn count_id(harness: &Harness<'_, CmuxApp>, id: &str) -> usize {
+fn count_id<S: App>(harness: &Harness<'_, S>, id: &str) -> usize {
     harness
         .query_all_by(|node| node.author_id() == Some(id))
         .count()
 }
 
-fn rect(harness: &Harness<'_, CmuxApp>, id: &str) -> Rect {
+fn rect<S: App>(harness: &Harness<'_, S>, id: &str) -> Rect {
     by_id(harness, id).rect()
 }
 
-fn tap(harness: &mut Harness<'_, CmuxApp>, id: &str) {
+fn tap<S: App>(harness: &mut Harness<'_, S>, id: &str) {
     by_id(harness, id).click();
-    harness.run();
+    settle(harness);
 }
 
 /// `app.staticTexts["InputStatusMessage"].label`. egui carries a label's text as the
 /// AccessKit value.
-fn status(harness: &Harness<'_, CmuxApp>) -> String {
+fn status<S: App>(harness: &Harness<'_, S>) -> String {
     value(harness, "InputStatusMessage")
 }
 
-fn focused(harness: &Harness<'_, CmuxApp>, id: &str) -> bool {
+fn focused<S: App>(harness: &Harness<'_, S>, id: &str) -> bool {
     by_id(harness, id).accesskit_node().is_focused()
 }
 
-fn value(harness: &Harness<'_, CmuxApp>, id: &str) -> String {
+fn value<S: App>(harness: &Harness<'_, S>, id: &str) -> String {
     by_id(harness, id).value().unwrap_or_default()
 }
 
-fn type_command(harness: &mut Harness<'_, CmuxApp>, text: &str) {
+fn type_command<S: App>(harness: &mut Harness<'_, S>, text: &str) {
     tap(harness, "CommandComposerField");
     harness.event(Event::Text(text.to_owned()));
-    harness.run();
+    settle(harness);
 }
 
 // MARK: WorkspaceAccessoryLayoutUITests
 
 /// `assertOptionUpRow`: one Option-Up key, on the space key's row and after it, inside the
 /// panel, at least 44 by 34.
-fn assert_option_up_row(harness: &Harness<'_, CmuxApp>) {
+fn assert_option_up_row<S: App>(harness: &Harness<'_, S>) {
     assert_eq!(count_id(harness, "OptionUpShortcutButton"), 1);
     let shortcut = rect(harness, "OptionUpShortcutButton");
     assert!(shortcut.width() >= 44.0, "{shortcut:?}");
@@ -114,7 +169,7 @@ fn assert_option_up_row(harness: &Harness<'_, CmuxApp>) {
 }
 
 /// `assertOptionDownRow`.
-fn assert_option_down_row(harness: &Harness<'_, CmuxApp>) {
+fn assert_option_down_row<S: App>(harness: &Harness<'_, S>) {
     assert_eq!(count_id(harness, "OptionDownShortcutButton"), 1);
     let shortcut = rect(harness, "OptionDownShortcutButton");
     assert!(shortcut.width() >= 44.0, "{shortcut:?}");
@@ -185,7 +240,7 @@ fn scroll_to_bottom_stays_between_file_attachment_and_submit() {
 }
 
 /// The fills of the rectangles that cover all of `rect`.
-fn painted_under(harness: &Harness<'_, CmuxApp>, rect: Rect) -> Vec<Color32> {
+fn painted_under<S: App>(harness: &Harness<'_, S>, rect: Rect) -> Vec<Color32> {
     fn walk(shape: &Shape, rect: Rect, out: &mut Vec<Color32>) {
         match shape {
             Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, rect, out)),
@@ -201,7 +256,7 @@ fn painted_under(harness: &Harness<'_, CmuxApp>, rect: Rect) -> Vec<Color32> {
 }
 
 /// Every color painted by a shape that lies inside `rect`, from the shapes' fills and strokes.
-fn colors_in(harness: &Harness<'_, CmuxApp>, rect: Rect) -> Vec<Color32> {
+fn colors_in<S: App>(harness: &Harness<'_, S>, rect: Rect) -> Vec<Color32> {
     fn walk(shape: &Shape, rect: Rect, out: &mut Vec<Color32>) {
         match shape {
             Shape::Vec(shapes) => {
@@ -319,7 +374,7 @@ fn the_ipad_landscape_deck_leaves_the_terminal_most_of_the_height() {
 
     type_command(&mut harness, "pwd");
     harness.key_press(Key::Enter);
-    harness.run();
+    settle(&mut harness);
     assert!(
         status(&harness).contains("Sent pwd"),
         "{}",
@@ -386,16 +441,16 @@ fn enter_submits_and_shift_enter_adds_a_line() {
     let mut harness = open("agent-lab", COMPACT);
     type_command(&mut harness, "echo one");
     harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
-    harness.run();
+    settle(&mut harness);
     harness.event(Event::Text("echo two".to_owned()));
-    harness.run();
+    settle(&mut harness);
     assert_eq!(
         value(&harness, "CommandComposerField"),
         "echo one\necho two"
     );
 
     harness.key_press(Key::Enter);
-    harness.run();
+    settle(&mut harness);
     // `submitCommand` sends one line: newlines become spaces.
     assert_eq!(status(&harness), "Sent echo one echo two");
     assert_eq!(value(&harness, "CommandComposerField"), "");
@@ -417,9 +472,9 @@ fn the_surface_chip_bar_creates_and_closes_surfaces() {
     tap(&mut harness, "NewSurfaceButton");
     assert!(harness.query_by_label("shell 2").is_some());
     harness.get_by_label("Close surface Truecolor Copy").click();
-    harness.run();
+    settle(&mut harness);
     harness.get_by_label("Close Truecolor Copy").click();
-    harness.run();
+    settle(&mut harness);
 
     assert!(harness.query_by_label("Truecolor Copy").is_none());
     assert!(harness.query_by_label("shell 2").is_some());
@@ -477,7 +532,7 @@ fn live_input_sends_characters_without_submit() {
     tap(&mut harness, "InputModeToggleButton");
     assert!(focused(&harness, "LiveInputField"));
     harness.event(Event::Text("a".to_owned()));
-    harness.run();
+    settle(&mut harness);
     assert!(value(&harness, "LiveInputField").contains('a'));
     assert!(status(&harness).contains("Sent a"), "{}", status(&harness));
 }
@@ -502,16 +557,16 @@ fn live_input_passes_physical_keys_through() {
     tap(&mut harness, "InputModeToggleButton");
 
     harness.key_press_modifiers(Modifiers::ALT, Key::ArrowUp);
-    harness.run();
+    settle(&mut harness);
     assert_eq!(status(&harness), "Sent alt+up");
 
     // egui-winit turns Ctrl+C into a copy event with no key event.
     harness.event(Event::Copy);
-    harness.run();
+    settle(&mut harness);
     assert_eq!(status(&harness), "Sent ctrl+c");
 
     harness.key_press(Key::Tab);
-    harness.run();
+    settle(&mut harness);
     assert_eq!(status(&harness), "Sent tab");
     assert!(
         focused(&harness, "LiveInputField"),
@@ -532,11 +587,11 @@ fn live_input_passes_physical_keys_through() {
     ]);
     harness.step();
     harness.event(Event::ModifiersChanged(Modifiers::NONE));
-    harness.run();
+    settle(&mut harness);
     assert_eq!(status(&harness), "Sent alt+d");
 
     harness.event(Event::Paste("ls -la".to_owned()));
-    harness.run();
+    settle(&mut harness);
     assert_eq!(status(&harness), "Sent ls -la");
 }
 
@@ -562,7 +617,7 @@ fn live_keys_are_each_sent_once() {
     ]);
     harness.step();
     harness.event(Event::ModifiersChanged(Modifiers::NONE));
-    harness.run();
+    settle(&mut harness);
     assert_eq!(
         sent(&harness.state_mut().drain_actions()),
         ["ctrl+c", "alt+d"]
@@ -585,7 +640,7 @@ fn live_input_sends_committed_hangul() {
         }),
         Event::Ime(egui::ImeEvent::Commit("한글".to_owned())),
     ]);
-    harness.run();
+    settle(&mut harness);
     assert_eq!(sent(&harness.state_mut().drain_actions()), ["text 한글"]);
 }
 
@@ -617,20 +672,20 @@ fn live_keys_the_relay_cannot_name_say_they_were_not_sent() {
     ]);
     harness.step();
     harness.event(Event::ModifiersChanged(Modifiers::NONE));
-    harness.run();
+    settle(&mut harness);
     assert_eq!(
         sent(&harness.state_mut().drain_actions()),
         ["ctrl+1", "alt+2"]
     );
 
     harness.key_press(Key::F5);
-    harness.run();
+    settle(&mut harness);
     assert!(sent(&harness.state_mut().drain_actions()).is_empty());
     assert_eq!(status(&harness), "Not sent: f5");
     assert!(focused(&harness, "LiveInputField"));
 
     harness.key_press_modifiers(Modifiers::CTRL | Modifiers::SHIFT, Key::Escape);
-    harness.run();
+    settle(&mut harness);
     assert_eq!(
         sent(&harness.state_mut().drain_actions()),
         ["ctrl+shift+esc"]
@@ -646,14 +701,14 @@ fn shift_escape_leaves_the_live_field() {
     let mut harness = open("agent-lab", COMPACT);
     tap(&mut harness, "InputModeToggleButton");
     harness.key_press(Key::Escape);
-    harness.run();
+    settle(&mut harness);
     assert_eq!(status(&harness), "Sent esc");
 
     harness.key_press_modifiers(Modifiers::SHIFT, Key::Escape);
-    harness.run();
+    settle(&mut harness);
     assert!(!focused(&harness, "LiveInputField"));
     harness.event(Event::Text("q".to_owned()));
-    harness.run();
+    settle(&mut harness);
     assert_eq!(status(&harness), "Sent esc", "nothing sent without focus");
 }
 
@@ -671,7 +726,7 @@ fn the_paste_key_puts_the_clipboard_in_the_draft() {
         .any(|viewport| viewport.commands.contains(&ViewportCommand::RequestPaste));
     assert!(asked);
     harness.event(Event::Paste("git status".to_owned()));
-    harness.run();
+    settle(&mut harness);
     assert_eq!(value(&harness, "CommandComposerField"), "git status");
     assert!(focused(&harness, "CommandComposerField"));
 }
@@ -694,29 +749,28 @@ fn sends(actions: &[UiAction]) -> Vec<&UiAction> {
 
 /// The demo showing ACTIVE for `workspace`, with actions queued instead of applied.
 fn open_queued(workspace: &str, size: [f32; 2]) -> Harness<'static, CmuxApp> {
-    let app = CmuxApp::new(support::demo(), &options());
-    let mut harness = harness(app, size);
-    harness.run();
+    let mut harness = plain(size);
+    settle(&mut harness);
     harness.get_by_label(workspace).click();
-    harness.run();
+    settle(&mut harness);
     let _ = harness.state_mut().drain_actions();
     harness
 }
 
 /// Taps the paste key and runs one frame, so the clipboard read is still open: eframe
 /// answers `RequestPaste` on the next frame or never.
-fn ask_for_paste(harness: &mut Harness<'_, CmuxApp>) {
+fn ask_for_paste<S: App>(harness: &mut Harness<'_, S>) {
     by_id(harness, "CommandPasteButton").click();
     harness.step();
 }
 
 /// Pushes a paste event into the next frame, after any events already queued.
-fn paste_next_frame(harness: &mut Harness<'_, CmuxApp>, text: &str) {
+fn paste_next_frame<S: App>(harness: &mut Harness<'_, S>, text: &str) {
     harness
         .input_mut()
         .events
         .push(Event::Paste(text.to_owned()));
-    harness.run();
+    settle(harness);
 }
 
 /// A safety guard: a paste that arrives in the frame the surface changes still answers the
@@ -788,7 +842,7 @@ fn after_the_paste_wait_a_live_paste_sends() {
 // MARK: TerminalSelectionUITests
 
 /// A point in the viewport at normalized offsets, like `coordinate(withNormalizedOffset:)`.
-fn at(harness: &Harness<'_, CmuxApp>, dx: f32, dy: f32) -> Pos2 {
+fn at<S: App>(harness: &Harness<'_, S>, dx: f32, dy: f32) -> Pos2 {
     let viewport = rect(harness, "TerminalViewport");
     pos2(
         viewport.left() + viewport.width() * dx,
@@ -796,7 +850,7 @@ fn at(harness: &Harness<'_, CmuxApp>, dx: f32, dy: f32) -> Pos2 {
     )
 }
 
-fn pointer(harness: &mut Harness<'_, CmuxApp>, pos: Pos2, pressed: bool) {
+fn pointer<S: App>(harness: &mut Harness<'_, S>, pos: Pos2, pressed: bool) {
     harness.event(Event::PointerMoved(pos));
     harness.event(Event::PointerButton {
         pos,
@@ -808,7 +862,7 @@ fn pointer(harness: &mut Harness<'_, CmuxApp>, pos: Pos2, pressed: bool) {
 }
 
 /// `press(forDuration:thenDragTo:)`. The harness steps a quarter second per frame.
-fn press_and_drag(harness: &mut Harness<'_, CmuxApp>, from: Pos2, held: f32, to: Pos2) {
+fn press_and_drag<S: App>(harness: &mut Harness<'_, S>, from: Pos2, held: f32, to: Pos2) {
     pointer(harness, from, true);
     let mut waited = 0.0;
     while waited < held {
@@ -822,7 +876,7 @@ fn press_and_drag(harness: &mut Harness<'_, CmuxApp>, from: Pos2, held: f32, to:
         harness.step();
     }
     pointer(harness, to, false);
-    harness.run();
+    settle(harness);
 }
 
 #[test]
@@ -837,7 +891,7 @@ fn a_long_press_drag_shows_the_copy_control() {
 
 /// Scrolls the terminal with the wheel or a trackpad. egui scrolls by dragging only on a
 /// touch screen, so the desktop form of Swift's short swipe is a scroll.
-fn scroll(harness: &mut Harness<'_, CmuxApp>, at: Pos2, delta: Vec2) {
+fn scroll<S: App>(harness: &mut Harness<'_, S>, at: Pos2, delta: Vec2) {
     harness.event(Event::PointerMoved(at));
     harness.event(Event::MouseWheel {
         unit: MouseWheelUnit::Point,
@@ -846,7 +900,7 @@ fn scroll(harness: &mut Harness<'_, CmuxApp>, at: Pos2, delta: Vec2) {
         source: MouseWheelSource::Unknown,
         modifiers: Modifiers::NONE,
     });
-    harness.run();
+    settle(harness);
 }
 
 #[test]
@@ -904,9 +958,10 @@ const FIXTURE_COPY_TEXT: &str = "COPY A  \n한글界\nCOPY B  ";
 
 /// The center of a cell, like `renderedFixtureGeometry(in:).coordinate(in:row:column:)`: the
 /// canvas origin plus the left and top insets, at the terminal's font size.
-fn cell(harness: &Harness<'_, CmuxApp>, row: usize, column: usize) -> Pos2 {
+fn cell<S: App>(harness: &Harness<'_, S>, row: usize, column: usize) -> Pos2 {
     let size = harness
         .state()
+        .shell()
         .active_ui()
         .terminal()
         .map_or(8.0, |terminal| terminal.font_size());
@@ -935,7 +990,7 @@ fn cell(harness: &Harness<'_, CmuxApp>, row: usize, column: usize) -> Pos2 {
 }
 
 /// Taps the copy button and returns what reached the clipboard.
-fn copy_selection(harness: &mut Harness<'_, CmuxApp>) -> String {
+fn copy_selection<S: App>(harness: &mut Harness<'_, S>) -> String {
     by_id(harness, "TerminalCopySelectionButton").click();
     harness.step();
     let copied =
@@ -948,18 +1003,18 @@ fn copy_selection(harness: &mut Harness<'_, CmuxApp>) -> String {
                 OutputCommand::CopyText(text) => Some(text.clone()),
                 _ => None,
             });
-    harness.run();
+    settle(harness);
     assert!(!has_id(harness, "TerminalCopySelectionButton"));
     copied.unwrap_or_default()
 }
 
 /// `assertCopy(_:expected:verifyExistingPasteSurface: true)`: the copy is exact, and the
 /// paste key reads it back into the composer.
-fn assert_copy(harness: &mut Harness<'_, CmuxApp>, expected: &str) {
+fn assert_copy<S: App>(harness: &mut Harness<'_, S>, expected: &str) {
     assert_eq!(copy_selection(harness), expected);
     tap(harness, "CommandPasteButton");
     harness.event(Event::Paste(expected.to_owned()));
-    harness.run();
+    settle(harness);
     assert_eq!(value(harness, "CommandComposerField"), expected);
 }
 
@@ -1002,7 +1057,7 @@ fn a_resize_keeps_selection_and_copy_working() {
     let mut harness = open("Selection Lab", COMPACT);
     let compact = rect(&harness, "TerminalViewport");
     harness.set_size(REGULAR.into());
-    harness.run();
+    settle(&mut harness);
     let regular = rect(&harness, "TerminalViewport");
     assert_ne!(regular, compact);
 
@@ -1014,7 +1069,7 @@ fn a_resize_keeps_selection_and_copy_working() {
     assert_eq!(copy_selection(&mut harness), FIXTURE_COPY_TEXT);
 
     harness.set_size(COMPACT.into());
-    harness.run();
+    settle(&mut harness);
     assert_ne!(rect(&harness, "TerminalViewport"), regular);
     assert!(!value(&harness, "TerminalViewport").is_empty());
 }
@@ -1050,7 +1105,7 @@ fn cancel_clears_the_selection_without_copying() {
         .iter()
         .any(|command| matches!(command, OutputCommand::CopyText(_)));
     assert!(!copied);
-    harness.run();
+    settle(&mut harness);
     assert!(!has_id(&harness, "TerminalCopySelectionButton"));
     assert!(!value(&harness, "TerminalViewport").is_empty());
 }
@@ -1063,16 +1118,18 @@ fn zoom_clears_the_selection() {
     assert!(has_id(&harness, "TerminalCopySelectionButton"));
     let before = harness
         .state()
+        .shell()
         .active_ui()
         .terminal()
         .map(|t| t.font_size());
 
     harness.event(Event::PointerMoved(at(&harness, 0.5, 0.5)));
     harness.event(Event::Zoom(1.35));
-    harness.run();
+    settle(&mut harness);
     assert!(!has_id(&harness, "TerminalCopySelectionButton"));
     let after = harness
         .state()
+        .shell()
         .active_ui()
         .terminal()
         .map(|t| t.font_size());
@@ -1083,11 +1140,10 @@ fn zoom_clears_the_selection() {
 
 #[test]
 fn the_battery_badge_refreshes_the_battery() {
-    let app = CmuxApp::new(support::demo(), &options());
-    let mut harness = harness(app, COMPACT);
-    harness.run();
+    let mut harness = plain(COMPACT);
+    settle(&mut harness);
     harness.get_by_label("agent-lab").click();
-    harness.run();
+    settle(&mut harness);
     let _ = harness.state_mut().drain_actions();
     tap(&mut harness, "HostBatteryBadge");
     assert_eq!(
@@ -1102,10 +1158,10 @@ fn the_battery_badge_refreshes_the_battery() {
 fn a_drawer_pick_in_another_workspace_shows_the_picked_surface() {
     let mut harness = open("agent-lab", REGULAR);
     harness.get_by_label("Surfaces").click();
-    harness.run();
+    settle(&mut harness);
     harness.get_by_label("lazygit").click();
-    harness.run();
-    let view = &harness.state().vm.active.view;
+    settle(&mut harness);
+    let view = &harness.state().shell().vm.active.view;
     assert_eq!(view.active_workspace_id.as_deref(), Some("WS-DEMO-2"));
     assert_eq!(view.active_surface_id.as_deref(), Some("SF-DEMO-2C"));
     // The chip row now shows study-bot's surfaces with lazygit selected.
