@@ -8,7 +8,8 @@
 //! demo workspaces. An unknown method, or a call missing a param the relay or cmux needs, is
 //! answered with an error, as the relay does (`invalid_params`), so a test sees a wrong call
 //! instead of a quiet success. An accepted `surface.subscribe` is followed by the demo
-//! surface's `screen.full`, as the relay starts streaming. A test can make a method fail,
+//! surface's `screen.full`, as the relay starts streaming. Each request is noted as it
+//! arrives, before any answer ([`FakeRelay::methods`]). A test can make a method fail,
 //! hold a method, one call, or the registration or the revoke until it releases it, have the
 //! relay refuse registration with `403`, refuse the revoke, or push a frame to every open
 //! socket.
@@ -44,6 +45,7 @@ pub struct Hold(Arc<HoldState>);
 struct HoldState {
     started: AtomicBool,
     released: AtomicBool,
+    finished: AtomicBool,
     notify: Notify,
 }
 
@@ -51,6 +53,16 @@ impl Hold {
     /// Whether a call has reached the hold.
     pub fn started(&self) -> bool {
         self.0.started.load(Ordering::SeqCst)
+    }
+
+    /// Whether a held call has been answered: its reply, and for an RPC whatever the relay
+    /// sends right after it, is on its way to the app.
+    pub fn finished(&self) -> bool {
+        self.0.finished.load(Ordering::SeqCst)
+    }
+
+    fn finish(&self) {
+        self.0.finished.store(true, Ordering::SeqCst);
     }
 
     /// Lets every held call, and every later one, go on.
@@ -90,7 +102,8 @@ struct Relay {
     failures: Mutex<HashMap<String, (String, String)>>,
     holds: Mutex<HashMap<String, Hold>>,
     next_holds: Mutex<HashMap<String, VecDeque<Hold>>>,
-    methods: Mutex<Vec<String>>,
+    /// Every RPC request as it arrived: its method and params.
+    calls: Mutex<Vec<(String, Value)>>,
     requests: Mutex<Vec<String>>,
     /// The inbound side of every socket opened so far.
     sockets: Mutex<Vec<mpsc::UnboundedSender<String>>>,
@@ -185,9 +198,21 @@ impl FakeRelay {
         lock(&self.inner.sockets).retain(|socket| socket.send(text.clone()).is_ok());
     }
 
-    /// The RPC methods received so far, in order.
+    /// The RPC methods received so far, in the order they arrived, held or answered or not.
     pub fn methods(&self) -> Vec<String> {
-        lock(&self.inner.methods).clone()
+        lock(&self.inner.calls)
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect()
+    }
+
+    /// The params of every `method` call received so far, in the order they arrived.
+    pub fn params_of(&self, method: &str) -> Vec<Value> {
+        lock(&self.inner.calls)
+            .iter()
+            .filter(|(name, _)| name == method)
+            .map(|(_, params)| params.clone())
+            .collect()
     }
 
     /// The HTTP requests received so far, as `METHOD /path`.
@@ -209,6 +234,7 @@ impl HttpClient for FakeRelay {
                     let hold = lock(&self.inner.registration_hold).clone();
                     if let Some(hold) = hold {
                         hold.wait().await;
+                        hold.finish();
                     }
                     if self.inner.deny_registration.load(Ordering::SeqCst) {
                         HttpResponse::new(403, "")
@@ -226,6 +252,7 @@ impl HttpClient for FakeRelay {
                     let hold = lock(&self.inner.revoke_hold).clone();
                     if let Some(hold) = hold {
                         hold.wait().await;
+                        hold.finish();
                     }
                     if self.inner.refuse_revoke.load(Ordering::SeqCst) {
                         HttpResponse::new(500, "")
@@ -254,6 +281,7 @@ impl WsConnectionFactory for FakeRelay {
         let connection: Arc<dyn WsConnection> = Arc::new(MemoryConnection {
             relay: self.inner.clone(),
             on_open,
+            replies: Arc::new(Mutex::new(())),
             incoming_tx,
             incoming_rx: tokio::sync::Mutex::new(incoming_rx),
             cancel: CancelToken::new(),
@@ -266,6 +294,9 @@ impl WsConnectionFactory for FakeRelay {
 struct MemoryConnection {
     relay: Arc<Relay>,
     on_open: OpenCallback,
+    /// Held while a reply, and what follows it, goes to the app, so no other reply lands
+    /// between a subscribe's reply and its screen.
+    replies: Arc<Mutex<()>>,
     incoming_tx: mpsc::UnboundedSender<String>,
     incoming_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
     cancel: CancelToken,
@@ -289,24 +320,26 @@ impl WsConnection for MemoryConnection {
             let Some((id, method, params)) = request(&text) else {
                 return Ok(());
             };
+            lock(&self.relay.calls).push((method.clone(), params.clone()));
             let relay = self.relay.clone();
+            let replies = self.replies.clone();
             let incoming = self.incoming_tx.clone();
             tokio::spawn(async move {
-                let reply = relay.answer(&id, &method, params.clone()).await;
+                let (reply, holds) = relay.answer(&id, &method, params.clone()).await;
                 // A relay streams only a surface it subscribed.
                 let accepted = serde_json::from_str::<Value>(&reply)
                     .is_ok_and(|reply| reply.get("ok") == Some(&Value::Bool(true)));
+                let screen = (method == "surface.subscribe" && accepted)
+                    .then(|| params.get("surface_id").and_then(Value::as_str))
+                    .flatten()
+                    .and_then(demo::screen_full)
+                    .and_then(|frame| serde_json::to_string(&PushFrame::ScreenFull(frame)).ok());
+                let _replying = lock(&replies);
                 let _ = incoming.send(reply);
-                if method == "surface.subscribe"
-                    && accepted
-                    && let Some(frame) = params
-                        .get("surface_id")
-                        .and_then(Value::as_str)
-                        .and_then(demo::screen_full)
-                    && let Ok(text) = serde_json::to_string(&PushFrame::ScreenFull(frame))
-                {
-                    let _ = incoming.send(text);
+                if let Some(screen) = screen {
+                    let _ = incoming.send(screen);
                 }
+                holds.iter().for_each(Hold::finish);
             });
             Ok(())
         })
@@ -342,18 +375,25 @@ fn request(text: &str) -> Option<(String, String, Value)> {
 }
 
 impl Relay {
-    async fn answer(&self, id: &str, method: &str, params: Value) -> String {
-        lock(&self.methods).push(method.to_owned());
+    /// The reply to a request, and the holds it waited on.
+    async fn answer(&self, id: &str, method: &str, params: Value) -> (String, Vec<Hold>) {
+        let mut holds = Vec::new();
         let next = lock(&self.next_holds)
             .get_mut(method)
             .and_then(VecDeque::pop_front);
         if let Some(hold) = next {
             hold.wait().await;
+            holds.push(hold);
         }
         let hold = lock(&self.holds).get(method).cloned();
         if let Some(hold) = hold {
             hold.wait().await;
+            holds.push(hold);
         }
+        (self.reply(id, method, params).await, holds)
+    }
+
+    async fn reply(&self, id: &str, method: &str, params: Value) -> String {
         let failure = lock(&self.failures).get(method).cloned();
         if let Some((code, message)) = failure {
             return error_reply(id, &code, &message);
@@ -554,7 +594,7 @@ mod tests {
         let answer = |method: &'static str, params: Value| {
             let relay = relay.clone();
             async move {
-                let text = relay.inner.answer("7", method, params).await;
+                let text = relay.inner.reply("7", method, params).await;
                 serde_json::from_str::<Value>(&text).unwrap()
             }
         };
@@ -612,25 +652,72 @@ mod tests {
     }
 
     /// The texts a socket receives for one `surface.subscribe`, up to a pause.
-    async fn subscribe_traffic(relay: &FakeRelay) -> Vec<String> {
+    /// A socket to `relay`, with callbacks that do nothing.
+    async fn socket(relay: &FakeRelay) -> Arc<dyn WsConnection> {
         let on_open: OpenCallback = Arc::new(|| Box::pin(async {}));
         let on_close: CloseCallback = Arc::new(|_| Box::pin(async {}));
-        let socket = relay
+        relay
             .make_connection("ws://test", &[], &[], on_open, on_close)
-            .await;
-        let request = json!({
-            "id": "r1",
-            "method": "surface.subscribe",
-            "params": {"workspace_id": "WS-DEMO-1", "surface_id": "SF-DEMO-1A"},
-        });
+            .await
+    }
+
+    async fn send(socket: &Arc<dyn WsConnection>, id: &str, method: &str, params: Value) {
+        let request = json!({"id": id, "method": method, "params": params});
         socket.send(request.to_string()).await.unwrap();
-        let mut texts = Vec::new();
-        while let Ok(Ok(Some(text))) =
-            tokio::time::timeout(Duration::from_millis(300), socket.receive_text()).await
-        {
+    }
+
+    async fn receive(socket: &Arc<dyn WsConnection>) -> String {
+        within("a text", socket.receive_text())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The texts a socket receives for one `surface.subscribe`: its reply, then whatever
+    /// comes before the reply to a request sent after it.
+    async fn subscribe_traffic(relay: &FakeRelay) -> Vec<String> {
+        let socket = socket(relay).await;
+        let params = json!({"workspace_id": "WS-DEMO-1", "surface_id": "SF-DEMO-1A"});
+        send(&socket, "r1", "surface.subscribe", params).await;
+        let mut texts = vec![receive(&socket).await];
+        send(&socket, "sentinel", "host.capabilities", json!({})).await;
+        loop {
+            let text = receive(&socket).await;
+            if text.contains(r#""id":"sentinel""#) {
+                return texts;
+            }
             texts.push(text);
         }
-        texts
+    }
+
+    /// The relay notes a request as it arrives, before it answers, so a held call keeps
+    /// its place among the ones after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_are_noted_in_arrival_order_before_any_answer() {
+        let relay = FakeRelay::new();
+        let focus = relay.hold("surface.focus");
+        let socket = socket(&relay).await;
+        let ids = json!({"workspace_id": "WS-DEMO-1", "surface_id": "SF-DEMO-1A"});
+        send(&socket, "r1", "surface.focus", ids.clone()).await;
+        let mut key = ids;
+        key["key"] = json!("tab");
+        send(&socket, "r2", "surface.send_key", key).await;
+        assert_eq!(relay.methods(), ["surface.focus", "surface.send_key"]);
+        assert_eq!(relay.params_of("surface.send_key")[0]["key"], "tab");
+        focus.release();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hold_is_finished_once_its_reply_is_out() {
+        let relay = FakeRelay::new();
+        let hold = relay.hold("host.battery");
+        let socket = socket(&relay).await;
+        send(&socket, "r1", "host.battery", json!({})).await;
+        eventually("the held call", || hold.started()).await;
+        assert!(!hold.finished());
+        hold.release();
+        assert!(receive(&socket).await.contains(r#""id":"r1""#));
+        eventually("the finished hold", || hold.finished()).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
