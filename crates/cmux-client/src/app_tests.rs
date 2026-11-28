@@ -658,7 +658,11 @@ async fn credential_status_reports_the_auto_store_backend_once_chosen() {
         .join(format!("cmux-app-test-{}", uuid::Uuid::new_v4().simple()))
         .join("credentials.json");
     let refuse: crate::credentials::KeyringConnector = Arc::new(|| {
-        Box::pin(async { Err(CredentialError("secret service connect: no bus".into())) })
+        Box::pin(async {
+            Err(crate::credentials::KeyringError::Failed(CredentialError(
+                "secret service connect: no bus".into(),
+            )))
+        })
     });
     let store = Arc::new(AutoStore::with_keyring("cmux-remote", &path, refuse));
     let mut deps = AppDeps::production().unwrap();

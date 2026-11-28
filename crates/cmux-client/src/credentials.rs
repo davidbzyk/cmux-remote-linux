@@ -235,7 +235,12 @@ impl CredentialStore for FileStore {
     }
 
     fn wipe(&self) -> BoxFuture<'_, Result<(), CredentialError>> {
-        let result = self.update(BTreeMap::clear);
+        // Clearing needs nothing from the old contents, so a file that no longer parses is
+        // removed too instead of blocking an unpair.
+        let result = {
+            let _guard = lock(&self.write_lock);
+            self.write_all(&BTreeMap::new())
+        };
         Box::pin(async move { result })
     }
 }
@@ -255,6 +260,15 @@ impl fmt::Debug for SecretServiceStore {
             .field("service", &self.service)
             .finish_non_exhaustive()
     }
+}
+
+/// No session bus, or a bus with no Secret Service provider on it. `ServiceUnknown` is the
+/// D-Bus specification's error name for a name nobody owns or can start.
+fn provider_is_absent(error: &secret_service::Error) -> bool {
+    matches!(error, secret_service::Error::Unavailable)
+        || error
+            .to_string()
+            .contains("org.freedesktop.DBus.Error.ServiceUnknown")
 }
 
 fn ss_error(context: &str, error: &secret_service::Error) -> CredentialError {
@@ -280,12 +294,31 @@ impl SecretServiceStore {
     ///
     /// Fails when no Secret Service provider answers in time.
     pub async fn connect(service: &str) -> Result<Self, CredentialError> {
-        let connection = within(
-            "connect",
+        Self::open(service).await.map_err(KeyringError::into_inner)
+    }
+
+    /// [`connect`](Self::connect), telling a missing provider apart from one that failed.
+    async fn open(service: &str) -> Result<Self, KeyringError> {
+        let connect = tokio::time::timeout(
+            SECRET_SERVICE_TIMEOUT,
             secret_service::SecretService::connect(secret_service::EncryptionType::Dh),
         )
-        .await?;
-        within("default collection", connection.get_default_collection()).await?;
+        .await;
+        let connection = match connect {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) if provider_is_absent(&error) => {
+                return Err(KeyringError::Absent(ss_error("connect", &error)));
+            }
+            Ok(Err(error)) => return Err(KeyringError::Failed(ss_error("connect", &error))),
+            Err(_) => {
+                return Err(KeyringError::Failed(CredentialError(
+                    "secret service connect: timed out".into(),
+                )));
+            }
+        };
+        within("default collection", connection.get_default_collection())
+            .await
+            .map_err(KeyringError::Failed)?;
         Ok(Self {
             service: service.to_owned(),
             connection,
@@ -387,25 +420,44 @@ pub struct CredentialStatus {
     pub backend: CredentialBackend,
     /// Why the file is used instead of the keyring; never contains a stored value.
     pub fallback_reason: Option<String>,
+    /// A problem that did not stop the keyring from being used, such as a file copy of the
+    /// pairing that could not be deleted after it moved into the keyring. Never contains a
+    /// stored value.
+    pub warning: Option<String>,
+}
+
+/// Why no keyring connection was made.
+#[derive(Debug, Clone)]
+pub(crate) enum KeyringError {
+    /// No Secret Service exists on this session, so it cannot hold anything to clear.
+    Absent(CredentialError),
+    /// A Secret Service exists but did not answer usefully (locked, timed out, refused).
+    Failed(CredentialError),
+}
+
+impl KeyringError {
+    fn into_inner(self) -> CredentialError {
+        match self {
+            KeyringError::Absent(error) | KeyringError::Failed(error) => error,
+        }
+    }
 }
 
 /// Connects to the keyring backend; tests swap in an in-memory one.
 pub(crate) type KeyringConnector = Arc<
-    dyn Fn() -> BoxFuture<'static, Result<Arc<dyn CredentialStore>, CredentialError>> + Send + Sync,
+    dyn Fn() -> BoxFuture<'static, Result<Arc<dyn CredentialStore>, KeyringError>> + Send + Sync,
 >;
 
 enum Chosen {
-    Keyring(Arc<dyn CredentialStore>),
-    File { store: FileStore, reason: String },
-}
-
-impl Chosen {
-    fn store(&self) -> &dyn CredentialStore {
-        match self {
-            Chosen::Keyring(store) => store.as_ref(),
-            Chosen::File { store, .. } => store,
-        }
-    }
+    Keyring {
+        store: Arc<dyn CredentialStore>,
+        warning: Option<String>,
+    },
+    File {
+        reason: String,
+        /// No Secret Service exists, so an unpair has no keyring to clear.
+        keyring_absent: bool,
+    },
 }
 
 /// Secret Service when one answers, otherwise the file store; decided on first use.
@@ -413,12 +465,17 @@ impl Chosen {
 /// Linux additions: when the keyring answers but holds no pairing while the `0600` file
 /// does (a run that fell back earlier), the pairing moves into the keyring and the file copy
 /// is deleted. When the file is used instead, [`fallback_reason`](Self::fallback_reason)
-/// says why, for Settings, and the reason is logged.
+/// says why, for Settings, and the reason is logged. Reads and writes go to the chosen
+/// backend only, but `delete` and `wipe` reach both, so an unpair also clears a pairing an
+/// earlier run left in the other one.
 pub struct AutoStore {
     service: String,
-    file: FileStore,
+    file: Arc<dyn CredentialStore>,
     connect_keyring: KeyringConnector,
     chosen: OnceCell<Chosen>,
+    /// The keyring reached after a fallback, kept so each delete does not reconnect. `None`
+    /// once it turned out that no Secret Service exists.
+    late_keyring: OnceCell<Option<Arc<dyn CredentialStore>>>,
 }
 
 impl fmt::Debug for AutoStore {
@@ -437,7 +494,7 @@ impl AutoStore {
         let connect: KeyringConnector = Arc::new(move || {
             let service = owned.clone();
             Box::pin(async move {
-                let store = SecretServiceStore::connect(&service).await?;
+                let store = SecretServiceStore::open(&service).await?;
                 Ok(Arc::new(store) as Arc<dyn CredentialStore>)
             })
         });
@@ -449,11 +506,24 @@ impl AutoStore {
         file_path: impl Into<PathBuf>,
         connect_keyring: KeyringConnector,
     ) -> Self {
+        Self::with_stores(
+            service,
+            Arc::new(FileStore::new(file_path)),
+            connect_keyring,
+        )
+    }
+
+    pub(crate) fn with_stores(
+        service: &str,
+        file: Arc<dyn CredentialStore>,
+        connect_keyring: KeyringConnector,
+    ) -> Self {
         Self {
             service: service.to_owned(),
-            file: FileStore::new(file_path),
+            file,
             connect_keyring,
             chosen: OnceCell::new(),
+            late_keyring: OnceCell::new(),
         }
     }
 
@@ -470,10 +540,7 @@ impl AutoStore {
 
     /// The backend in use, once one has been chosen.
     pub fn backend(&self) -> Option<CredentialBackend> {
-        self.chosen.get().map(|chosen| match chosen {
-            Chosen::Keyring(_) => CredentialBackend::SecretService,
-            Chosen::File { .. } => CredentialBackend::File,
-        })
+        self.chosen.get().map(Chosen::backend)
     }
 
     /// Why the file store is in use instead of the keyring, once chosen. Never contains a
@@ -485,58 +552,113 @@ impl AutoStore {
         }
     }
 
-    /// The backend and fallback reason, once a backend has been chosen.
+    /// The backend, fallback reason and any warning, once a backend has been chosen.
     pub fn status(&self) -> Option<CredentialStatus> {
+        let chosen = self.chosen.get()?;
+        let warning = match chosen {
+            Chosen::Keyring { warning, .. } => warning.clone(),
+            Chosen::File { .. } => None,
+        };
         Some(CredentialStatus {
-            backend: self.backend()?,
+            backend: chosen.backend(),
             fallback_reason: self.fallback_reason().map(str::to_owned),
+            warning,
         })
     }
 
     /// Chooses the backend if needed and returns it.
     pub async fn resolve_backend(&self) -> CredentialBackend {
-        match self.chosen().await {
-            Chosen::Keyring(_) => CredentialBackend::SecretService,
-            Chosen::File { .. } => CredentialBackend::File,
-        }
+        self.chosen().await.backend()
     }
 
     async fn chosen(&self) -> &Chosen {
         self.chosen.get_or_init(|| self.choose()).await
     }
 
+    fn store(&self, chosen: &Chosen) -> Arc<dyn CredentialStore> {
+        match chosen {
+            Chosen::Keyring { store, .. } => store.clone(),
+            Chosen::File { .. } => self.file.clone(),
+        }
+    }
+
     async fn choose(&self) -> Chosen {
-        let fall_back = |reason: String| {
+        let fall_back = |reason: String, keyring_absent: bool| {
             log::warn!("credentials: using the 0600 file: {reason}");
             Chosen::File {
-                store: self.file.clone(),
                 reason,
+                keyring_absent,
             }
         };
         let keyring = match (self.connect_keyring)().await {
             Ok(keyring) => keyring,
-            Err(error) => return fall_back(format!("the keyring is unavailable ({error})")),
+            Err(error) => {
+                let absent = matches!(error, KeyringError::Absent(_));
+                let error = error.into_inner();
+                return fall_back(format!("the keyring is unavailable ({error})"), absent);
+            }
         };
-        match migrate_file_pairing(keyring.as_ref(), &self.file).await {
-            Ok(()) => Chosen::Keyring(keyring),
-            Err(error) => fall_back(format!(
-                "the saved pairing could not move into the keyring ({error})"
-            )),
+        match migrate_file_pairing(keyring.as_ref(), self.file.as_ref()).await {
+            Ok(warning) => Chosen::Keyring {
+                store: keyring,
+                warning,
+            },
+            Err(error) => fall_back(
+                format!("the saved pairing could not move into the keyring ({error})"),
+                false,
+            ),
+        }
+    }
+
+    /// The keyring a delete or wipe must also clear: the chosen one, or after a fallback a
+    /// fresh connection, since the keyring may still hold a pairing from an earlier run.
+    /// `Ok(None)` when no Secret Service exists.
+    async fn keyring_to_clear(&self) -> Result<Option<Arc<dyn CredentialStore>>, CredentialError> {
+        match self.chosen().await {
+            Chosen::Keyring { store, .. } => Ok(Some(store.clone())),
+            Chosen::File {
+                keyring_absent: true,
+                ..
+            } => Ok(None),
+            Chosen::File { .. } => self
+                .late_keyring
+                .get_or_try_init(|| async {
+                    match (self.connect_keyring)().await {
+                        Ok(keyring) => Ok(Some(keyring)),
+                        Err(KeyringError::Absent(_)) => Ok(None),
+                        Err(KeyringError::Failed(error)) => Err(error),
+                    }
+                })
+                .await
+                .cloned(),
+        }
+    }
+}
+
+impl Chosen {
+    fn backend(&self) -> CredentialBackend {
+        match self {
+            Chosen::Keyring { .. } => CredentialBackend::SecretService,
+            Chosen::File { .. } => CredentialBackend::File,
         }
     }
 }
 
 /// Moves a pairing from the file into a keyring that holds none, then deletes the file copy.
+///
+/// An error means the bearer never reached the keyring, so the file stays the source.
+/// `Ok(Some(warning))` means the pairing is in the keyring but its file copy could not be
+/// deleted; the keyring is still the source, and the next unpair clears both.
 async fn migrate_file_pairing(
     keyring: &dyn CredentialStore,
-    file: &FileStore,
-) -> Result<(), CredentialError> {
+    file: &dyn CredentialStore,
+) -> Result<Option<String>, CredentialError> {
     if keyring.get(KEY_BEARER).await?.is_some() {
-        return Ok(());
+        return Ok(None);
     }
     // A file that cannot be read holds nothing to move; the keyring is still usable.
     let Ok(Some(bearer)) = file.get(KEY_BEARER).await else {
-        return Ok(());
+        return Ok(None);
     };
     for key in [KEY_DEVICE_ID, KEY_RELAY_HOST] {
         if let Some(value) = file.get(key).await? {
@@ -544,14 +666,37 @@ async fn migrate_file_pairing(
         }
     }
     keyring.set(KEY_BEARER, &bearer).await?;
-    file.wipe().await?;
+    if let Err(error) = file.wipe().await {
+        let warning = format!(
+            "the saved pairing moved into the keyring, but its file copy could not be deleted ({})",
+            error.0
+        );
+        log::warn!("credentials: {warning}");
+        return Ok(Some(warning));
+    }
     log::info!("credentials: moved the saved pairing from the file into the keyring");
-    Ok(())
+    Ok(None)
+}
+
+/// Joins the outcome of one change made to both backends, naming each that failed.
+fn both(
+    keyring: Result<(), CredentialError>,
+    file: Result<(), CredentialError>,
+) -> Result<(), CredentialError> {
+    let failures: Vec<String> = [("keyring", keyring), ("file", file)]
+        .into_iter()
+        .filter_map(|(backend, result)| result.err().map(|error| format!("{backend}: {}", error.0)))
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(CredentialError(failures.join("; ")))
+    }
 }
 
 impl CredentialStore for AutoStore {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>, CredentialError>> {
-        Box::pin(async move { self.chosen().await.store().get(key).await })
+        Box::pin(async move { self.store(self.chosen().await).get(key).await })
     }
 
     fn set<'a>(
@@ -559,15 +704,29 @@ impl CredentialStore for AutoStore {
         key: &'a str,
         value: &'a str,
     ) -> BoxFuture<'a, Result<(), CredentialError>> {
-        Box::pin(async move { self.chosen().await.store().set(key, value).await })
+        Box::pin(async move { self.store(self.chosen().await).set(key, value).await })
     }
 
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), CredentialError>> {
-        Box::pin(async move { self.chosen().await.store().delete(key).await })
+        Box::pin(async move {
+            let keyring = match self.keyring_to_clear().await {
+                Ok(Some(keyring)) => keyring.delete(key).await,
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            both(keyring, self.file.delete(key).await)
+        })
     }
 
     fn wipe(&self) -> BoxFuture<'_, Result<(), CredentialError>> {
-        Box::pin(async move { self.chosen().await.store().wipe().await })
+        Box::pin(async move {
+            let keyring = match self.keyring_to_clear().await {
+                Ok(Some(keyring)) => keyring.wipe().await,
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            both(keyring, self.file.wipe().await)
+        })
     }
 }
 
@@ -680,6 +839,7 @@ mod tests {
             Some(CredentialStatus {
                 backend: CredentialBackend::SecretService,
                 fallback_reason: None,
+                warning: None,
             })
         );
         assert_eq!(
@@ -721,10 +881,11 @@ mod tests {
     async fn an_unavailable_keyring_falls_back_to_the_file_and_says_why() {
         let path = temp_path();
         seed_file(&path).await;
-        let refuse: KeyringConnector = Arc::new(|| {
-            Box::pin(async { Err(CredentialError("secret service connect: timed out".into())) })
-        });
-        let store = AutoStore::with_keyring(CREDENTIAL_SERVICE, &path, refuse);
+        let store = AutoStore::with_keyring(
+            CREDENTIAL_SERVICE,
+            &path,
+            connector(vec![Err(failed("secret service connect: timed out"))]),
+        );
 
         assert_eq!(
             store.get(KEY_BEARER).await.unwrap().as_deref(),
@@ -740,8 +901,217 @@ mod tests {
             Some(CredentialStatus {
                 backend: CredentialBackend::File,
                 fallback_reason: Some(reason.to_owned()),
+                warning: None,
             })
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    fn failed(cause: &str) -> KeyringError {
+        KeyringError::Failed(CredentialError(cause.into()))
+    }
+
+    /// Answers each keyring connection with the next step; the last step repeats.
+    fn connector(steps: Vec<Result<MemoryStore, KeyringError>>) -> KeyringConnector {
+        let steps = Arc::new(Mutex::new(std::collections::VecDeque::from(steps)));
+        Arc::new(move || {
+            let mut steps = lock(&steps);
+            let step = if steps.len() > 1 {
+                steps.pop_front()
+            } else {
+                steps.front().cloned()
+            };
+            let result = match step {
+                Some(Ok(store)) => Ok(Arc::new(store) as Arc<dyn CredentialStore>),
+                Some(Err(error)) => Err(error),
+                None => Err(failed("no scripted keyring")),
+            };
+            Box::pin(async move { result })
+        })
+    }
+
+    /// A file store whose wipe always fails, as a read-only directory would make it.
+    struct WipeFails(MemoryStore);
+
+    impl CredentialStore for WipeFails {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> BoxFuture<'a, Result<Option<String>, CredentialError>> {
+            self.0.get(key)
+        }
+
+        fn set<'a>(
+            &'a self,
+            key: &'a str,
+            value: &'a str,
+        ) -> BoxFuture<'a, Result<(), CredentialError>> {
+            self.0.set(key, value)
+        }
+
+        fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), CredentialError>> {
+            self.0.delete(key)
+        }
+
+        fn wipe(&self) -> BoxFuture<'_, Result<(), CredentialError>> {
+            Box::pin(async {
+                Err(CredentialError(
+                    "removing credential file: permission denied".into(),
+                ))
+            })
+        }
+    }
+
+    async fn seed(store: &dyn CredentialStore, bearer: &str) {
+        store.set(KEY_DEVICE_ID, "d1").await.unwrap();
+        store.set(KEY_BEARER, bearer).await.unwrap();
+        store
+            .set(KEY_RELAY_HOST, "my-mac.tail.ts.net")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unpair_with_a_locked_keyring_clears_the_file_and_reports_the_keyring() {
+        let path = temp_path();
+        let file = seed_file(&path).await;
+        let store = AutoStore::with_keyring(
+            CREDENTIAL_SERVICE,
+            &path,
+            connector(vec![Err(failed("secret service connect: object locked"))]),
+        );
+        assert_eq!(store.resolve_backend().await, CredentialBackend::File);
+
+        let error = store.wipe().await.unwrap_err();
+
+        assert!(
+            error.0.contains("keyring") && error.0.contains("locked"),
+            "{error}"
+        );
+        assert!(!error.0.contains("file:"), "{error}");
+        assert_eq!(
+            file.get(KEY_BEARER).await.unwrap(),
+            None,
+            "the file copy is gone"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_unpair_clears_a_pairing_held_in_both_stores() {
+        // The file was in use, but the keyring still held an older pairing.
+        let path = temp_path();
+        let file = seed_file(&path).await;
+        let keys = MemoryStore::new();
+        seed(&keys, "tok-old").await;
+        let store = AutoStore::with_keyring(
+            CREDENTIAL_SERVICE,
+            &path,
+            connector(vec![
+                Err(failed("secret service connect: timed out")),
+                Ok(keys.clone()),
+            ]),
+        );
+        assert_eq!(store.resolve_backend().await, CredentialBackend::File);
+        store.delete(KEY_RELAY_HOST).await.unwrap();
+        assert_eq!(
+            keys.get(KEY_RELAY_HOST).await.unwrap(),
+            None,
+            "delete reaches both"
+        );
+
+        store.wipe().await.unwrap();
+
+        assert!(keys.keys().is_empty(), "the keyring pairing is gone");
+        assert_eq!(file.get(KEY_BEARER).await.unwrap(), None);
+
+        // The keyring was in use, and the file kept a stale copy.
+        let file = seed_file(&path).await;
+        let keys = MemoryStore::new();
+        seed(&keys, "tok-keyring").await;
+        let store =
+            AutoStore::with_keyring(CREDENTIAL_SERVICE, &path, connector(vec![Ok(keys.clone())]));
+        assert_eq!(
+            store.resolve_backend().await,
+            CredentialBackend::SecretService
+        );
+        store.wipe().await.unwrap();
+        assert!(keys.keys().is_empty());
+        assert_eq!(
+            file.get(KEY_BEARER).await.unwrap(),
+            None,
+            "the stale file copy is gone"
+        );
+
+        // No keyring provider at all, found at startup or only at the unpair: there is
+        // nothing else to clear, and nothing to report.
+        let absent =
+            || KeyringError::Absent(CredentialError("secret service connect: none".into()));
+        for steps in [
+            vec![Err(absent())],
+            vec![
+                Err(failed("secret service connect: timed out")),
+                Err(absent()),
+            ],
+        ] {
+            seed_file(&path).await;
+            let store = AutoStore::with_keyring(CREDENTIAL_SERVICE, &path, connector(steps));
+            assert_eq!(store.resolve_backend().await, CredentialBackend::File);
+            store.wipe().await.unwrap();
+            assert_eq!(file.get(KEY_BEARER).await.unwrap(), None);
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_file_wipe_after_migration_keeps_the_keyring_and_reports_it() {
+        let file = Arc::new(WipeFails(MemoryStore::new()));
+        seed(file.as_ref(), "tok-1").await;
+        let keys = MemoryStore::new();
+        let store = AutoStore::with_stores(
+            CREDENTIAL_SERVICE,
+            file.clone(),
+            connector(vec![Ok(keys.clone())]),
+        );
+
+        assert_eq!(
+            store.get(KEY_BEARER).await.unwrap().as_deref(),
+            Some("tok-1")
+        );
+
+        assert_eq!(store.backend(), Some(CredentialBackend::SecretService));
+        assert_eq!(
+            keys.get(KEY_BEARER).await.unwrap().as_deref(),
+            Some("tok-1")
+        );
+        let status = store.status().unwrap();
+        assert_eq!(status.fallback_reason, None);
+        let warning = status.warning.unwrap();
+        assert!(warning.contains("permission denied"), "{warning}");
+        assert!(!warning.contains("tok-1"));
+
+        let error = store.wipe().await.unwrap_err();
+        assert!(
+            error.0.contains("file:"),
+            "an unpair still names the file: {error}"
+        );
+        assert!(keys.keys().is_empty(), "the keyring copy is wiped");
+    }
+
+    #[test]
+    fn only_a_missing_provider_counts_as_no_keyring() {
+        assert!(provider_is_absent(&secret_service::Error::Unavailable));
+        assert!(!provider_is_absent(&secret_service::Error::Locked));
+        assert!(!provider_is_absent(&secret_service::Error::Prompt));
+    }
+
+    #[tokio::test]
+    async fn wiping_a_corrupt_file_removes_it() {
+        let path = temp_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not json").unwrap();
+        FileStore::new(&path).wipe().await.unwrap();
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
