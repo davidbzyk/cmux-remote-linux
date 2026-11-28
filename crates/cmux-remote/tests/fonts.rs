@@ -81,3 +81,45 @@ fn missing_glyphs_come_from_system_fonts() {
         "{found:?}"
     );
 }
+
+/// The ACTIVE chrome draws glyphs the bundled fonts have, so it looks the same on every
+/// desktop. Two Swift strings are the exception and come from the system font, as they do on
+/// iOS: the charging mark `↯` of the battery badge and the space mark `␠` of the live echo.
+/// Terminal rows can hold anything; they rely on the system fallback above.
+#[test]
+fn the_active_chrome_needs_no_system_font() {
+    let ctx = egui::Context::default();
+    cmux_remote::theme::install(&ctx);
+    ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Panic);
+    let mut output = ctx.run_ui(RawInput::default(), |_| {});
+    output.textures_delta.clear();
+
+    let display = [
+        "esc", "^C", "tab", "←", "↑", "↓", "→", "OK", "/", "$", "/new", "␣", "⌥ ↑", "⌥ ↓", "CMD",
+        "LIVE", "›", "!", "●", "×", "DEMO", "new", "88%", "AC", "--",
+    ];
+    let mono = [
+        "⌫ ↵ ⇥ esc",
+        "type a command…",
+        "Your input is sent immediately…",
+        "Sent alt+up",
+        "Sending…",
+    ];
+    for (family, texts) in [
+        (fonts::DISPLAY, display.as_slice()),
+        (fonts::MONO, mono.as_slice()),
+        (fonts::MONO_MEDIUM, mono.as_slice()),
+    ] {
+        for text in texts {
+            // Panics, naming the glyph, if no bundled font has it.
+            let galley = ctx.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    (*text).to_owned(),
+                    FontId::new(12.0, FontFamily::Name(family.into())),
+                    Color32::WHITE,
+                )
+            });
+            assert!(galley.size().x > 0.0, "{text}");
+        }
+    }
+}

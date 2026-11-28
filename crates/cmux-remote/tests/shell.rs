@@ -33,6 +33,9 @@ fn harness_sized(app: CmuxApp, width: f32, height: f32) -> Harness<'static, Cmux
         .with_size([width, height])
         // Two simulated seconds: sheet presentations take about 0.6 s each way.
         .with_max_steps(8)
+        // Demo terminal rows hold box-drawing and Hangul text the bundled fonts lack; the
+        // app draws them with system fonts. `fonts.rs` checks that the chrome needs none.
+        .allow_missing_glyphs()
         .with_context_setup(theme::install)
         .build_eframe(move |_| app)
 }
@@ -497,16 +500,34 @@ fn the_drawer_picks_a_surface() {
     let _ = harness.state_mut().drain_actions();
     harness.get_by_label("Surfaces").click();
     harness.run();
-    harness.get_by_label("lazygit").click();
+    drawer_row(&harness, "lazygit").click();
     harness.run();
+    // `onPick` selects the workspace, then ACTIVE subscribes the picked surface.
     assert_eq!(
         harness.state_mut().drain_actions(),
-        [UiAction::PickSurface {
-            workspace_id: "WS-DEMO-2".to_owned(),
-            surface_id: "SF-DEMO-2C".to_owned(),
-        }]
+        [
+            UiAction::PickSurface {
+                workspace_id: "WS-DEMO-2".to_owned(),
+                surface_id: "SF-DEMO-2C".to_owned(),
+            },
+            UiAction::SubscribeSurface {
+                workspace_id: "WS-DEMO-2".to_owned(),
+                surface_id: "SF-DEMO-2C".to_owned(),
+            }
+        ]
     );
-    assert!(harness.query_by_label("lazygit").is_none());
+    assert!(!harness.state().drawer_open());
+}
+
+/// The drawer's row for `label`. The ACTIVE header has a chip with the same title above it.
+#[allow(clippy::panic)] // A test helper: a missing row fails the test.
+fn drawer_row<'h>(harness: &'h Harness<'_, CmuxApp>, label: &'h str) -> egui_kittest::Node<'h> {
+    let mut rows: Vec<_> = harness.query_all_by_label(label).collect();
+    rows.sort_by(|a, b| a.rect().top().total_cmp(&b.rect().top()));
+    match rows.pop() {
+        Some(row) => row,
+        None => panic!("no drawer row {label}"),
+    }
 }
 
 #[test]
@@ -518,7 +539,7 @@ fn the_drawer_opens_at_half_height_in_a_compact_window() {
     harness.run();
     assert!(harness.state().drawer_open());
     // `.presentationDetents([.medium, .large])` opens at the medium detent.
-    let top = harness.get_by_label("lazygit").rect().top();
+    let top = drawer_row(&harness, "lazygit").rect().top();
     assert!(top > 430.0, "{top}");
 }
 

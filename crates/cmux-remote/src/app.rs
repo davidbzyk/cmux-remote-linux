@@ -11,7 +11,7 @@ use crate::layout::SizeClass;
 use crate::sample;
 use crate::theme;
 use crate::view_model::{Tab, TestNotificationStatus, UiAction, ViewModel, WorkspaceActivity};
-use crate::views::active::{self, ActiveEvent};
+use crate::views::active::{self, ActiveEvent, ActiveUi};
 use crate::views::drawer::{self, Sheet};
 use crate::views::splash::SplashState;
 use crate::views::tab_bar::{self, Switch};
@@ -48,6 +48,7 @@ pub struct CmuxApp {
     content_shown_at: Option<f64>,
     workspaces_ui: WorkspacesUi,
     drawer: Option<Sheet>,
+    active_ui: ActiveUi,
     /// The tab the last frame showed, to notice when a screen appears.
     last_tab: Option<Tab>,
     /// How many times each tab has appeared. A screen that appears again starts fresh, as
@@ -68,6 +69,7 @@ impl CmuxApp {
             content_shown_at: None,
             workspaces_ui: WorkspacesUi::default(),
             drawer: None,
+            active_ui: ActiveUi::default(),
             last_tab: None,
             appearances: BTreeMap::new(),
             transition: None,
@@ -105,6 +107,16 @@ impl CmuxApp {
     /// Whether the surface drawer is on screen.
     pub fn drawer_open(&self) -> bool {
         self.drawer.is_some()
+    }
+
+    /// ACTIVE's egui view state: the terminal's zoom and selection, and the close dialog.
+    pub fn active_ui(&self) -> &ActiveUi {
+        &self.active_ui
+    }
+
+    /// ACTIVE's egui view state, for tests that drive the selection.
+    pub fn active_ui_mut(&mut self) -> &mut ActiveUi {
+        &mut self.active_ui
     }
 
     /// How many times Settings has appeared. Swift keeps the test notification status in
@@ -230,7 +242,18 @@ impl CmuxApp {
         if let Some(sheet) = &mut self.drawer {
             let output = drawer::show(ui, screen, &self.vm.workspaces, sheet);
             if let Some(action) = output.picked {
+                // `onPick` selects the workspace (the action), then shows the surface.
+                let follow_ups = match &action {
+                    UiAction::PickSurface {
+                        workspace_id,
+                        surface_id,
+                    } if self.tab == Tab::Active => {
+                        self.vm.active.pick_surface(workspace_id, surface_id)
+                    }
+                    _ => Vec::new(),
+                };
                 self.actions.push(action);
+                self.actions.extend(follow_ups);
             }
             if output.finished {
                 self.drawer = None;
@@ -258,7 +281,13 @@ impl CmuxApp {
                 self.vm.settings.local_test_status = TestNotificationStatus::Idle;
                 self.vm.settings.round_trip_status = TestNotificationStatus::Idle;
             }
-            Tab::Active | Tab::Inbox => {}
+            Tab::Active => {
+                // `WorkspaceView`'s `@State` starts over, then its `.task` runs.
+                self.active_ui = ActiveUi::default();
+                let actions = self.vm.active.appear(&self.vm.workspaces);
+                self.actions.extend(actions);
+            }
+            Tab::Inbox => {}
         }
     }
 
@@ -303,7 +332,13 @@ impl CmuxApp {
                     self.tab = Tab::Active;
                 }
             }
-            Tab::Active => match active::show(ui, &self.vm) {
+            Tab::Active => match active::show(
+                ui,
+                &mut self.vm,
+                &mut self.active_ui,
+                self.drawer.is_none(),
+                actions,
+            ) {
                 Some(ActiveEvent::Back) => self.tab = Tab::Workspaces,
                 Some(ActiveEvent::OpenDrawer) => self.drawer = Some(Sheet::default()),
                 None => {}
