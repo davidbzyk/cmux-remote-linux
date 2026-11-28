@@ -163,7 +163,17 @@ fn options(host: &str, demo: bool) -> AppOptions {
     }
 }
 
+/// Immediate reconnects and no liveness probe, so paused-time tests stay quiet.
+fn quiet(config: &mut SessionConfig) {
+    config.reconnect_delay = Arc::new(|_| Box::pin(async {}));
+    config.liveness_interval = None;
+}
+
 fn fixture(options: AppOptions) -> Fixture {
+    fixture_with(options, Arc::new(quiet))
+}
+
+fn fixture_with(options: AppOptions, configure: ConfigureSession) -> Fixture {
     let factory = FakeFactory::new();
     let http = Arc::new(RelayHttp::default());
     let credentials = Arc::new(ScriptedStore::default());
@@ -173,10 +183,7 @@ fn fixture(options: AppOptions) -> Fixture {
         http: http.clone(),
         ws_factory: factory.clone(),
         remote_files: Arc::new(NoRemoteFiles),
-        configure_session: Some(Arc::new(|config: &mut SessionConfig| {
-            config.reconnect_delay = Arc::new(|_| Box::pin(async {}));
-            config.liveness_interval = None;
-        })),
+        configure_session: Some(configure),
         auto_store: None,
     };
     let app = AppController::new(Handle::current(), options, deps, ChangeNotifier::none());
@@ -362,6 +369,39 @@ async fn a_bootstrap_queued_before_an_unpair_does_not_pair_again() {
 
     assert!(fixture.store.keys().is_empty(), "nothing was stored");
     assert!(fixture.http.paths().is_empty(), "nothing was sent");
+    assert_eq!(fixture.factory.connection_count(), 0);
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unpair_while_the_session_is_being_built_keeps_it_out() {
+    // The configure hook runs after the bootstrap's generation check and before the session
+    // is installed, so an unpair started there lands exactly in that window.
+    type Unpair = JoinHandle<Result<(), UnpairError>>;
+    let app_slot: Arc<Mutex<Option<AppController>>> = Arc::default();
+    let unpair_slot: Arc<Mutex<Option<Unpair>>> = Arc::default();
+    let hook: ConfigureSession = {
+        let (app_slot, unpair_slot) = (app_slot.clone(), unpair_slot.clone());
+        Arc::new(move |config: &mut SessionConfig| {
+            quiet(config);
+            if let Some(app) = app_slot.lock().unwrap().take() {
+                *unpair_slot.lock().unwrap() = Some(app.disconnect());
+            }
+        })
+    };
+    let fixture = fixture_with(options(HOST, false), hook);
+    *app_slot.lock().unwrap() = Some(fixture.app.clone());
+
+    within("bootstrap", fixture.app.bootstrap()).await.unwrap();
+    let unpair = unpair_slot.lock().unwrap().take();
+    within("unpair", unpair.expect("the hook ran"))
+        .await
+        .unwrap()
+        .unwrap();
+    settle().await;
+
+    assert!(fixture.store.keys().is_empty(), "nothing was stored");
+    assert!(fixture.http.paths().is_empty(), "no registration");
     assert_eq!(fixture.factory.connection_count(), 0);
     assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
 }

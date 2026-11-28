@@ -218,6 +218,22 @@ async fn connect_opens_with_bearer_and_runs_the_open_sequence_in_order() {
     within("close", harness.session.close()).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_session_stopped_before_connect_never_prepares() {
+    // Linux guard: unpair can stop a session on another thread between the app installing
+    // it and calling `connect`; that late `connect` must not register or open anything.
+    let harness = Harness::new(
+        ScriptedPreparer::new(vec![Ok(credentials())]),
+        None,
+        Duration::from_secs(5),
+    );
+    harness.session.cancel_preparation();
+    harness.connect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(harness.events().is_empty(), "{:?}", harness.events());
+    assert_eq!(harness.factory.connection_count(), 0);
+}
+
 #[tokio::test]
 async fn preparation_failure_reports_and_opens_nothing() {
     let harness = Harness::new(

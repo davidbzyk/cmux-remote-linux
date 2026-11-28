@@ -168,6 +168,8 @@ type StoresSlot = Arc<Mutex<Option<SessionStores>>>;
 #[derive(Default)]
 struct State {
     generation: u64,
+    /// Set by [`LiveRelaySession::cancel_preparation`]; a stopped session never connects.
+    stopped: bool,
     preparation: Option<CancelToken>,
     liveness: Option<CancelToken>,
     rpc: Option<Arc<RpcClient>>,
@@ -231,11 +233,15 @@ impl LiveRelaySession {
     }
 
     /// Prepares credentials and opens the socket in the background. A later `connect` or
-    /// [`close`](Self::close) supersedes this one. Must be called inside a tokio runtime.
+    /// [`close`](Self::close) supersedes this one, and a session that was closed or had its
+    /// preparation cancelled ignores it. Must be called inside a tokio runtime.
     pub fn connect(&self, callbacks: SessionCallbacks) {
         let callbacks = Arc::new(callbacks);
         let (generation, token) = {
             let mut state = lock(&self.inner.state);
+            if state.stopped {
+                return;
+            }
             state.generation = state.generation.wrapping_add(1);
             if let Some(old) = state.preparation.take() {
                 old.cancel();
@@ -280,11 +286,13 @@ impl LiveRelaySession {
         });
     }
 
-    /// Stops preparing credentials and the liveness probe at once, without waiting. Unpair
-    /// calls this before its wipe so a registration in flight cannot store a pairing after
-    /// it. [`close`](Self::close) does this too.
+    /// Stops preparing credentials and the liveness probe at once, without waiting, and for
+    /// good: a later [`connect`](Self::connect) does nothing. Unpair calls this before its
+    /// wipe so a registration in flight cannot store a pairing after it.
+    /// [`close`](Self::close) does this too.
     pub fn cancel_preparation(&self) {
         let mut state = lock(&self.inner.state);
+        state.stopped = true;
         state.generation = state.generation.wrapping_add(1);
         for token in [state.preparation.take(), state.liveness.take()]
             .into_iter()

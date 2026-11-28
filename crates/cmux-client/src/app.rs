@@ -562,6 +562,11 @@ impl AppInner {
         let session = LiveRelaySession::new(config);
         let workspace = {
             let mut state = lock(&self.state);
+            // An unpair or reconnect may have run since the check above (the configure hook,
+            // or another thread); the check and the install share this critical section.
+            if state.generation != generation {
+                return;
+            }
             state.active_session = Some(session.clone());
             state.workspace.clone()
         };
