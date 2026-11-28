@@ -212,8 +212,10 @@ width-ambiguous runs, and a trailing `ESC[0m`. `crates/cmux-term` parses them.
 
 The `key` param of `surface.send_key` is modifiers in canonical order
 (`ctrl`, `alt`, `shift`, `cmd`) and a key name, joined with `+`, for example `ctrl+c`. Named keys:
-`enter`, `tab`, `esc`, `up`, `down`, `left`, `right`, `home`, `end`, `pgup`, `pgdn`,
-`backspace`, `delete`.
+`enter`, `tab`, `esc`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`,
+`backspace`, `delete`. Swift's `KeyEncoder` writes `pgup` and `pgdn`, but cmux 0.65.2 answers
+those with "Unknown key", and it also rejects a page key with any modifier (verified live through
+the relay on 2026-11-28).
 
 ## Open sequence
 
