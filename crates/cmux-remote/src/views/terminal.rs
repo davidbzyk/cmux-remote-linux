@@ -21,7 +21,7 @@ use eframe::egui::{
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::active_state::SurfaceState;
+use crate::active_state::TerminalSurface;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Weight};
 use crate::widgets;
@@ -93,7 +93,7 @@ pub struct TerminalUi {
 impl TerminalUi {
     /// Fresh state for a terminal that shows `surface`. `large_screen` picks the 11 pt (iPad)
     /// default font size over 8 pt (iPhone).
-    pub fn new(surface: &SurfaceState, large_screen: bool, scroll_request: u64) -> Self {
+    pub fn new(surface: &TerminalSurface, large_screen: bool, scroll_request: u64) -> Self {
         Self {
             font_size: TerminalLayoutPolicy::default_font_size(large_screen),
             zoom: None,
@@ -122,7 +122,7 @@ impl TerminalUi {
 
     /// The `onChange` handlers of `TerminalView.swift:174-183`, in their order: a new grid
     /// epoch, a new subscribed surface, and a new revision.
-    fn bridge_epochs(&mut self, surface: &SurfaceState) {
+    fn bridge_epochs(&mut self, surface: &TerminalSurface) {
         let epoch = surface.grid.selection_epoch_id();
         if epoch != self.observed_epoch {
             self.observed_epoch = epoch;
@@ -219,7 +219,7 @@ fn measure(ui: &Ui, font_size: f64) -> FontMetrics {
 pub fn show(
     ui: &mut Ui,
     area: Rect,
-    surface: &SurfaceState,
+    surface: &TerminalSurface,
     insets: Insets,
     scroll_request: u64,
     state: &mut TerminalUi,
@@ -656,7 +656,7 @@ fn handle_pointer(
     response: &egui::Response,
     canvas: Rect,
     clip: Rect,
-    surface: &SurfaceState,
+    surface: &TerminalSurface,
     metrics: &FontMetrics,
     state: &mut TerminalUi,
 ) {
@@ -877,7 +877,8 @@ fn control(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cmux_proto::{CursorPos, Screen};
+    use cmux_client::stores::{EpochReason, InputStatus, SurfaceState, TerminalScreen};
+    use cmux_proto::CursorPos;
 
     #[test]
     fn the_symbol_size_is_clamped_like_swift() {
@@ -887,20 +888,26 @@ mod tests {
         assert_eq!(SELECTION_CONTROL_SIZE, 44.0);
     }
 
-    fn surface(rows: &[&str]) -> SurfaceState {
-        let mut surface = SurfaceState::default();
-        surface.begin_subscribe("WS", "SF");
-        let screen = Screen {
-            rev: 1,
-            rows: rows.iter().map(|r| (*r).to_owned()).collect(),
-            cols: 20,
-            cursor: CursorPos::new(0, 0),
-        };
-        if let Ok(grid) = CellGrid::from_screen(&screen) {
-            surface.grid = grid;
+    /// The store's state with `surface_id` subscribed: 20 columns, the cursor at the origin.
+    fn store_state(surface_id: &str, epoch: u64, rev: i64, rows: &[&str]) -> SurfaceState {
+        SurfaceState {
+            screen: TerminalScreen {
+                rows: rows.iter().map(|r| (*r).to_owned()).collect(),
+                cols: 20,
+                cursor: CursorPos::new(0, 0),
+                epoch,
+                epoch_reason: EpochReason::FullSnapshot,
+            },
+            rev,
+            subscribed: Some(surface_id.to_owned()),
+            subscribed_workspace_id: Some("WS".to_owned()),
+            input_status: InputStatus::Idle,
+            subscription_error: None,
         }
-        surface.rev = 1;
-        surface
+    }
+
+    fn surface(rows: &[&str]) -> TerminalSurface {
+        TerminalSurface::from_store(&store_state("SF", 1, 1, rows))
     }
 
     #[test]
@@ -922,7 +929,7 @@ mod tests {
         assert_eq!(ui_state.controller.epoch(), before);
 
         // A new surface drops it and moves to the next epoch.
-        shown.begin_subscribe("WS", "OTHER");
+        shown.sync(&store_state("OTHER", 2, 2, &[""]));
         ui_state.bridge_epochs(&shown);
         assert_eq!(ui_state.controller.phase(), SelectionPhase::Idle);
         assert!(ui_state.controller.epoch() > before);
@@ -938,15 +945,9 @@ mod tests {
         let before = ui_state.controller.epoch();
         let grid_epoch = shown.grid.selection_epoch_id();
 
-        shown.begin_subscribe("WS", "OTHER");
-        shown.apply_screen_full(
-            "OTHER",
-            9,
-            30,
-            1,
-            &["world".to_owned()],
-            CursorPos::new(0, 0),
-        );
+        let mut other = store_state("OTHER", 2, 9, &["world"]);
+        other.screen.cols = 30;
+        shown.sync(&other);
         assert_ne!(shown.grid.selection_epoch_id(), grid_epoch);
         assert_eq!(shown.rev, 9);
         ui_state.bridge_epochs(&shown);

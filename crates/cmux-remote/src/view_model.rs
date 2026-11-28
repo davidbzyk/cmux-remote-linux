@@ -398,7 +398,7 @@ pub enum UiAction {
         command: TypedText,
     },
     /// `workspaceStore.createSurface(workspaceId:)`, which refreshes the surface list. Report
-    /// the result with [`ActiveState::surface_created`].
+    /// the new surface's id, or the error, with [`ActiveState::surface_created`].
     CreateSurface {
         /// The workspace.
         workspace_id: String,
@@ -411,8 +411,15 @@ pub enum UiAction {
         /// The surface.
         surface_id: String,
     },
-    /// `hostStatusStore.refreshBattery()`: store the result in [`ActiveState::battery`].
+    /// `hostStatusStore.refreshBattery()`. The badge reads the store.
     RefreshBattery,
+    /// `workspaceStore.selectedId = workspaceId` alone, as `createSurface` does once the new
+    /// surface exists. Unlike [`UiAction::SelectWorkspace`] it does not mark the workspace
+    /// seen.
+    SetSelectedWorkspace {
+        /// The workspace.
+        workspace_id: String,
+    },
 }
 
 #[cfg(test)]

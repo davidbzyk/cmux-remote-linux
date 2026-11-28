@@ -7,12 +7,13 @@
 
 use std::sync::Arc;
 
+use cmux_client::stores::HostBatteryState;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Galley, Id, Rect, Role, Sense, Spinner, Ui,
     UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
 };
 
-use crate::active_state::{BatteryIcon, HostBatteryState, WorkspaceAccessoryLayout};
+use crate::active_state::{BatteryIcon, WorkspaceAccessoryLayout, battery_icon};
 use crate::icons::{self, Icon};
 use crate::layout::SizeClass;
 use crate::theme::{self, Weight};
@@ -471,7 +472,7 @@ fn battery_badge(ui: &Ui, rect: Rect, battery: &HostBatteryState) -> egui::Respo
         theme::BATTERY_BADGE_FILL,
         theme::DIVIDER,
     );
-    let icon = match battery.icon() {
+    let icon = match battery_icon(battery) {
         BatteryIcon::Bolt => Icon::Battery100Bolt,
         BatteryIcon::Full => Icon::Battery100,
         BatteryIcon::Half => Icon::Battery50,

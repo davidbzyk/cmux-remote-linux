@@ -19,7 +19,7 @@ use cmux_client::ChangeNotifier;
 use cmux_client::app::{AppController, AppDeps};
 use cmux_client::config::{AppConfig, AppOptions, ConfigError, DEFAULT_PORT};
 use cmux_client::credentials::{CredentialBackend, CredentialError, CredentialStatus};
-use cmux_client::stores::ConnectionState;
+use cmux_client::stores::{ConnectionState, SurfaceStore};
 use eframe::egui::{self, Ui};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -103,7 +103,7 @@ impl WiredApp {
             let ctx = ctx.clone();
             ChangeNotifier::new(move || ctx.request_repaint())
         };
-        let wiring = Wiring::start(launch, notifier);
+        let mut wiring = Wiring::start(launch, notifier);
         let vm = ViewModel {
             settings: settings_from(&wiring.config),
             ..ViewModel::default()
@@ -218,6 +218,9 @@ struct Wiring {
     startup: StartupGate,
     pending: Vec<Pending>,
     refreshes: u64,
+    /// The surface store ACTIVE's grid was last copied from. A reconnect or the demo installs
+    /// a new one, whose epochs start over.
+    synced_surface: Option<SurfaceStore>,
 }
 
 impl Wiring {
@@ -258,16 +261,28 @@ impl Wiring {
             startup,
             pending: Vec::new(),
             refreshes: 0,
+            synced_surface: None,
         }
     }
 
     /// Copies the store snapshots, the writer's report and the fault banner into `vm`.
-    fn sync(&self, vm: &mut ViewModel) {
+    fn sync(&mut self, vm: &mut ViewModel) {
         let stores = self.controller.stores();
         stores
             .workspace
             .read(|state| vm.workspaces.clone_from(state));
         stores.notifications.read(|state| vm.inbox.copy_from(state));
+        // ACTIVE: the terminal parses the store's rows only when its screen changed.
+        if !self
+            .synced_surface
+            .as_ref()
+            .is_some_and(|synced| synced.same_store(&stores.surface))
+        {
+            vm.active.surface.invalidate();
+            self.synced_surface = Some(stores.surface.clone());
+        }
+        stores.surface.read(|state| vm.active.surface.sync(state));
+        vm.active.battery = stores.host_status.battery();
         vm.settings.credential_status = self
             .controller
             .credential_status()
@@ -511,7 +526,8 @@ impl Wiring {
             | UiAction::SubmitCommand { .. }
             | UiAction::CreateSurface { .. }
             | UiAction::CloseSurface { .. }
-            | UiAction::RefreshBattery => {}
+            | UiAction::RefreshBattery
+            | UiAction::SetSelectedWorkspace { .. } => {}
         }
     }
 

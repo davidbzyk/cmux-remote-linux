@@ -1,16 +1,19 @@
 //! What the ACTIVE view reads, and the flows that move it between surfaces.
 //!
-//! Ported from `Workspace/WorkspaceView.swift` (its `@State` and the functions that drive the
-//! stores), `Stores/SurfaceStore.swift` (the state the terminal reads and the status texts),
-//! and `Stores/HostStatusStore.swift` (the battery). Swift awaits each store call inside the
-//! view; here a flow returns the [`UiAction`]s to run, and the caller reports each result back
+//! Ported from `Workspace/WorkspaceView.swift`: its `@State` and the functions that drive the
+//! stores. What the stores own (the subscribed screen, the input status, the subscription
+//! error, the battery) is cmux-client's state, copied in each frame by [`crate::wiring`];
+//! [`TerminalSurface`] adds the parsed grid. Swift awaits each store call inside the view;
+//! here a flow returns the [`UiAction`]s to run, and the wiring reports each result back
 //! through the matching method, which returns the next actions.
 
 use std::fmt;
 
-use cmux_proto::{CursorPos, DiffOp, Key, Screen};
+use cmux_client::stores::{
+    EpochReason, HostBatteryState, InputStatus, SurfaceState, TerminalScreen,
+};
+use cmux_proto::{CursorPos, DiffOp, Key};
 use cmux_term::CellGrid;
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::composer::{self, CommandComposer, LiveInputAction, TerminalInputMode};
 use crate::view_model::{SurfaceRow, TypedText, UiAction, WorkspacesState};
@@ -42,27 +45,6 @@ impl WorkspaceAccessoryLayout {
     }
 }
 
-/// The Mac's battery (`HostBatteryState`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostBatteryState {
-    /// The relay could read a battery.
-    pub available: bool,
-    /// Charge, 0 to 100.
-    pub percent: Option<i64>,
-    /// The power state text, such as `charged`.
-    pub state: Option<String>,
-    /// Charging, charged, or finishing charge.
-    pub is_charging: Option<bool>,
-    /// The power source, such as `AC Power`.
-    pub power_source: Option<String>,
-}
-
-impl Default for HostBatteryState {
-    fn default() -> Self {
-        Self::unknown()
-    }
-}
-
 /// The battery badge's glyph, named after its SF Symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatteryIcon {
@@ -78,172 +60,63 @@ pub enum BatteryIcon {
     Quarter,
 }
 
-impl HostBatteryState {
-    /// Before the first `host.battery` reply.
-    pub fn unknown() -> Self {
-        Self {
-            available: false,
-            percent: None,
-            state: None,
-            is_charging: None,
-            power_source: None,
-        }
+/// The badge glyph for `battery` (`batteryIcon`, `WorkspaceView.swift:1091`).
+pub fn battery_icon(battery: &HostBatteryState) -> BatteryIcon {
+    if battery.is_charging == Some(true) {
+        return BatteryIcon::Bolt;
     }
-
-    /// When the relay reports no battery.
-    pub fn unavailable() -> Self {
-        Self {
-            is_charging: Some(false),
-            ..Self::unknown()
-        }
-    }
-
-    /// From a `host.battery` reply. The percent is clamped to 0..=100.
-    pub fn from_payload(
-        available: bool,
-        percent: Option<i64>,
-        state: Option<&str>,
-        is_charging: Option<bool>,
-        power_source: Option<&str>,
-    ) -> Self {
-        Self {
-            available,
-            percent: percent.map(|p| p.clamp(0, 100)),
-            state: state.map(str::to_owned),
-            is_charging,
-            power_source: power_source.map(str::to_owned),
-        }
-    }
-
-    /// The badge text: `88%`, `88% ↯` while charging, `AC` with no battery on AC power, or
-    /// `--`.
-    pub fn display_text(&self) -> String {
-        match self.percent.filter(|_| self.available) {
-            None if self.power_source.as_deref() == Some("AC Power") => "AC".to_owned(),
-            None => "--".to_owned(),
-            Some(percent) if self.is_charging == Some(true) => format!("{percent}% ↯"),
-            Some(percent) => format!("{percent}%"),
-        }
-    }
-
-    /// The badge's accessibility label.
-    pub fn accessibility_text(&self) -> String {
-        match self.percent.filter(|_| self.available) {
-            None => "MacBook battery unavailable".to_owned(),
-            Some(percent) if self.is_charging == Some(true) => {
-                format!("MacBook battery {percent} percent, charging")
-            }
-            Some(percent) => format!("MacBook battery {percent} percent"),
-        }
-    }
-
-    /// The badge glyph (`batteryIcon`).
-    pub fn icon(&self) -> BatteryIcon {
-        if self.is_charging == Some(true) {
-            return BatteryIcon::Bolt;
-        }
-        match self.percent {
-            None => BatteryIcon::Empty,
-            Some(75..=100) => BatteryIcon::Full,
-            Some(35..=74) => BatteryIcon::Half,
-            Some(_) => BatteryIcon::Quarter,
-        }
+    match battery.percent {
+        None => BatteryIcon::Empty,
+        Some(75..=100) => BatteryIcon::Full,
+        Some(35..=74) => BatteryIcon::Half,
+        Some(_) => BatteryIcon::Quarter,
     }
 }
 
-/// The input status line (`TerminalInputStatus`). The texts can quote what was typed, so
-/// `Debug` prints their length only.
-#[derive(Clone, PartialEq, Eq, Default)]
-pub enum TerminalInputStatus {
-    /// Nothing sent yet.
-    #[default]
-    Idle,
-    /// A send is in flight.
-    Sending,
-    /// The last send succeeded, with its message.
-    Sent(String),
-    /// The last send failed (`String(describing: error)`).
-    Failed(String),
-}
-
-impl fmt::Debug for TerminalInputStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Idle => f.write_str("Idle"),
-            Self::Sending => f.write_str("Sending"),
-            Self::Sent(text) => write!(f, "Sent(<{} bytes>)", text.len()),
-            Self::Failed(text) => write!(f, "Failed(<{} bytes>)", text.len()),
-        }
-    }
-}
-
-impl TerminalInputStatus {
-    /// The line's text.
-    pub fn message(&self) -> Option<&str> {
-        match self {
-            Self::Idle => None,
-            Self::Sending => Some("Sending…"),
-            Self::Sent(text) | Self::Failed(text) => Some(text),
-        }
-    }
-
-    /// Whether the last send failed.
-    pub fn is_error(&self) -> bool {
-        matches!(self, Self::Failed(_))
-    }
-}
-
-/// `SurfaceStore.sendText`'s success message.
-pub fn sent_text_message(text: &str) -> String {
-    match composer::trimmed(text) {
-        "" => "Sent text".to_owned(),
-        trimmed => format!("Sent {trimmed}"),
-    }
-}
-
-/// `SurfaceStore.sendKey`'s success message.
-pub fn sent_key_message(key: &Key) -> String {
-    format!("Sent {}", key.encode())
-}
-
-/// The line `SurfaceStore.submitCommand` sends: trimmed, with each newline Character
-/// replaced by a space.
-pub fn single_line(command: &str) -> String {
-    composer::trimmed(command)
-        .graphemes(true)
-        .map(|g| if is_newline(g) { " " } else { g })
-        .collect()
-}
-
-/// Swift's `Character.isNewline`.
-fn is_newline(grapheme: &str) -> bool {
-    grapheme == "\r\n"
-        || matches!(
-            grapheme,
-            "\n" | "\u{0B}" | "\u{0C}" | "\r" | "\u{85}" | "\u{2028}" | "\u{2029}"
-        )
-}
-
-/// What the terminal view reads from `SurfaceStore`.
+/// What the terminal reads from `SurfaceStore`: the store's state, with its raw rows parsed
+/// into a [`CellGrid`]. The wiring calls [`TerminalSurface::sync`] each frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SurfaceState {
+pub struct TerminalSurface {
     /// `subscribed`.
     pub subscribed: Option<String>,
     /// `subscribedWorkspaceId`.
     pub subscribed_workspace_id: Option<String>,
-    /// `grid`.
+    /// `grid`, parsed from the store's rows.
     pub grid: CellGrid,
     /// `rev`.
     pub rev: i64,
     /// `subscriptionError`: the relay refused the subscription; the grid stays blank.
     pub subscription_error: Option<String>,
     /// `inputStatus`.
-    pub input_status: TerminalInputStatus,
-    /// `releasedSurfaceId`: left by the last unsubscribe; its late frames are dropped.
-    released_surface_id: Option<String>,
+    pub input_status: InputStatus,
+    /// The store screen the grid shows. `None` before the first sync and after
+    /// [`TerminalSurface::invalidate`].
+    synced: Option<SyncedScreen>,
 }
 
-impl Default for SurfaceState {
+/// What [`TerminalSurface::sync`] compares to decide whether the grid needs work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncedScreen {
+    epoch: u64,
+    rev: i64,
+    cursor: CursorPos,
+    cols: i64,
+    rows: usize,
+}
+
+impl SyncedScreen {
+    fn of(state: &SurfaceState) -> Self {
+        Self {
+            epoch: state.screen.epoch,
+            rev: state.rev,
+            cursor: state.screen.cursor,
+            cols: state.screen.cols,
+            rows: state.screen.rows.len(),
+        }
+    }
+}
+
+impl Default for TerminalSurface {
     fn default() -> Self {
         Self {
             subscribed: None,
@@ -251,110 +124,85 @@ impl Default for SurfaceState {
             grid: CellGrid::new(80, 24),
             rev: 0,
             subscription_error: None,
-            input_status: TerminalInputStatus::Idle,
-            released_surface_id: None,
+            input_status: InputStatus::Idle,
+            synced: None,
         }
     }
 }
 
-impl SurfaceState {
-    /// The part of `subscribe` before its first await: switch to the surface with a blank grid
-    /// of the same size. Returns the previous surface, which the store then unsubscribes.
-    pub fn begin_subscribe(&mut self, workspace_id: &str, surface_id: &str) -> Option<String> {
-        self.subscribed_workspace_id = Some(workspace_id.to_owned());
-        if self.subscribed.as_deref() == Some(surface_id) {
-            return None;
-        }
-        let previous = self.subscribed.replace(surface_id.to_owned());
-        self.subscription_error = None;
-        self.blank_grid();
-        previous
+impl TerminalSurface {
+    /// A surface showing `state`.
+    pub fn from_store(state: &SurfaceState) -> Self {
+        let mut surface = Self::default();
+        surface.sync(state);
+        surface
     }
 
-    /// The local part of `unsubscribe`: leaving the shown surface blanks the grid.
-    pub fn release(&mut self, surface_id: &str) {
-        if self.subscribed.as_deref() == Some(surface_id) {
-            self.subscribed = None;
-            self.subscribed_workspace_id = None;
-            self.released_surface_id = Some(surface_id.to_owned());
-            self.blank_grid();
-        }
-    }
-
-    /// A `screen.full` push (`ingest(.screenFull)`). A frame the grid cannot hold is dropped,
-    /// as is any frame for another surface.
-    pub fn apply_screen_full(
-        &mut self,
-        surface_id: &str,
-        rev: i64,
-        cols: i64,
-        rows_count: i64,
-        rows: &[String],
-        cursor: CursorPos,
-    ) {
-        if self.accepts_frame(surface_id)
-            && self.grid.apply_full(cols, rows_count, rows, cursor).is_ok()
-        {
-            self.rev = rev;
-        }
-    }
-
-    /// A `screen.diff` push (`ingest(.screenDiff)`). A diff the grid rejects is dropped.
-    pub fn apply_screen_diff(&mut self, surface_id: &str, rev: i64, ops: &[DiffOp]) {
-        if self.accepts_frame(surface_id) && self.grid.apply_diff(ops).is_ok() {
-            self.rev = rev;
-        }
-    }
-
-    /// `acceptsFrame(for:)`: a refused subscription stays blank, and a released surface's
-    /// frames do not repaint the cleared screen.
-    fn accepts_frame(&self, surface_id: &str) -> bool {
-        if self.subscription_error.is_some() {
-            return false;
-        }
-        match &self.subscribed {
-            Some(subscribed) => subscribed == surface_id,
-            None => self.released_surface_id.as_deref() != Some(surface_id),
-        }
-    }
-
-    /// A `surface.read_text` reply (`requestFull`): the grid becomes the text's rows, the
-    /// revision advances by one, and the cursor goes to the origin.
-    ///
-    /// Rows split on `"\n"` Characters, so `"\r\n"` stays inside a row, and the column count is
-    /// the longest row's Character count, escapes included, as `ReadTextPayload` computes it.
-    /// A reply with more rows than the grid allows is ignored (a safety guard).
-    pub fn apply_read_text(&mut self, text: &str) {
-        let mut rows = vec![String::new()];
-        for grapheme in text.graphemes(true) {
-            if grapheme == "\n" {
-                rows.push(String::new());
-            } else if let Some(row) = rows.last_mut() {
-                row.push_str(grapheme);
+    /// Copies `state`. The grid is rebuilt, with a fresh selection epoch, when the store's
+    /// screen epoch or column count differs from the one it shows, or its rows shrank. When
+    /// only the revision or the cursor moved, the rows that differ and the cursor are applied
+    /// as one diff, so the epoch and the selection stay. Otherwise nothing is parsed.
+    pub fn sync(&mut self, state: &SurfaceState) {
+        self.subscribed.clone_from(&state.subscribed);
+        self.subscribed_workspace_id
+            .clone_from(&state.subscribed_workspace_id);
+        self.rev = state.rev;
+        self.subscription_error
+            .clone_from(&state.subscription_error);
+        self.input_status.clone_from(&state.input_status);
+        let source = SyncedScreen::of(state);
+        match self.synced {
+            Some(shown) if shown == source => {}
+            Some(shown)
+                if shown.epoch == source.epoch
+                    && shown.cols == source.cols
+                    && shown.rows <= source.rows =>
+            {
+                self.apply_changes(&state.screen);
             }
+            _ => self.rebuild(&state.screen),
         }
-        let cols = rows
-            .iter()
-            .map(|row| row.graphemes(true).count())
-            .max()
-            .unwrap_or(0);
-        let rev = self.rev.saturating_add(1);
-        let screen = Screen {
-            rev,
-            rows,
-            cols: i64::try_from(cols).unwrap_or(i64::MAX),
-            cursor: CursorPos::new(0, 0),
-        };
-        if let Ok(grid) = CellGrid::from_screen(&screen) {
-            self.grid = grid;
-            self.rev = rev;
-        }
+        self.synced = Some(source);
     }
 
-    fn blank_grid(&mut self) {
-        let cols = i64::try_from(self.grid.cols()).unwrap_or(i64::MAX);
-        let rows = i64::try_from(self.grid.row_count()).unwrap_or(i64::MAX);
-        self.grid = CellGrid::new(cols, rows);
+    /// Makes the next [`TerminalSurface::sync`] rebuild the grid. Call it when the store was
+    /// replaced: a new store's epochs start over.
+    pub fn invalidate(&mut self) {
+        self.synced = None;
+    }
+
+    /// A new grid for `screen`, as Swift builds one for a new epoch. A `clear` epoch keeps its
+    /// reason.
+    fn rebuild(&mut self, screen: &TerminalScreen) {
+        let rows = i64::try_from(screen.rows.len()).unwrap_or(i64::MAX);
+        self.grid = CellGrid::new(screen.cols, rows);
+        if screen.epoch_reason == EpochReason::Clear {
+            self.grid.clear();
+        }
+        self.apply_changes(screen);
+    }
+
+    /// Writes the rows that differ from the grid's, and the cursor, as one diff.
+    fn apply_changes(&mut self, screen: &TerminalScreen) {
+        let shown = self.grid.raw_rows();
+        let mut ops: Vec<DiffOp> = (0_i64..)
+            .zip(&screen.rows)
+            .zip(shown.iter().map(Some).chain(std::iter::repeat(None)))
+            .filter(|((_, row), old)| *old != Some(*row))
+            .map(|((y, row), _)| DiffOp::Row {
+                y,
+                text: row.clone(),
+            })
+            .collect();
+        ops.push(DiffOp::Cursor {
+            x: screen.cursor.x,
+            y: screen.cursor.y,
+        });
+        // The store keeps at most `MAX_ROWS` rows, so the grid takes every diff it builds.
+        if let Err(error) = self.grid.apply_diff(&ops) {
+            log::warn!("the terminal grid refused the store's screen: {error}");
+            self.synced = None;
+        }
     }
 }
 
@@ -453,9 +301,9 @@ impl fmt::Debug for ActiveViewState {
 pub struct ActiveState {
     /// The view's own state.
     pub view: ActiveViewState,
-    /// From `SurfaceStore`.
-    pub surface: SurfaceState,
-    /// From `HostStatusStore`.
+    /// From `SurfaceStore`, copied each frame.
+    pub surface: TerminalSurface,
+    /// From `HostStatusStore`, copied each frame.
     pub battery: HostBatteryState,
     /// `ContentView.requestedSurfaceId`: a surface to show once ACTIVE has the workspace, set
     /// when a notification is opened (M5).
@@ -580,17 +428,19 @@ impl ActiveState {
         }]
     }
 
-    /// A `CreateSurface` returned the new surface's id, or an error.
+    /// A `CreateSurface` returned the new surface's id, or an error. On success the workspace
+    /// is selected in the store, then the surface is shown.
     pub fn surface_created(
         &mut self,
-        workspaces: &mut WorkspacesState,
         workspace_id: &str,
         result: Result<String, String>,
     ) -> Vec<UiAction> {
         let mut actions = Vec::new();
         match result {
             Ok(surface_id) => {
-                workspaces.selected_id = Some(workspace_id.to_owned());
+                actions.push(UiAction::SetSelectedWorkspace {
+                    workspace_id: workspace_id.to_owned(),
+                });
                 self.preferred_surface_id = None;
                 self.show(workspace_id, &surface_id, &mut actions);
                 self.view.release_on_subscribe = true;
@@ -953,7 +803,7 @@ fn current_workspace(workspaces: &WorkspacesState) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cmux_proto::KeyModifier;
+    use cmux_term::EpochChangeReason;
 
     /// Stores one workspace's surfaces sorted by index, as `refreshSurfaces` does.
     fn set_surfaces(state: &mut WorkspacesState, workspace_id: &str, mut rows: Vec<SurfaceRow>) {
@@ -1008,11 +858,30 @@ mod tests {
         }
     }
 
+    /// The surface store's state with `surface` subscribed in WS-A, ten columns wide, the
+    /// cursor at (1, 0).
+    fn store_state(surface: &str, epoch: u64, rev: i64, rows: &[&str]) -> SurfaceState {
+        SurfaceState {
+            screen: TerminalScreen {
+                rows: rows.iter().map(|row| (*row).to_owned()).collect(),
+                cols: 10,
+                cursor: CursorPos::new(1, 0),
+                epoch,
+                epoch_reason: EpochReason::FullSnapshot,
+            },
+            rev,
+            subscribed: Some(surface.to_owned()),
+            subscribed_workspace_id: Some("WS-A".to_owned()),
+            input_status: InputStatus::Idle,
+            subscription_error: None,
+        }
+    }
+
     /// An ACTIVE state that appeared on WS-A and shows A1.
     fn showing_a1(ws: &WorkspacesState) -> ActiveState {
         let mut active = ActiveState::default();
         active.appear(ws);
-        active.surface.begin_subscribe("WS-A", "A1");
+        active.surface.sync(&store_state("A1", 1, 0, &[]));
         active
     }
 
@@ -1046,97 +915,38 @@ mod tests {
 
     // MARK: battery
 
-    #[test]
-    fn unknown_battery_reads_as_unavailable() {
-        let battery = HostBatteryState::unknown();
-        assert!(!battery.available);
-        assert_eq!(battery.display_text(), "--");
-        assert_eq!(battery.accessibility_text(), "MacBook battery unavailable");
-        assert_eq!(battery.icon(), BatteryIcon::Empty);
-        assert_eq!(HostBatteryState::default(), battery);
-        assert_eq!(HostBatteryState::unavailable().is_charging, Some(false));
-    }
-
-    #[test]
-    fn a_mac_on_ac_power_without_a_battery_shows_ac() {
-        let battery = HostBatteryState::from_payload(false, None, None, None, Some("AC Power"));
-        assert_eq!(battery.display_text(), "AC");
-        assert_eq!(battery.accessibility_text(), "MacBook battery unavailable");
-    }
-
-    #[test]
-    fn the_payload_percent_is_clamped() {
-        assert_eq!(
-            HostBatteryState::from_payload(true, Some(120), None, None, None).percent,
-            Some(100)
-        );
-        assert_eq!(
-            HostBatteryState::from_payload(true, Some(-5), None, None, None).percent,
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn the_demo_battery_reads_charging() {
-        let battery = HostBatteryState::from_payload(
-            true,
-            Some(88),
-            Some("charged"),
-            Some(true),
-            Some("AC Power"),
-        );
-        assert_eq!(battery.display_text(), "88% ↯");
-        assert_eq!(
-            battery.accessibility_text(),
-            "MacBook battery 88 percent, charging"
-        );
-        assert_eq!(battery.icon(), BatteryIcon::Bolt);
+    fn battery(percent: Option<i64>, is_charging: Option<bool>) -> HostBatteryState {
+        HostBatteryState {
+            available: percent.is_some(),
+            percent,
+            is_charging,
+            ..HostBatteryState::UNKNOWN
+        }
     }
 
     #[test]
     fn battery_icons_follow_the_swift_ranges() {
-        let at = |p| HostBatteryState::from_payload(true, Some(p), None, Some(false), None);
-        assert_eq!(at(100).icon(), BatteryIcon::Full);
-        assert_eq!(at(75).icon(), BatteryIcon::Full);
-        assert_eq!(at(74).icon(), BatteryIcon::Half);
-        assert_eq!(at(35).icon(), BatteryIcon::Half);
-        assert_eq!(at(34).icon(), BatteryIcon::Quarter);
-        assert_eq!(at(0).icon(), BatteryIcon::Quarter);
-        assert_eq!(at(80).display_text(), "80%");
-        assert_eq!(at(80).accessibility_text(), "MacBook battery 80 percent");
-        // Available without a percent still shows `--`.
-        let no_percent = HostBatteryState::from_payload(true, None, None, None, None);
-        assert_eq!(no_percent.display_text(), "--");
-        assert_eq!(no_percent.icon(), BatteryIcon::Empty);
-    }
-
-    // MARK: input status
-
-    #[test]
-    fn input_status_messages_match_swift() {
-        assert_eq!(TerminalInputStatus::Idle.message(), None);
-        assert_eq!(TerminalInputStatus::Sending.message(), Some("Sending…"));
-        let sent = TerminalInputStatus::Sent("Sent ls".to_owned());
-        assert_eq!(sent.message(), Some("Sent ls"));
-        assert!(!sent.is_error());
-        assert!(TerminalInputStatus::Failed("offline".to_owned()).is_error());
-        let debug = format!("{sent:?}");
-        assert!(!debug.contains("ls"), "{debug}");
-    }
-
-    #[test]
-    fn store_success_messages_match_swift() {
-        assert_eq!(sent_text_message("  \n"), "Sent text");
-        assert_eq!(sent_text_message(" ls -la \n"), "Sent ls -la");
+        assert_eq!(battery_icon(&HostBatteryState::UNKNOWN), BatteryIcon::Empty);
         assert_eq!(
-            sent_key_message(&Key::named("c", [KeyModifier::Ctrl])),
-            "Sent ctrl+c"
+            battery_icon(&HostBatteryState::UNAVAILABLE),
+            BatteryIcon::Empty
         );
-        assert_eq!(single_line("  echo a\nb\r\nc\u{2028}d  "), "echo a b c d");
-        assert_eq!(single_line(" \n "), "");
+        assert_eq!(
+            battery_icon(&battery(Some(88), Some(true))),
+            BatteryIcon::Bolt
+        );
+        assert_eq!(battery_icon(&battery(None, Some(true))), BatteryIcon::Bolt);
+        assert_eq!(
+            battery_icon(&battery(Some(100), Some(false))),
+            BatteryIcon::Full
+        );
+        assert_eq!(battery_icon(&battery(Some(75), None)), BatteryIcon::Full);
+        assert_eq!(battery_icon(&battery(Some(74), None)), BatteryIcon::Half);
+        assert_eq!(battery_icon(&battery(Some(35), None)), BatteryIcon::Half);
+        assert_eq!(battery_icon(&battery(Some(34), None)), BatteryIcon::Quarter);
+        assert_eq!(battery_icon(&battery(Some(0), None)), BatteryIcon::Quarter);
+        assert_eq!(battery_icon(&battery(None, None)), BatteryIcon::Empty);
     }
-
-    // MARK: fallback surface
 
     #[test]
     fn the_fallback_after_a_close_is_the_next_then_the_previous_surface() {
@@ -1287,11 +1097,18 @@ mod tests {
         assert_eq!(active.create_surface("WS-A"), [], "one action at a time");
 
         set_surfaces(&mut ws, "WS-A", rows(&["A1", "A2", "A3", "A4"]));
-        let actions = active.surface_created(&mut ws, "WS-A", Ok("A4".to_owned()));
-        assert_eq!(actions, [subscribe("WS-A", "A4")]);
+        let actions = active.surface_created("WS-A", Ok("A4".to_owned()));
+        assert_eq!(
+            actions,
+            [
+                UiAction::SetSelectedWorkspace {
+                    workspace_id: "WS-A".to_owned()
+                },
+                subscribe("WS-A", "A4")
+            ]
+        );
         assert_eq!(active.view.active_surface_id.as_deref(), Some("A4"));
         assert_eq!(active.preferred_surface_id, None);
-        assert_eq!(ws.selected_id.as_deref(), Some("WS-A"));
         assert!(
             active.view.surface_action_in_flight,
             "Swift's defer runs after the subscription"
@@ -1302,10 +1119,10 @@ mod tests {
 
     #[test]
     fn a_failed_create_shows_the_error() {
-        let mut ws = workspaces();
+        let ws = workspaces();
         let mut active = showing_a1(&ws);
         active.create_surface("WS-A");
-        let actions = active.surface_created(&mut ws, "WS-A", Err("rpc(denied)".to_owned()));
+        let actions = active.surface_created("WS-A", Err("rpc(denied)".to_owned()));
         assert_eq!(actions, []);
         assert_eq!(
             active.view.surface_action_error.as_deref(),
@@ -1612,7 +1429,7 @@ mod tests {
     fn input_feedback_prefers_the_subscription_error_then_the_composer_error() {
         let mut active = ActiveState::default();
         assert_eq!(active.input_feedback(), None);
-        active.surface.input_status = TerminalInputStatus::Sent("Sent ls".to_owned());
+        active.surface.input_status = InputStatus::Sent("Sent ls".to_owned());
         assert_eq!(active.input_feedback(), Some(("Sent ls", false)));
         active.view.composer.error_message = Some("offline".to_owned());
         assert_eq!(active.input_feedback(), Some(("offline", true)));
@@ -1623,7 +1440,7 @@ mod tests {
         );
         active.view.composer.error_message = None;
         active.surface.subscription_error = None;
-        active.surface.input_status = TerminalInputStatus::Failed("bad".to_owned());
+        active.surface.input_status = InputStatus::Failed("bad".to_owned());
         assert_eq!(active.input_feedback(), Some(("bad", true)));
     }
 
@@ -1633,16 +1450,15 @@ mod tests {
     fn debug_output_has_no_rows_or_typed_text() {
         let ws = workspaces();
         let mut active = showing_a1(&ws);
-        let rows = vec!["row-secret".to_owned()];
         active
             .surface
-            .apply_screen_full("A1", 1, 20, 1, &rows, CursorPos::new(0, 0));
+            .sync(&store_state("A1", 1, 1, &["row-secret"]));
         active.view.composer.draft = "history-secret".to_owned();
         let mut actions = active.submit_command();
         active.toggle_input_mode();
         active.live_text("hunter2");
         active.view.composer.draft = "draft-secret".to_owned();
-        active.surface.input_status = TerminalInputStatus::Sent("Sent hunter2".to_owned());
+        active.surface.input_status = InputStatus::Sent("Sent hunter2".to_owned());
         actions.extend(active.send_text("hunter2"));
         let debug = format!("{active:?} {actions:?}");
         for secret in ["row-secret", "history-secret", "draft-secret", "hunter2"] {
@@ -1650,107 +1466,91 @@ mod tests {
         }
     }
 
-    // MARK: surface store mirror
+    // MARK: surface store copy
 
     #[test]
-    fn subscribing_a_new_surface_blanks_the_grid_at_the_same_size() {
-        let mut surface = SurfaceState::default();
-        assert_eq!(surface.grid.cols(), 80);
-        assert_eq!(surface.grid.row_count(), 24);
-        assert_eq!(surface.begin_subscribe("WS-A", "A1"), None);
-        surface.apply_read_text("one\ntwo");
-        let epoch = surface.grid.selection_epoch_id();
-        surface.subscription_error = Some("old".to_owned());
-        assert_eq!(surface.begin_subscribe("WS-A", "A2"), Some("A1".to_owned()));
-        assert_eq!(surface.subscribed.as_deref(), Some("A2"));
-        assert_eq!(surface.subscription_error, None);
-        assert_eq!(surface.grid.row_count(), 2);
-        assert!(surface.grid.raw_rows().iter().all(String::is_empty));
-        assert_ne!(surface.grid.selection_epoch_id(), epoch);
-        // The same surface again keeps the grid.
-        assert_eq!(surface.begin_subscribe("WS-A", "A2"), None);
-    }
-
-    #[test]
-    fn unsubscribing_the_shown_surface_blanks_it() {
-        let mut surface = SurfaceState::default();
-        surface.begin_subscribe("WS-A", "A1");
-        surface.apply_read_text("hello");
-        surface.release("B9");
+    fn the_first_sync_parses_the_store_screen() {
+        let mut state = store_state("A1", 3, 4, &["mine", "two"]);
+        state.input_status = InputStatus::Sent("Sent ls".to_owned());
+        state.subscription_error = Some("Couldn't open this terminal (x)".to_owned());
+        let surface = TerminalSurface::from_store(&state);
         assert_eq!(surface.subscribed.as_deref(), Some("A1"));
-        surface.release("A1");
-        assert_eq!(surface.subscribed, None);
-        assert!(surface.grid.raw_rows().iter().all(String::is_empty));
-    }
-
-    fn full(surface: &mut SurfaceState, surface_id: &str, rev: i64, rows: &[&str]) {
-        let rows: Vec<String> = rows.iter().map(|r| (*r).to_owned()).collect();
-        let count = i64::try_from(rows.len()).unwrap_or(0);
-        surface.apply_screen_full(surface_id, rev, 10, count, &rows, CursorPos::new(1, 0));
-    }
-
-    #[test]
-    fn screen_frames_reach_only_the_subscribed_surface() {
-        let mut surface = SurfaceState::default();
-        surface.begin_subscribe("WS-A", "A1");
-        full(&mut surface, "B9", 4, &["other"]);
-        assert_eq!(surface.rev, 0);
-        full(&mut surface, "A1", 4, &["mine", "two"]);
+        assert_eq!(surface.subscribed_workspace_id.as_deref(), Some("WS-A"));
         assert_eq!(surface.rev, 4);
         assert_eq!(surface.grid.raw_rows(), ["mine", "two"]);
         assert_eq!(surface.grid.cols(), 10);
         assert_eq!(surface.grid.cursor, CursorPos::new(1, 0));
-        surface.apply_screen_diff(
-            "A1",
-            5,
-            &[DiffOp::Row {
-                y: 1,
-                text: "2".to_owned(),
-            }],
-        );
+        assert_eq!(surface.input_status, state.input_status);
+        assert_eq!(surface.subscription_error, state.subscription_error);
+    }
+
+    /// Nothing is compared or parsed while the store's epoch, revision and cursor stay put.
+    #[test]
+    fn an_unchanged_store_screen_is_not_parsed_again() {
+        let mut surface = TerminalSurface::from_store(&store_state("A1", 3, 4, &["mine"]));
+        let epoch = surface.grid.selection_epoch_id();
+        surface.sync(&store_state("A1", 3, 4, &["changed in place"]));
+        assert_eq!(surface.grid.raw_rows(), ["mine"]);
+        assert_eq!(surface.grid.selection_epoch_id(), epoch);
+    }
+
+    #[test]
+    fn a_new_revision_applies_the_changed_rows_and_keeps_the_epoch() {
+        let mut surface = TerminalSurface::from_store(&store_state("A1", 3, 4, &["one", "two"]));
+        let epoch = surface.grid.selection_epoch_id();
+        surface.sync(&store_state("A1", 3, 5, &["one", "2", "three"]));
+        assert_eq!(surface.grid.raw_rows(), ["one", "2", "three"]);
+        assert_eq!(surface.grid.selection_epoch_id(), epoch);
         assert_eq!(surface.rev, 5);
-        assert_eq!(surface.grid.raw_rows(), ["mine", "2"]);
+
+        let mut moved = store_state("A1", 3, 5, &["one", "2", "three"]);
+        moved.screen.cursor = CursorPos::new(4, 2);
+        surface.sync(&moved);
+        assert_eq!(surface.grid.cursor, CursorPos::new(4, 2));
+        assert_eq!(surface.grid.selection_epoch_id(), epoch);
     }
 
     #[test]
-    fn a_released_or_refused_surface_stays_blank() {
-        let mut surface = SurfaceState::default();
-        surface.begin_subscribe("WS-A", "A1");
-        surface.release("A1");
-        full(&mut surface, "A1", 3, &["late"]);
+    fn a_new_store_epoch_rebuilds_the_grid() {
+        let mut surface = TerminalSurface::from_store(&store_state("A1", 3, 4, &["one", "two"]));
+        let epoch = surface.grid.selection_epoch_id();
+        surface.sync(&store_state("A2", 4, 4, &["", ""]));
+        assert_ne!(surface.grid.selection_epoch_id(), epoch);
         assert_eq!(
-            surface.rev, 0,
-            "the released surface's late frame is dropped"
+            surface.grid.selection_epoch_change_reason(),
+            EpochChangeReason::FullSnapshot
         );
-        full(&mut surface, "B1", 3, &["unrelated"]);
-        assert_eq!(
-            surface.rev, 3,
-            "with nothing subscribed other frames still land"
-        );
+        assert!(surface.grid.raw_rows().iter().all(String::is_empty));
 
-        surface.begin_subscribe("WS-A", "A2");
-        surface.subscription_error = Some("Couldn't open this terminal (denied)".to_owned());
-        full(&mut surface, "A2", 9, &["x"]);
-        surface.apply_screen_diff("A2", 10, &[DiffOp::Clear]);
-        assert_eq!(surface.rev, 3);
+        let mut cleared = store_state("A2", 5, 5, &["", "after"]);
+        cleared.screen.epoch_reason = EpochReason::Clear;
+        surface.sync(&cleared);
+        assert_eq!(
+            surface.grid.selection_epoch_change_reason(),
+            EpochChangeReason::Clear
+        );
+        assert_eq!(surface.grid.raw_rows(), ["", "after"]);
     }
 
     #[test]
-    fn read_text_replaces_the_grid_like_swift() {
-        // `ReadTextPayload.screen(rev:)`: rows split on "\n" with empties kept, columns are
-        // the longest row's Character count, the cursor goes to the origin.
-        let mut surface = SurfaceState {
-            rev: 1,
-            ..SurfaceState::default()
-        };
-        surface.grid.cursor = CursorPos::new(3, 3);
-        surface.apply_read_text("ab\n\ne\u{301}xyz\r\nq");
-        assert_eq!(surface.rev, 2);
-        assert_eq!(surface.grid.raw_rows(), ["ab", "", "e\u{301}xyz\r\nq"]);
-        assert_eq!(surface.grid.cols(), 6);
-        assert_eq!(surface.grid.cursor, CursorPos::new(0, 0));
-        surface.apply_read_text("");
-        assert_eq!(surface.grid.raw_rows(), [""]);
-        assert_eq!(surface.grid.cols(), 0);
+    fn a_geometry_change_inside_an_epoch_rebuilds_the_grid() {
+        let mut surface = TerminalSurface::from_store(&store_state("A1", 3, 4, &["one", "two"]));
+        let epoch = surface.grid.selection_epoch_id();
+        let mut wider = store_state("A1", 3, 5, &["one", "two"]);
+        wider.screen.cols = 20;
+        surface.sync(&wider);
+        assert_eq!(surface.grid.cols(), 20);
+        assert_ne!(surface.grid.selection_epoch_id(), epoch);
+    }
+
+    /// A replaced store's epochs start over, so the wiring invalidates the copy.
+    #[test]
+    fn an_invalidated_copy_rebuilds_from_the_same_looking_screen() {
+        let mut surface = TerminalSurface::from_store(&store_state("A1", 1, 1, &["old store"]));
+        let epoch = surface.grid.selection_epoch_id();
+        surface.invalidate();
+        surface.sync(&store_state("A1", 1, 1, &["new store"]));
+        assert_eq!(surface.grid.raw_rows(), ["new store"]);
+        assert_ne!(surface.grid.selection_epoch_id(), epoch);
     }
 }

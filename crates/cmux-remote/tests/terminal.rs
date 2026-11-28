@@ -2,8 +2,9 @@
 //! that hostile frames cannot make it panic. They inspect the shapes egui produced, so they
 //! need no GPU.
 
+use cmux_client::stores::{EpochReason, InputStatus, SurfaceState, TerminalScreen};
 use cmux_proto::CursorPos;
-use cmux_remote::active_state::SurfaceState;
+use cmux_remote::active_state::TerminalSurface;
 use cmux_remote::theme::{self, Weight};
 use cmux_remote::views::terminal::{self, Insets, TerminalUi};
 use eframe::egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape, pos2};
@@ -14,25 +15,34 @@ const SIZE: [f32; 2] = [430.0, 400.0];
 
 /// What the harness draws: a surface and the terminal's view state.
 struct Canvas {
-    surface: SurfaceState,
+    surface: TerminalSurface,
     terminal: TerminalUi,
     scroll_request: u64,
 }
 
-fn surface(cols: i64, rows: &[&str], cursor: CursorPos) -> SurfaceState {
-    let mut surface = SurfaceState::default();
-    surface.begin_subscribe("WS", "SF");
-    let rows: Vec<String> = rows.iter().map(|row| (*row).to_owned()).collect();
-    let count = i64::try_from(rows.len()).unwrap_or(i64::MAX);
-    surface.apply_screen_full("SF", 1, cols, count, &rows, cursor);
-    surface
+/// A surface showing the store's screen for `rows`, as the wiring copies it.
+fn surface(cols: i64, rows: &[&str], cursor: CursorPos) -> TerminalSurface {
+    TerminalSurface::from_store(&SurfaceState {
+        screen: TerminalScreen {
+            rows: rows.iter().map(|row| (*row).to_owned()).collect(),
+            cols,
+            cursor,
+            epoch: 1,
+            epoch_reason: EpochReason::FullSnapshot,
+        },
+        rev: 1,
+        subscribed: Some("SF".to_owned()),
+        subscribed_workspace_id: Some("WS".to_owned()),
+        input_status: InputStatus::Idle,
+        subscription_error: None,
+    })
 }
 
-fn harness(surface: SurfaceState) -> Harness<'static, Canvas> {
+fn harness(surface: TerminalSurface) -> Harness<'static, Canvas> {
     harness_stepping(surface, 0.25)
 }
 
-fn harness_stepping(surface: SurfaceState, step_dt: f32) -> Harness<'static, Canvas> {
+fn harness_stepping(surface: TerminalSurface, step_dt: f32) -> Harness<'static, Canvas> {
     let terminal = TerminalUi::new(&surface, false, 0);
     Harness::builder()
         .with_size(SIZE)

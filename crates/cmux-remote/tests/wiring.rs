@@ -96,6 +96,9 @@ impl Wired {
         let harness = Harness::builder()
             .with_size([1200.0, 860.0])
             .with_max_steps(64)
+            // ACTIVE draws the battery's `↯` and the demo rows' box-drawing and Hangul text,
+            // which the bundled fonts lack; the app draws those with system fonts.
+            .allow_missing_glyphs()
             .with_context_setup(theme::install)
             .build_eframe(move |cc| WiredApp::new(&cc.egui_ctx, &options, launch));
         Self {
