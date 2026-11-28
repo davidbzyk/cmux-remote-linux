@@ -1158,6 +1158,42 @@ fn a_second_key_reaches_the_relay_while_the_first_waits_for_its_reply() {
     assert_eq!(wired.status(), "Sent tab");
 }
 
+/// The relay runs one connection's actions in FIFO order, so a key's focus and key go out
+/// together, and the next key does not wait for the focus reply.
+#[test]
+fn keys_reach_the_relay_while_their_focus_replies_are_held() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    wired.tap_id("InputModeToggleButton");
+    let focus = wired.relay.hold("surface.focus");
+    let before = wired.relay.methods().len();
+    wired.harness.key_press(Key::Tab);
+    wired.harness.key_press(Key::ArrowUp);
+    wired.wait_until("both keys at the relay", |w| {
+        w.relay.methods().len() >= before + 4
+    });
+    assert!(!focus.finished(), "no focus reply has gone out");
+    assert_eq!(
+        wired.relay.methods()[before..],
+        [
+            "surface.focus",
+            "surface.send_key",
+            "surface.focus",
+            "surface.send_key"
+        ]
+    );
+    let keys: Vec<String> = wired
+        .relay
+        .params_of("surface.send_key")
+        .iter()
+        .map(|params| params["key"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(keys[keys.len() - 2..], ["tab", "up"]);
+    focus.release();
+    wired.wait_until("both keys to report", |w| w.app().pending_actions() == 0);
+    assert!(wired.status().starts_with("Sent "), "{}", wired.status());
+}
+
 /// Swift's subscribe switches the store before its first `await`, so the old surface's rows
 /// never show under the new chip, even while another call is out.
 #[test]

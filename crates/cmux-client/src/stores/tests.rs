@@ -754,48 +754,94 @@ async fn a_send_says_sending_and_queues_its_request_before_it_runs() {
     );
 }
 
-/// Two keys go out in the order they were typed, and the second does not wait for the
-/// first one's reply, even when the focus replies come back the other way round.
+/// The requests a test reads off the transport, as method and key.
+async fn next_requests(sent: &mut mpsc::UnboundedReceiver<String>, n: usize) -> Vec<RpcRequest> {
+    let mut requests = Vec::with_capacity(n);
+    for _ in 0..n {
+        requests.push(next_request(sent).await);
+    }
+    requests
+}
+
+fn methods_and_keys(requests: &[RpcRequest]) -> Vec<(String, Value)> {
+    requests
+        .iter()
+        .map(|request| (request.method.clone(), request.params["key"].clone()))
+        .collect()
+}
+
+/// The relay runs one connection's actions in strict FIFO order, each to completion before
+/// the next (`Sources/RelayServer/WSActionQueue.swift:3`), so a key's focus and key are
+/// queued back to back and focus still lands first, as Swift's `await` has it. The next
+/// key does not wait for the focus reply. Swift ignores the focus result (`try?`).
 #[tokio::test]
-async fn keys_go_out_in_order_without_waiting_for_each_reply() {
+async fn a_keys_focus_and_key_go_out_together_and_the_next_key_does_not_wait() {
     let (store, rpc, mut sent) = store_on_client();
-    let tab = tokio::spawn(store.send_key("w1", "s1", &Key::Tab));
-    let esc = tokio::spawn(store.send_key("w1", "s1", &Key::Esc));
-    let focus_tab = next_request(&mut sent).await;
-    let focus_esc = next_request(&mut sent).await;
-    assert_eq!(focus_tab.method, "surface.focus");
-    assert_eq!(focus_esc.method, "surface.focus");
-    answer(&rpc, &focus_esc);
-    answer(&rpc, &focus_tab);
-    let first = next_request(&mut sent).await;
-    let second = next_request(&mut sent).await;
+    let tab = store.send_key("w1", "s1", &Key::Tab);
+    let esc = store.send_key("w1", "s1", &Key::Esc);
     assert_eq!(
-        [&first.params["key"], &second.params["key"]],
-        ["tab", "esc"]
+        rpc.pending_count(),
+        4,
+        "all four are queued before any reply"
     );
-    answer(&rpc, &first);
-    answer(&rpc, &second);
+    let (tab, esc) = (tokio::spawn(tab), tokio::spawn(esc));
+    let requests = next_requests(&mut sent, 4).await;
+    assert_eq!(
+        methods_and_keys(&requests),
+        [
+            ("surface.focus".to_owned(), Value::Null),
+            ("surface.send_key".to_owned(), json!("tab")),
+            ("surface.focus".to_owned(), Value::Null),
+            ("surface.send_key".to_owned(), json!("esc")),
+        ]
+    );
+    for request in requests.iter().rev() {
+        answer(&rpc, request);
+    }
     within("tab", tab).await.unwrap().unwrap();
     within("esc", esc).await.unwrap().unwrap();
 }
 
+/// A focus that fails changes nothing: Swift's `try?` drops it and the key goes on.
+#[tokio::test]
+async fn a_failed_focus_still_sends_the_key() {
+    let (store, rpc, mut sent) = store_on_client();
+    let tab = tokio::spawn(store.send_key("w1", "s1", &Key::Tab));
+    let requests = next_requests(&mut sent, 2).await;
+    rpc.handle_incoming(
+        &json!({"id": requests[0].id, "ok": false, "error": {"code": "not_found", "message": "gone"}})
+            .to_string(),
+    );
+    answer(&rpc, &requests[1]);
+    within("tab", tab).await.unwrap().unwrap();
+    assert_eq!(
+        store.snapshot().input_status,
+        InputStatus::Sent("Sent tab".into())
+    );
+}
+
 /// Linux fix: in Swift a key's focus round trip lets a text typed after the key reach the
-/// relay first. The text waits until the key has gone out.
+/// relay first. Here the text is queued right after the key, before any reply.
 #[tokio::test]
 async fn a_text_typed_after_a_key_goes_out_after_the_key() {
     let (store, rpc, mut sent) = store_on_client();
-    let key = tokio::spawn(store.send_key("w1", "s1", &Key::Tab));
-    let text = tokio::spawn(store.send_text("w1", "s1", "a"));
-    let focus = next_request(&mut sent).await;
-    assert_eq!(focus.method, "surface.focus");
-    assert_eq!(rpc.pending_count(), 1, "the text waits for the key");
-    answer(&rpc, &focus);
-    let key_request = next_request(&mut sent).await;
-    let text_request = next_request(&mut sent).await;
-    assert_eq!(key_request.method, "surface.send_key");
-    assert_eq!(text_request.method, "surface.send_text");
-    answer(&rpc, &text_request);
-    answer(&rpc, &key_request);
+    let key = store.send_key("w1", "s1", &Key::Tab);
+    let text = store.send_text("w1", "s1", "a");
+    assert_eq!(
+        rpc.pending_count(),
+        3,
+        "the text does not wait for the focus reply"
+    );
+    let (key, text) = (tokio::spawn(key), tokio::spawn(text));
+    let requests = next_requests(&mut sent, 3).await;
+    let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(
+        methods,
+        ["surface.focus", "surface.send_key", "surface.send_text"]
+    );
+    for request in requests.iter().rev() {
+        answer(&rpc, request);
+    }
     within("the key", key).await.unwrap().unwrap();
     within("the text", text).await.unwrap().unwrap();
 }

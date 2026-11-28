@@ -641,7 +641,7 @@ impl SurfaceStore {
         };
         let params = json!({"workspace_id": workspace_id, "surface_id": surface_id, "text": text});
         let mut turn = self.begin_input();
-        let call = turn.request("surface.send_text", params, true);
+        let call = turn.request(None, "surface.send_text", params, true);
         Box::pin(async move {
             let result = call.await.and_then(require_ok).map(drop);
             turn.end(message, result)
@@ -668,11 +668,11 @@ impl SurfaceStore {
             json!({"workspace_id": workspace_id, "surface_id": surface_id, "text": single_line});
         let key_params = json!({"workspace_id": workspace_id, "surface_id": surface_id, "key": Key::Enter.encode()});
         let mut turn = self.begin_input();
-        let text = turn.request("surface.send_text", text_params, false);
+        let text = turn.request(None, "surface.send_text", text_params, false);
         Box::pin(async move {
             let result = match text.await.and_then(require_ok) {
                 Ok(_) => turn
-                    .request("surface.send_key", key_params, true)
+                    .request(None, "surface.send_key", key_params, true)
                     .await
                     .and_then(require_ok)
                     .map(drop),
@@ -683,8 +683,12 @@ impl SurfaceStore {
     }
 
     /// Sends one key. Focus is pinned first (errors ignored), because cmux only delivers
-    /// the synthesized key event to the focused surface. The status says Sending and the
-    /// focus request starts now; the key follows the focus reply.
+    /// the synthesized key event to the focused surface. The status says Sending, and the
+    /// focus and key requests are queued back to back now, unless an earlier send's input
+    /// has not gone out yet. Swift awaits the focus reply before it sends the key; the relay
+    /// runs one connection's actions in strict FIFO order, each to completion
+    /// (`Sources/RelayServer/WSActionQueue.swift:3`), so focus still lands first without the
+    /// next key waiting a round trip for it.
     ///
     /// # Errors
     ///
@@ -700,14 +704,9 @@ impl SurfaceStore {
         let params =
             json!({"workspace_id": workspace_id, "surface_id": surface_id, "key": encoded});
         let mut turn = self.begin_input();
-        let focus = self.start("surface.focus", focus);
+        let key = turn.request(Some(focus), "surface.send_key", params, true);
         Box::pin(async move {
-            let _ = focus.await;
-            let result = turn
-                .request("surface.send_key", params, true)
-                .await
-                .and_then(require_ok)
-                .map(drop);
+            let result = key.await.and_then(require_ok).map(drop);
             turn.end(format!("Sent {encoded}"), result)
         })
     }
@@ -749,9 +748,10 @@ enum First {
 
 /// One send's place in line (Linux fix). Swift starts each send's requests as its task
 /// reaches them, so a text typed after a key can reach the relay while the key waits for its
-/// focus reply, and lands first. A send's input requests (`surface.send_text` and
-/// `surface.send_key`) start only after the previous send's last one has, so input reaches
-/// the relay in the order it was typed, without waiting for replies.
+/// focus reply, and lands first. A send's input requests (`surface.send_text`, and
+/// `surface.send_key` with its `surface.focus`) start only after the previous send's last
+/// one has, so input reaches the relay in the order it was typed. Only a submit's Enter
+/// waits for a reply, its own text's, and later sends wait until that Enter has started.
 ///
 /// It also ends the status (Linux addition): Swift's `catch` always ends on `.failed`, and a
 /// send that stops before it ends, by panicking or at shutdown, says [`SEND_STOPPED`]
@@ -767,26 +767,34 @@ struct InputTurn {
 
 impl InputTurn {
     /// Starts an input request in turn: now when the previous send's input has gone out,
-    /// else once it has. After the `last` one, the next send may go.
+    /// else once it has. A `focus` (its params) is queued just before it, and its reply is
+    /// awaited and ignored, as Swift's `try?` does. After the `last` one, the next send may
+    /// go.
     fn request(
         &mut self,
+        focus: Option<Value>,
         method: &'static str,
         params: Value,
         last: bool,
     ) -> BoxFuture<'static, Result<RpcResponse, RpcCallError>> {
         let done = if last { self.done.take() } else { None };
         let store = self.store.clone();
-        match still_waiting(self.previous.take()) {
-            None => {
-                let call = store.start(method, params);
-                drop(done);
-                call
+        let start = move || {
+            let focus = focus.map(|focus| store.start("surface.focus", focus));
+            let call = store.start(method, params);
+            drop(done);
+            async move {
+                if let Some(focus) = focus {
+                    let _ = focus.await;
+                }
+                call.await
             }
+        };
+        match still_waiting(self.previous.take()) {
+            None => Box::pin(start()),
             Some(previous) => Box::pin(async move {
                 let _ = previous.await;
-                let call = store.start(method, params);
-                drop(done);
-                call.await
+                start().await
             }),
         }
     }

@@ -54,13 +54,17 @@
     the UI thread: `subscribe` switches the selection and blanks the old rows
     (`SurfaceStore.swift:30-33`), a send says Sending, and each starts its first request.
     They return the rest as a future, which runs on its own task, watched with
-    `Faults::watch`. No call waits for another's reply.
+    `Faults::watch`. A key's `surface.focus` and `surface.send_key` are queued together:
+    the relay runs one connection's actions in strict FIFO order, each to completion
+    (`Sources/RelayServer/WSActionQueue.swift:3`), so focus lands first as Swift's `await`
+    has it, and Swift ignores the focus result. Only a submit's Enter waits for a reply,
+    its own text's, and it holds later sends until it has started.
   - Requests reach the relay in the order they were started: `RpcClient::start` (new, with
     tests) queues a request when the call is made, and the queue is written in order.
     Racing subscribes are settled by the store, where the newest selection wins. The workspace
     store's calls and the battery refresh run on their own tasks too.
-  - Linux fix: a send's input requests (`surface.send_text`, `surface.send_key`) start only
-    after the previous send's last one has. In Swift a text typed after a key can reach the
+  - Linux fix: a send's input requests (`surface.send_text`, and `surface.send_key` with its
+    `surface.focus`) start only after the previous send's last one has. In Swift a text typed after a key can reach the
     relay while the key waits for its focus reply, and land first.
   - A call that panics raises the internal-error banner and ends that call alone. Its
     result is the banner's message ("internal error: <what> stopped unexpectedly. Restart
