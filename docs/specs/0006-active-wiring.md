@@ -104,8 +104,10 @@
   - a refused subscribe shows the store's error over a blank terminal;
   - a create that returns after ACTIVE appeared again changes nothing;
   - a close that returns after ACTIVE appeared again leaves a live surface with its chip.
-  - `tests/active.rs` runs on the wired `--demo` app, or on the plain shell where a test
-    only checks the queued actions. Unit tests cover the grid sync (rebuild on a new epoch
+  - `tests/active.rs` runs on the wired `--demo` app: the layout, composer, chips, LIVE
+    field, paste key, selection, drawer and back. The tests that only check the actions a
+    view queues run on the plain shell with nothing answering: the LIVE key sends, the
+    paste timing, the battery tap and the internal error banner. Unit tests cover the grid sync (rebuild on a new epoch
     or store, a diff that keeps the epoch, no work on an unchanged store) and the battery
     glyph.
 - **Out of scope**: the preferred surface set by opening a notification (M5); the artifact

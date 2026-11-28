@@ -279,6 +279,34 @@ fn the_saved_demo_flag_starts_demo_too() {
     assert!(wired.app().shell().vm.settings.demo_mode);
 }
 
+/// `WorkspaceView.swift:209-214` shows `DEMO` for the saved `demoMode` flag only. The fake-relay
+/// launch runs demo without it (`CmuxRemoteApp.swift:123`), and so does `--demo`.
+#[test]
+fn only_the_saved_demo_flag_shows_the_demo_badge() {
+    for (setup, badge) in [
+        (
+            Setup {
+                args: &["--demo"],
+                ..Setup::default()
+            },
+            false,
+        ),
+        (
+            Setup {
+                config: Some("demo_mode = true\n"),
+                ..Setup::default()
+            },
+            true,
+        ),
+    ] {
+        let mut wired = Wired::start(setup);
+        wired.wait_for_demo_workspaces();
+        wired.click("agent-lab");
+        wired.wait_until("claude-code on screen", |w| w.shows("SF-DEMO-1A"));
+        assert_eq!(wired.has_label("Demo mode active"), badge);
+    }
+}
+
 #[test]
 fn selecting_a_workspace_marks_it_seen_in_the_store() {
     let mut wired = Wired::start(Setup {
