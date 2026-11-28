@@ -23,6 +23,7 @@ base64 = "0.23.1"
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4"] }
 proptest = "1.12.0"
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

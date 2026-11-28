@@ -1,6 +1,6 @@
 [package]
 name = "cmux-term"
-description = "ANSI row parser, cell grid, glyph widths, and palette for cmux Remote terminal mirroring."
+description = "ANSI row parser, cell grid, glyph widths, palette, and selection model for cmux Remote terminal mirroring."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,10 @@ publish.workspace = true
 
 [dependencies]
 cmux-proto.workspace = true
+unicode-properties.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true
