@@ -132,6 +132,26 @@ fn glyphs_the_fonts_lack_keep_their_columns() {
     }
 }
 
+/// A grapheme of several scalars takes the columns of its scalars, not one column: the flag
+/// `🇺🇸` is two regional indicators, one column each, so the `a` after it starts at column 2.
+/// The zero-width space after the `a` makes the run's grapheme count equal its columns, which
+/// must not put the `a` on the flag.
+#[test]
+fn a_grapheme_of_several_columns_keeps_the_next_glyph_off_it() {
+    let mut harness = harness(surface(4, &["🇺🇸a\u{200B}"], CursorPos::new(-1, -1)));
+    harness.run();
+    let cell = cell_width(&harness);
+    let canvas = canvas_rect(&harness);
+    let glyphs = painted(&harness, 'a');
+    assert_eq!(glyphs.len(), 1, "{glyphs:?}");
+    let column_2 = canvas.left() + 16.0 + 2.0 * cell;
+    assert!(
+        (glyphs[0].0 - column_2).abs() < 0.1,
+        "a at {}, column 2 is {column_2}",
+        glyphs[0].0
+    );
+}
+
 /// Text the fonts hold is painted as one galley per run.
 #[test]
 fn ordinary_runs_stay_one_galley() {

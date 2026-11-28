@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use cmux_term::{
     Boundary, BoundaryDragSession, BoundaryDragUpdate, CellGrid, EpochChangeReason, FontMetrics,
     GesturePolicy, GridEpoch, GridGeometry, OverlayGeometry, Point, Selection, SelectionController,
-    SelectionPhase, TEXT_PRESENTATION_SELECTOR, TerminalLayoutPolicy,
+    SelectionPhase, TEXT_PRESENTATION_SELECTOR, TerminalLayoutPolicy, cell_columns,
 };
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Role, Sense, Shadow, Stroke,
@@ -488,16 +488,16 @@ pub fn paint_canvas(
             #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
             let expected = (run.columns as f64 * metrics.cell_width) as f32;
             let graphemes = if (galley.size().x - expected).abs() > RUN_WIDTH_TOLERANCE {
-                one_column_graphemes(&text, run.columns)
+                grapheme_columns(&text, run.columns)
             } else {
                 None
             };
             match graphemes {
                 Some(graphemes) => {
-                    for (index, grapheme) in graphemes.into_iter().enumerate() {
-                        // Indexes are below the run's column count.
+                    for (column, grapheme) in graphemes {
+                        // Columns are below the run's column count.
                         #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-                        let x = (index as f64 * metrics.cell_width) as f32;
+                        let x = (column as f64 * metrics.cell_width) as f32;
                         run_painter.text(
                             rect.min + vec2(x, 0.0),
                             Align2::LEFT_TOP,
@@ -569,15 +569,33 @@ pub const SCROLL_TO_BOTTOM_SECS: f32 = 0.25;
 /// every size; a glyph from a fallback font is a third of a column off or more.
 const RUN_WIDTH_TOLERANCE: f32 = 0.1;
 
-/// A run's graphemes when each takes one column, or `None` when they do not (a wide glyph, or
-/// a run whose display text does not split evenly), which keeps the run as one galley.
+/// Each grapheme of a run and the column it starts at, or `None` when there is nothing to place
+/// (a run of one column or none) or the text does not add up to the run's columns (a wide
+/// glyph's run), which keeps the run as one galley.
+///
+/// A grapheme takes the columns of its scalars, by the widths `RenderRow::new` laid the run
+/// out with: none for a zero-width scalar (`cmux_term::cell_columns` returns 0), and one for
+/// each other scalar, since a run of several columns merges only one-column cells. So the flag
+/// `🇺🇸`, two regional indicators, takes two columns. Counting widths per scalar inside the run
+/// also holds when a producer width span narrowed a wide scalar to one column.
 ///
 /// A **Linux improvement** over `TerminalView.swift:288-304`, which draws each run as one
 /// text: a glyph the bundled fonts lack falls back to a font with another advance, and in
 /// one galley it would push the rest of the run off its columns and under the run's clip.
-fn one_column_graphemes(text: &str, columns: usize) -> Option<Vec<&str>> {
-    let graphemes: Vec<&str> = text.graphemes(true).collect();
-    (graphemes.len() == columns && columns > 1).then_some(graphemes)
+fn grapheme_columns(text: &str, columns: usize) -> Option<Vec<(usize, &str)>> {
+    if columns < 2 {
+        return None;
+    }
+    let mut column = 0;
+    let placed: Vec<(usize, &str)> = text
+        .graphemes(true)
+        .map(|grapheme| {
+            let start = column;
+            column += grapheme.chars().filter(|c| cell_columns(*c) > 0).count();
+            (start, grapheme)
+        })
+        .collect();
+    (column == columns).then_some(placed)
 }
 
 /// The scanline darkening over the visible part of the canvas: one band in the first half of
@@ -1013,19 +1031,29 @@ mod tests {
     }
 
     #[test]
-    fn a_run_splits_into_graphemes_only_when_each_takes_one_column() {
+    fn each_grapheme_starts_at_the_columns_of_the_scalars_before_it() {
         assert_eq!(
-            one_column_graphemes("⎿ ● ", 4),
-            Some(vec!["⎿", " ", "●", " "])
+            grapheme_columns("⎿ ● ", 4),
+            Some(vec![(0, "⎿"), (1, " "), (2, "●"), (3, " ")])
         );
         // `e` and a combining acute are one grapheme in one column.
         assert_eq!(
-            one_column_graphemes("e\u{301}x", 2),
-            Some(vec!["e\u{301}", "x"])
+            grapheme_columns("e\u{301}x", 2),
+            Some(vec![(0, "e\u{301}"), (1, "x")])
         );
-        assert_eq!(one_column_graphemes("界", 2), None, "a wide glyph");
-        assert_eq!(one_column_graphemes("ab", 3), None);
-        assert_eq!(one_column_graphemes("a", 1), None, "nothing to split");
+        // A flag is two regional indicators, two columns; the zero-width space takes none.
+        assert_eq!(
+            grapheme_columns("🇺🇸a\u{200B}", 3),
+            Some(vec![(0, "🇺🇸"), (2, "a"), (3, "\u{200B}")])
+        );
+        // A producer span narrowed the wide `✅` to one column: the run merged it.
+        assert_eq!(
+            grapheme_columns("✅ok", 3),
+            Some(vec![(0, "✅"), (1, "o"), (2, "k")])
+        );
+        assert_eq!(grapheme_columns("界", 2), None, "a wide glyph's run");
+        assert_eq!(grapheme_columns("ab", 3), None);
+        assert_eq!(grapheme_columns("a", 1), None, "nothing to place");
     }
 
     #[test]
