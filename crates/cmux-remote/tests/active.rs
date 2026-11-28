@@ -30,6 +30,8 @@ fn options() -> Options {
 fn harness(app: CmuxApp, size: [f32; 2]) -> Harness<'static, CmuxApp> {
     Harness::builder()
         .with_size(size)
+        // A quarter second per frame: the long press, paste wait, and zoom tests count on it.
+        .with_step_dt(0.25)
         .with_max_steps(12)
         // Demo rows hold box-drawing and Hangul text; the app draws those with system fonts.
         .allow_missing_glyphs()
@@ -813,13 +815,48 @@ fn a_short_diagonal_or_outside_press_never_shows_copy() {
     assert!(!has_id(&harness, "TerminalCopySelectionButton"));
 }
 
-#[test]
-fn copy_puts_the_selection_on_the_clipboard_and_paste_reads_it_back() {
-    let mut harness = open("Selection Lab", COMPACT);
-    let (start, end) = (at(&harness, 0.22, 0.35), at(&harness, 0.68, 0.35));
-    press_and_drag(&mut harness, start, 0.5, end);
+/// The fixture's copy target (`Fixture` in `TerminalSelectionUITests.swift`): rows 69 to 71
+/// of the Selection Lab surface, and the column the exact selection ends on.
+const FIXTURE_FIRST_ROW: usize = 69;
+const FIXTURE_LAST_ROW: usize = 71;
+const FIXTURE_COPY_END_COLUMN: usize = 7;
+const FIXTURE_COPY_TEXT: &str = "COPY A  \n한글界\nCOPY B  ";
 
-    by_id(&harness, "TerminalCopySelectionButton").click();
+/// The center of a cell, like `renderedFixtureGeometry(in:).coordinate(in:row:column:)`: the
+/// canvas origin plus the left and top insets, at the terminal's font size.
+fn cell(harness: &Harness<'_, CmuxApp>, row: usize, column: usize) -> Pos2 {
+    let size = harness
+        .state()
+        .active_ui()
+        .terminal()
+        .map_or(8.0, |terminal| terminal.font_size());
+    #[allow(clippy::cast_possible_truncation)]
+    let points = size as f32;
+    let metrics = harness.ctx.fonts_mut(|f| {
+        let regular = theme::mono_font(points, theme::Weight::Regular);
+        let bold = theme::mono_font(points, theme::Weight::Bold);
+        cmux_term::FontMetrics::from_measurements(
+            size,
+            f64::from(f.glyph_width(&regular, '0')),
+            f64::from(f.glyph_width(&bold, '0')),
+            f64::from(f.row_height(&regular)),
+            f64::from(f.row_height(&bold)),
+        )
+    });
+    let canvas = rect(harness, "TerminalCanvasBackground");
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let (x, y) = (
+        cmux_term::LEFT_INSET + (column as f64 + 0.5) * metrics.cell_width,
+        cmux_term::TOP_INSET + (row as f64 + 0.5) * metrics.line_height,
+    );
+    #[allow(clippy::cast_possible_truncation)]
+    let offset = vec2(x as f32, y as f32);
+    canvas.min + offset
+}
+
+/// Taps the copy button and returns what reached the clipboard.
+fn copy_selection(harness: &mut Harness<'_, CmuxApp>) -> String {
+    by_id(harness, "TerminalCopySelectionButton").click();
     harness.step();
     let copied =
         harness
@@ -831,17 +868,86 @@ fn copy_puts_the_selection_on_the_clipboard_and_paste_reads_it_back() {
                 OutputCommand::CopyText(text) => Some(text.clone()),
                 _ => None,
             });
-    let Some(copied) = copied else {
-        panic!("copy did not reach the clipboard");
-    };
-    assert!(!copied.is_empty());
     harness.run();
-    assert!(!has_id(&harness, "TerminalCopySelectionButton"));
+    assert!(!has_id(harness, "TerminalCopySelectionButton"));
+    copied.unwrap_or_default()
+}
 
-    tap(&mut harness, "CommandPasteButton");
-    harness.event(Event::Paste(copied.clone()));
+/// `assertCopy(_:expected:verifyExistingPasteSurface: true)`: the copy is exact, and the
+/// paste key reads it back into the composer.
+fn assert_copy(harness: &mut Harness<'_, CmuxApp>, expected: &str) {
+    assert_eq!(copy_selection(harness), expected);
+    tap(harness, "CommandPasteButton");
+    harness.event(Event::Paste(expected.to_owned()));
     harness.run();
-    assert_eq!(value(&harness, "CommandComposerField"), copied);
+    assert_eq!(value(harness, "CommandComposerField"), expected);
+}
+
+/// `testStyledBlockColorAndCopy`, the copy half (`selectExactFixtureText`): a long press on
+/// the first fixture row dragged to the last copies the three rows exactly.
+#[test]
+fn copy_puts_the_selection_on_the_clipboard_and_paste_reads_it_back() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let start = cell(&harness, FIXTURE_FIRST_ROW, 0);
+    let end = cell(&harness, FIXTURE_LAST_ROW, FIXTURE_COPY_END_COLUMN);
+    press_and_drag(&mut harness, start, 0.5, end);
+    assert!(value(&harness, "TerminalViewport").contains("characters selected"));
+    assert_copy(&mut harness, FIXTURE_COPY_TEXT);
+}
+
+/// `testSelectionAcrossViewportEdges`: a drag from the first fixture row to the top right
+/// corner of the viewport selects, and both controls stay inside the window.
+#[test]
+fn a_selection_across_the_viewport_edges_keeps_its_controls_reachable() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let start = cell(&harness, FIXTURE_FIRST_ROW, 0);
+    let end = at(&harness, 0.97, 0.08);
+    press_and_drag(&mut harness, start, 0.5, end);
+    let window = Rect::from_min_size(Pos2::ZERO, COMPACT.into());
+    for id in [
+        "TerminalCopySelectionButton",
+        "TerminalCancelSelectionButton",
+    ] {
+        let control = rect(&harness, id);
+        assert!(window.contains_rect(control), "{id} at {control:?}");
+        assert!(control.width() >= 44.0 && control.height() >= 44.0, "{id}");
+    }
+}
+
+/// The desktop part of `testRotationZoomAndAccessibilitySelectionLifecycle`: a window resize
+/// (the analogue of a rotation) moves the viewport, a selection after it copies exactly, and
+/// the terminal still reports its rows after resizing back.
+#[test]
+fn a_resize_keeps_selection_and_copy_working() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let compact = rect(&harness, "TerminalViewport");
+    harness.set_size(REGULAR.into());
+    harness.run();
+    let regular = rect(&harness, "TerminalViewport");
+    assert_ne!(regular, compact);
+
+    let start = cell(&harness, FIXTURE_FIRST_ROW, 0);
+    let end = cell(&harness, FIXTURE_LAST_ROW, FIXTURE_COPY_END_COLUMN);
+    press_and_drag(&mut harness, start, 0.5, end);
+    let copy = rect(&harness, "TerminalCopySelectionButton");
+    assert!(copy.width() >= 44.0 && copy.height() >= 44.0, "{copy:?}");
+    assert_eq!(copy_selection(&mut harness), FIXTURE_COPY_TEXT);
+
+    harness.set_size(COMPACT.into());
+    harness.run();
+    assert_ne!(rect(&harness, "TerminalViewport"), regular);
+    assert!(!value(&harness, "TerminalViewport").is_empty());
+}
+
+/// `testReverseDragCopiesExactFixtureText`: a drag from column 2 back to column 0 copies
+/// "COP".
+#[test]
+fn a_reverse_drag_copies_the_exact_fixture_text() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let right = cell(&harness, FIXTURE_FIRST_ROW, 2);
+    let left = cell(&harness, FIXTURE_FIRST_ROW, 0);
+    press_and_drag(&mut harness, right, 0.5, left);
+    assert_copy(&mut harness, "COP");
 }
 
 #[test]
