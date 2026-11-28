@@ -88,7 +88,6 @@ Use the semantic names above.
 | `theme::ROW_RADIUS` | 8 | `WorkspaceListView.swift:61`, `:187`, `:341`: the error banner, the filter bar, and the cards; also the tab highlight |
 | `theme::SECTION_RADIUS` | 10 | `SettingsView.swift:197`, Settings sections |
 | `theme::PANEL_RADIUS` | 12 | `CmuxTheme.swift:115`, the `cmuxHairline` default |
-| `theme::CARD_RADIUS` | 14 | `CmuxTheme.swift:128`, `cmuxCard` |
 | `theme::STEP_RADIUS` | 4 | `SettingsView.swift:357`, the tutorial step numbers |
 | `theme::BADGE_RADIUS` | 3 | `ContentView.swift:148` and `WorkspaceListView.swift:305`, unread badges |
 | `theme::DISPLAY_TRACKING` | 0.4 pt | `CmuxTheme.swift:98`, letter spacing of display text |
