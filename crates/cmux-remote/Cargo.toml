@@ -24,6 +24,7 @@ cmux-client.workspace = true
 eframe.workspace = true
 log.workspace = true
 thiserror.workspace = true
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true
