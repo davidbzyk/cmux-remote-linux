@@ -24,8 +24,10 @@ cmux-client.workspace = true
 eframe.workspace = true
 log.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
+cmux-client = { workspace = true, features = ["test-support"] }
 egui_kittest.workspace = true
 egui_system_font_provider.workspace = true
 

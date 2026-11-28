@@ -78,11 +78,15 @@ pub fn show(ui: &mut Ui, vm: &mut ViewModel, bottom_inset: f32, actions: &mut Ve
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 18.0;
                     ui.label(theme::display("settings", 28.0).color(theme::INK));
+                    // Linux: the settings file could not be read or saved.
+                    if let Some(error) = &vm.settings.config_error {
+                        super::workspaces::error_banner(ui, error);
+                    }
                     guide(ui);
                     demo_section(ui, vm, actions);
                     connection_section(ui, vm, actions);
                     notifications_section(ui, vm, actions);
-                    device_section(ui, actions);
+                    device_section(ui, vm, actions);
                 });
             // `.safeAreaInset(edge: .bottom)` for the floating tab bar.
             ui.add_space(bottom_inset);
@@ -201,6 +205,15 @@ fn connection_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiActio
                     .color(theme::MUTED),
             );
         });
+        // Linux: where the pairing is kept.
+        if let Some(line) = &vm.settings.credential_status {
+            let color = if line.warning {
+                theme::ACCENT_YELLOW
+            } else {
+                theme::MUTED
+            };
+            wrapped(ui, &line.text, 11.0, color);
+        }
         let button = widgets::action_button(
             ui,
             Icon::ArrowClockwise,
@@ -268,8 +281,9 @@ fn notifications_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiAc
     });
 }
 
-fn device_section(ui: &mut Ui, actions: &mut Vec<UiAction>) {
+fn device_section(ui: &mut Ui, vm: &ViewModel, actions: &mut Vec<UiAction>) {
     widgets::section(ui, "device", |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
         if widgets::action_button(
             ui,
             Icon::Xmark,
@@ -284,6 +298,10 @@ fn device_section(ui: &mut Ui, actions: &mut Vec<UiAction>) {
         .clicked()
         {
             actions.push(UiAction::Unpair);
+        }
+        // Linux: the unpair step that failed.
+        if let Some(error) = &vm.settings.unpair_error {
+            wrapped(ui, error, 11.0, theme::ACCENT_RED);
         }
     });
 }

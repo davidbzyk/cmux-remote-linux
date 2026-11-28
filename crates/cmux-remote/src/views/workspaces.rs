@@ -140,7 +140,7 @@ pub fn show(
 ) {
     let now = ui.input(|i| i.time);
     let viewport_height = ui.available_height();
-    let refreshing = state.pull.refresh_started.is_some() && vm.workspaces.refreshing;
+    let refreshing = state.pull.refresh_started.is_some() && vm.workspace_activity.refreshing;
     state.pull.sync(refreshing, viewport_height, now);
     let pull_offset = state.pull.offset(viewport_height, refreshing, now);
 
@@ -567,7 +567,8 @@ fn name_galley(ui: &Ui, name: &str, max_width: f32) -> std::sync::Arc<egui::Gall
     })
 }
 
-fn error_banner(ui: &mut Ui, error: &str) {
+/// The red `!` banner under the list, also used for the Settings file banner.
+pub(crate) fn error_banner(ui: &mut Ui, error: &str) {
     widgets::bordered_frame(
         theme::SURFACE,
         theme::ERROR_BORDER,

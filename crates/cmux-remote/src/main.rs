@@ -27,9 +27,7 @@ fn run_app(options: Options) -> ExitCode {
     match cmux_remote::app::run(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            write_err(&format!(
-                "cmux-remote: could not open the window: {error}\n"
-            ));
+            write_err(&format!("cmux-remote: {error}\n"));
             ExitCode::FAILURE
         }
     }
