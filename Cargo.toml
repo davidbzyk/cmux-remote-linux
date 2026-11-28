@@ -24,6 +24,19 @@ thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4"] }
 proptest = "1.12.0"
 
+# GUI (crates/cmux-remote). egui's bundled fonts are off: the app ships its own fonts and
+# finds missing glyphs (Korean, CJK, emoji) through the system font fallback.
+eframe = { version = "0.37.0", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "system_fonts",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+egui_kittest = { version = "0.37.0", features = ["snapshot", "wgpu"] }
+log = "0.4.34"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
