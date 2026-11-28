@@ -326,25 +326,19 @@ impl Wiring {
         }
         for mut pending in std::mem::take(&mut self.history_pending) {
             match pending.take() {
-                Some(outcome) => self.finish_history(shell, &pending, outcome),
+                Some(outcome) => self.finish_history(shell, pending.read_id, outcome),
                 None => self.history_pending.push(pending),
             }
         }
     }
 
-    /// A history read's result reaches the view, unless ACTIVE appeared again since.
-    fn finish_history(
-        &mut self,
-        shell: &mut CmuxApp,
-        pending: &HistoryPending,
-        outcome: HistoryResult,
-    ) {
-        if shell.active_appearance() != pending.appearance {
-            return;
-        }
+    /// A history read's result reaches the view. The view takes only the answer to the read it
+    /// is waiting for. ACTIVE's appearance starts that wait afresh, and read ids never repeat,
+    /// so an answer from before ACTIVE appeared again matches nothing.
+    fn finish_history(&mut self, shell: &mut CmuxApp, read_id: u64, outcome: HistoryResult) {
         // The rows are measured against the live grid as it is now.
         self.sync(&mut shell.vm);
-        shell.vm.active.history_finished(pending.read_id, outcome);
+        shell.vm.active.history_finished(read_id, outcome);
     }
 
     /// The single place an ACTIVE call's result reaches the view.
@@ -618,7 +612,6 @@ impl Wiring {
                     &self.faults,
                     &self.notifier,
                     read_id,
-                    shell.active_appearance(),
                     read,
                 );
                 self.history_pending.push(pending);

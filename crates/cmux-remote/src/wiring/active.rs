@@ -136,8 +136,6 @@ pub(super) type HistoryResult = Result<TerminalHistoryResult, HistoryError>;
 pub(super) struct HistoryPending {
     /// The read's id, from [`UiAction::ReadHistory`].
     pub(super) read_id: u64,
-    /// How many times ACTIVE had appeared when the read was queued.
-    pub(super) appearance: u64,
     result: oneshot::Receiver<HistoryResult>,
 }
 
@@ -159,7 +157,6 @@ pub(super) fn spawn_history<F>(
     faults: &Faults,
     notifier: &ChangeNotifier,
     read_id: u64,
-    appearance: u64,
     read: F,
 ) -> HistoryPending
 where
@@ -167,7 +164,6 @@ where
 {
     HistoryPending {
         read_id,
-        appearance,
         result: spawn_reported(runtime, faults, notifier, HISTORY_READ, read),
     }
 }
@@ -293,7 +289,6 @@ mod tests {
             &faults,
             &ChangeNotifier::none(),
             7,
-            1,
             async { panic!("secret row text") },
         );
         let deadline = Instant::now() + Duration::from_secs(10);
