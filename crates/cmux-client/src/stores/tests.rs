@@ -1083,6 +1083,8 @@ async fn malformed_screen_frame_reads_the_subscribed_surface_again() {
     .await;
 }
 
+/// The skipped row also keeps the diff's revision from being marked applied (Linux fix): the
+/// screen is not the one the relay has at that revision.
 #[tokio::test]
 async fn diff_row_past_the_growth_guard_is_skipped_and_resyncs() {
     let rpc = Arc::new(StubRpc::new());
@@ -1100,6 +1102,11 @@ async fn diff_row_past_the_growth_guard_is_skipped_and_resyncs() {
     }));
 
     assert_eq!(rows(&store).len(), 2, "the grid did not grow");
+    assert_eq!(
+        store.snapshot().rev,
+        1,
+        "the refused diff's revision is not applied"
+    );
     eventually("read_text", || {
         has_call(&rpc.calls(), "surface.read_text", &[])
     })

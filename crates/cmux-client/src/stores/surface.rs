@@ -537,7 +537,11 @@ impl SurfaceStore {
                 DiffOp::Cursor { x, y } => internal.state.screen.cursor = CursorPos::new(*x, *y),
             }
         }
-        internal.state.rev = rev;
+        // Linux fix: a diff with a refused row is not the relay's screen at `rev`, so its
+        // revision is not recorded; the resync this asks for brings the screen back.
+        if !skipped {
+            internal.state.rev = rev;
+        }
         drop(internal);
         self.inner.notifier.notify();
         skipped.then(|| surface_id.to_owned())
