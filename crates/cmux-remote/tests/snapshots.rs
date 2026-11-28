@@ -16,6 +16,7 @@ use cmux_remote::app::{ActionMode, CmuxApp};
 use cmux_remote::cli::Options;
 use cmux_remote::views::splash;
 use cmux_remote::{sample, theme};
+use eframe::egui;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::{Harness, SnapshotResults};
 use egui_system_font_provider::SystemFontProvider;
@@ -158,6 +159,34 @@ fn active_and_drawer() {
         results.add(harness.try_snapshot(format!("drawer-{name}")));
     }
     results.unwrap();
+}
+
+/// The terminal viewport is painted opaque black, sampled from the rendered pixels rather
+/// than read from its `opaque-black` accessibility value: a point in the canvas's left
+/// inset, where no text, cursor, or selection is drawn.
+#[test]
+#[ignore = "needs a wgpu adapter"]
+fn the_terminal_viewport_paints_opaque_black() {
+    for (name, size) in sizes() {
+        let mut harness = shell(size);
+        click(&mut harness, "agent-lab");
+        let viewport = harness
+            .get_by(|node| node.author_id() == Some("TerminalViewport"))
+            .rect();
+        let point = egui::pos2(viewport.left() + 4.0, viewport.center().y);
+        let pixels_per_point = harness.ctx.pixels_per_point();
+        let image = harness.render().unwrap_or_else(|error| panic!("{error}"));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (x, y) = (
+            (point.x * pixels_per_point) as u32,
+            (point.y * pixels_per_point) as u32,
+        );
+        assert_eq!(
+            image.get_pixel(x, y).0,
+            [0, 0, 0, 255],
+            "{name} at {point:?}"
+        );
+    }
 }
 
 #[test]

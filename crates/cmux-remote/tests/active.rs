@@ -185,6 +185,22 @@ fn scroll_to_bottom_stays_between_file_attachment_and_submit() {
     }
 }
 
+/// The fills of the rectangles that cover all of `rect`.
+fn painted_under(harness: &Harness<'_, CmuxApp>, rect: Rect) -> Vec<Color32> {
+    fn walk(shape: &Shape, rect: Rect, out: &mut Vec<Color32>) {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, rect, out)),
+            Shape::Rect(r) if r.rect.contains_rect(rect) => out.push(r.fill),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &harness.output().shapes {
+        walk(&clipped.shape, rect, &mut out);
+    }
+    out
+}
+
 /// Every color painted by a shape that lies inside `rect`, from the shapes' fills and strokes.
 fn colors_in(harness: &Harness<'_, CmuxApp>, rect: Rect) -> Vec<Color32> {
     fn walk(shape: &Shape, rect: Rect, out: &mut Vec<Color32>) {
@@ -319,6 +335,14 @@ fn the_terminal_viewport_is_opaque_black() {
         let harness = open("agent-lab", size);
         assert!(has_id(&harness, "TerminalViewport"));
         assert_eq!(value(&harness, "TerminalCanvasBackground"), "opaque-black");
+        // The value is a constant, as in Swift; the paint behind it is checked too. The GPU
+        // snapshots sample the rendered pixel (`the_terminal_viewport_paints_opaque_black`).
+        assert_eq!(theme::TERMINAL_VIEWPORT_BG, Color32::BLACK);
+        let viewport = rect(&harness, "TerminalViewport");
+        assert!(
+            painted_under(&harness, viewport).contains(&theme::TERMINAL_VIEWPORT_BG),
+            "{size:?}"
+        );
         let submit = rect(&harness, "CommandSubmitButton");
         assert!(
             submit.width() <= 46.0 && submit.height() <= 46.0,
