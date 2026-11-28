@@ -949,18 +949,19 @@ fn hold_a_submit(wired: &mut Wired, command: &str) -> Hold {
 /// it returns: a desktop keeps typing in the field after a send.
 fn focus_comes_back_after(wired: &mut Wired, send: &Hold, command: &str) {
     wired.wait_until("the held submit", |_| send.started());
-    wired.harness.run_steps(3);
-    assert!(wired.disabled_and_focused("CommandComposerField").0);
+    wired.wait_until("the CMD field disabled while the submit is out", |w| {
+        w.disabled_and_focused("CommandComposerField").0
+    });
+    assert!(!send.finished());
     send.release();
     let sent = format!("Sent {command}");
-    wired.wait_until("the submit", |w| {
-        w.status() == sent && w.active().view.composer.draft.is_empty()
-    });
-    wired.harness.run_steps(2);
-    assert_eq!(
-        wired.disabled_and_focused("CommandComposerField"),
-        (false, true),
-        "the CMD field must be enabled and focused after a slow submit"
+    wired.wait_until(
+        "the CMD field enabled and focused after the slow submit",
+        |w| {
+            w.status() == sent
+                && w.active().view.composer.draft.is_empty()
+                && w.disabled_and_focused("CommandComposerField") == (false, true)
+        },
     );
 }
 
@@ -1101,28 +1102,29 @@ fn a_checksum_mismatch_reads_the_screen_again() {
 #[test]
 fn a_read_that_returns_after_a_surface_switch_does_not_paint() {
     let mut wired = Wired::start(configured_relay());
-    wired.open_agent_lab();
+    wired.wait_for_demo_workspaces();
+    // claude-code's subscribe ends with a read; it is held until codex is on screen.
     let late = wired.relay.hold_next("surface.read_text");
-    let rev = wired.active().surface.rev;
-    wired.relay.push(&PushFrame::ScreenChecksum(ScreenChecksum {
-        surface_id: "SF-DEMO-1A".to_owned(),
-        rev,
-        hash: "0000000000000000".to_owned(),
-    }));
-    wired.wait_until("the held resync", |_| late.started());
+    wired.click("agent-lab");
+    wired.wait_until("claude-code from its push", |w| {
+        w.shows("SF-DEMO-1A") && late.started()
+    });
 
     wired.click("codex");
-    wired.wait_until("codex on screen", |w| w.shows("SF-DEMO-1B"));
+    // Only claude-code's subscribe, held on its read, is still out.
+    wired.wait_until("codex on screen, its subscribe done", |w| {
+        w.shows("SF-DEMO-1B") && w.app().pending_actions() == 1
+    });
     let shown = wired.active().surface.rev;
     late.release();
-    // The late read answers with claude-code's text; the store drops it.
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
-        wired.harness.step();
-        assert!(wired.shows("SF-DEMO-1B"));
-        assert_eq!(wired.active().surface.rev, shown);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // The late read answers with claude-code's text; the store drops it, and the subscribe
+    // that made it reports.
+    wired.wait_until("the late read to be answered", |w| {
+        late.finished() && w.app().pending_actions() == 0
+    });
+    wired.harness.run_steps(2);
+    assert!(wired.shows("SF-DEMO-1B"));
+    assert_eq!(wired.active().surface.rev, shown);
 }
 
 #[test]
