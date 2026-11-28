@@ -268,9 +268,7 @@ impl CmuxApp {
 
     fn apply_local(&mut self) {
         if self.mode == ActionMode::Local {
-            for action in std::mem::take(&mut self.actions) {
-                sample::apply(&mut self.vm, &action);
-            }
+            sample::apply_all(&mut self.vm, std::mem::take(&mut self.actions));
         }
     }
 

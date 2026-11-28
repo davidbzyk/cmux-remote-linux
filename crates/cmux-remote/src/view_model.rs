@@ -6,6 +6,11 @@
 //! [`crate::app::CmuxApp::drain_actions`] and runs them against the stores.
 
 use std::collections::BTreeMap;
+use std::fmt;
+
+use cmux_proto::Key;
+
+use crate::active_state::ActiveState;
 
 /// The relay connection, as `WorkspaceStore.connection` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -228,6 +233,8 @@ pub struct ViewModel {
     pub inbox: InboxSummary,
     /// Settings values.
     pub settings: SettingsState,
+    /// The ACTIVE view: the subscribed terminal and the view state store results update.
+    pub active: ActiveState,
 }
 
 /// The four tabs (`AppTab`).
@@ -256,6 +263,29 @@ impl Tab {
             Tab::Inbox => "Inbox",
             Tab::Settings => "Settings",
         }
+    }
+}
+
+/// Text the user typed. `Debug` prints its length, never the text.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct TypedText(pub String);
+
+impl TypedText {
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for TypedText {
+    fn from(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+}
+
+impl fmt::Debug for TypedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TypedText(<{} bytes>)", self.0.len())
     }
 }
 
@@ -314,6 +344,79 @@ pub enum UiAction {
     TriggerTestNotification,
     /// UNPAIR THIS DEVICE (`onDisconnect`).
     Unpair,
+    /// `surfaceStore.subscribe(workspaceId:surfaceId:)`: switch the store to the surface,
+    /// subscribe, focus it, and read the full screen. Call
+    /// [`ActiveState::subscribe_finished`] when it returns, as `subscribeAndPinToBottom` does.
+    SubscribeSurface {
+        /// The surface's workspace.
+        workspace_id: String,
+        /// The surface.
+        surface_id: String,
+    },
+    /// `surfaceStore.unsubscribe(surfaceId:)`.
+    UnsubscribeSurface {
+        /// The surface.
+        surface_id: String,
+    },
+    /// `workspaceStore.refreshSurfaces(workspaceId:)`. Call
+    /// [`ActiveState::surfaces_refreshed`] when it returns.
+    RefreshSurfaces {
+        /// The workspace.
+        workspace_id: String,
+    },
+    /// `surfaceStore.sendText`. Report the result with [`ActiveState::input_finished`].
+    SendText {
+        /// The surface's workspace.
+        workspace_id: String,
+        /// The surface.
+        surface_id: String,
+        /// The text, sent as is.
+        text: TypedText,
+    },
+    /// `surfaceStore.sendKey`, which sends `surface.focus` first. Report the result with
+    /// [`ActiveState::input_finished`].
+    SendKey {
+        /// The surface's workspace.
+        workspace_id: String,
+        /// The surface.
+        surface_id: String,
+        /// The key.
+        key: Key,
+    },
+    /// `sendOK`: `sendText("OK")`, then `sendKey(.enter)`, stopping at the first failure.
+    /// Report the result with [`ActiveState::input_finished`].
+    SendOk {
+        /// The surface's workspace.
+        workspace_id: String,
+        /// The surface.
+        surface_id: String,
+    },
+    /// `surfaceStore.submitCommand`. Report the result with
+    /// [`ActiveState::submit_finished`].
+    SubmitCommand {
+        /// The surface's workspace.
+        workspace_id: String,
+        /// The surface.
+        surface_id: String,
+        /// The trimmed command.
+        command: TypedText,
+    },
+    /// `workspaceStore.createSurface(workspaceId:)`, which refreshes the surface list. Report
+    /// the result with [`ActiveState::surface_created`].
+    CreateSurface {
+        /// The workspace.
+        workspace_id: String,
+    },
+    /// `workspaceStore.closeSurface(workspaceId:surfaceId:)`, which refreshes the surface
+    /// list. Report the result with [`ActiveState::surface_closed`].
+    CloseSurface {
+        /// The workspace.
+        workspace_id: String,
+        /// The surface.
+        surface_id: String,
+    },
+    /// `hostStatusStore.refreshBattery()`: store the result in [`ActiveState::battery`].
+    RefreshBattery,
 }
 
 #[cfg(test)]
