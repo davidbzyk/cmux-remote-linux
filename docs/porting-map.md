@@ -64,8 +64,8 @@ the port behaves differently on purpose.
    performs. The checksum algorithm is instead pinned by vectors computed independently with
    Python's `hashlib`.
 8. **The `docs/specs/cmux-payload-samples/` fixtures were not copied.** They contain
-   machine-specific file paths. Sanitized copies arrive with M2, which is the first milestone to
-   parse those payloads.
+   machine-specific file paths. M2 did not port them either: its payload tests use small
+   hand-written samples. Sanitized copies are still to come.
 9. **`ok: false` without an error object is a failure.** Swift's `decodeResult` ignores `ok` and
    decodes the result anyway. `RpcResponse::decode_result` returns `ProtoError::NotOk`, so it
    agrees with `is_ok()`.
@@ -95,6 +95,7 @@ scheduled for the milestone that first needs it.
 | M4 | Reject key names that encode ambiguously (`ctrl++`, `ctrl+`), and settle how cmux names the plus key. |
 | M5 | Make `inbox::record_from_event` report why it fell back from the full-record decode. |
 | M6 | Store decoded bytes instead of base64 text in the upload and artifact types, add fallible constructors for requests the client builds, and port the iOS chunk and fetch continuity checks. |
+| later | The socket's inbound channel (`ws`, reader task to receive loop) is unbounded, as Swift's `AsyncStream` is. Each message is capped at 8 MiB, but a flood is not. Bound it, or apply backpressure on the reader, if a relay ever sends faster than the stores drain. |
 
 ## iOS app → Linux crates
 
@@ -126,8 +127,10 @@ scheduled for the milestone that first needs it.
 Every place the M2 port behaves differently from the Swift source, with its reason. The
 reasons are: **Linux addition** (new behavior, or a better choice for a desktop client, with the
 core algorithm unchanged), **safety guard** (bounded input stays bounded, nothing panics),
-**platform substitution** (an iOS facility replaced by its Linux counterpart), and **Swift bug
-fixed** (also in the next table). Everything not listed maps 1:1: the open sequence, the
+**platform substitution** (an iOS facility replaced by its Linux counterpart). Fixes for bugs in
+the Swift source are listed in [Swift bugs fixed in the port](#swift-bugs-fixed-in-the-port),
+with the Swift line and the test; a row here that touches one says so. Everything not listed
+maps 1:1: the open sequence, the
 backoff schedule (1, 2, 4, 8, 16, 30 s), the 10 s RPC deadline, the preflight and close-code
 mapping, the focus gate, newest selection wins, the 200-record inbox, the needs-input rules,
 lenient payload decoding and checksum reconcile.
@@ -135,36 +138,48 @@ lenient payload decoding and checksum reconcile.
 | # | Difference | Reason | Where |
 |---|---|---|---|
 | 1 | Inbound messages up to 8 MiB (`cmux_proto::MAX_INBOUND_MESSAGE_BYTES`) are accepted. URLSession's WebSocket default is 1 MB, which a large legal response can exceed. | Linux addition | `ws` |
-| 2 | Unpair also sends `DELETE /v1/devices/me` with the bearer read before the local wipe, best effort, so the relay forgets the device too. iOS only wipes the Keychain. | Linux addition | `auth::unregister`, `app::AppController::disconnect` |
+| 2 | Unpair also sends `DELETE /v1/devices/me` with the bearer read before the local wipe, so the relay forgets the device too. The result names the step that failed (read, wipe or revoke, `app::UnpairError`) and every failure is logged; the stores reset whatever fails. iOS only wipes the Keychain, and ignores a failed wipe (`try?`). | Linux addition | `auth::unregister`, `app::AppController::disconnect` |
 | 3 | A `cmux.reset` event resubscribes the active surface. iOS ignores it and keeps a stale screen until the next selection. | Linux addition | `session` |
 | 4 | A response whose error object is malformed fails its call at once with the id kept, instead of waiting out the 10 s deadline. | Linux addition | `rpc`, `cmux_proto::inbound` |
 | 5 | A malformed `screen.*` frame for the active surface asks for `surface.read_text`. iOS drops the frame. | Linux addition | `session`, `stores::surface` |
-| 6 | Liveness probe: every 30 s an open session calls `host.capabilities`; a timeout while the socket is still open forces a reconnect (`WsClient::force_reconnect`, close code 1006). The relay never pings, and a laptop that sleeps leaves a half-open TCP connection that URLSession would notice on iOS but tungstenite does not. | Linux addition | `session::LIVENESS_INTERVAL`, `ws::WsClient::is_open` |
+| 6 | Liveness probe: every 30 s an open session calls `host.capabilities` (skipped while the socket is closed); a timeout while the socket is still open forces a reconnect (`WsClient::force_reconnect`, close code 1006). The relay never pings, and a laptop that sleeps leaves a half-open TCP connection that URLSession would notice on iOS but tungstenite does not. | Linux addition | `session::LIVENESS_INTERVAL`, `ws::WsClient::is_open` |
 | 7 | The surface store keeps raw rows (`cmux_proto::Screen` plus an epoch) instead of a `CellGrid`; the view parses rows with `cmux-term`. Same frames accepted and rejected, same checksum. | Linux addition | `stores::surface` |
 | 8 | The test notification body says "desktop notification" and the round-trip body says "relay → cmux → events.stream → Linux" where Swift says iOS. | Linux addition | `app::AppController::trigger_test_notification` |
 | 9 | A failed `workspace.list` shows the Rust error's `Display` text where Swift shows `String(describing: error)`. | Platform substitution | `stores::workspace` |
 | 10 | Inside one `workspace.list` refresh the port applies the list and the selection fix in one update, then publishes alerts; Swift sets the list, publishes alerts, then fixes the selection. Neither awaits in between, so no observer can see the difference. | Platform substitution | `stores::workspace` |
-| 11 | The fake-relay switch (`CMUX_FAKE_RELAY=1`, `--cmux-fake-relay`) works in every build, not only DEBUG, and `--demo` is added. Both start demo mode, which is read-only and never dials out. | Linux addition | `config::AppOptions::resolve` |
+| 11 | The fake-relay switch (`CMUX_FAKE_RELAY=1`, `--cmux-fake-relay`) works in every build, not only DEBUG, and `--demo` is added. Both start demo mode, which is read-only and never dials out. `CMUX_REAL_RELAY=1` (or `--cmux-real-relay`) turns off only the fake-relay switch; `--demo` and the saved demo flag still start demo mode. | Linux addition | `config::AppOptions::resolve` |
 | 12 | Settings live in `$XDG_CONFIG_HOME/cmux-remote/config.toml` instead of `UserDefaults`, with the same keys and precedence (environment beats saved values, port 0 means 4399). | Platform substitution | `config` |
 | 13 | `AppController::set_options` and `set_local_notifications_enabled` replace SwiftUI's `@AppStorage` bindings. | Platform substitution | `app` |
 | 14 | A diff that writes a row at or past `diff::MAX_ROWS` resyncs. Swift grows the grid to any index the relay names. | Safety guard | `stores::surface` |
 | 15 | A `screen.full` with negative `cols`, a `rowsCount` outside `0..=MAX_ROWS`, or too many rows resyncs instead of building the grid. | Safety guard (and Swift bug fixed, see below) | `stores::surface` |
-| 16 | HTTP response bodies are capped at 1 MiB, and chunked transfer encoding is refused. The pairing routes answer with small, `Content-Length` bodies. | Safety guard | `http` |
+| 16 | HTTP response bodies are capped at 1 MiB, and chunked (any non-identity) transfer encoding is refused. The pairing routes answer with small, `Content-Length` bodies. These refusals, and a request head refused by row 17, are terminal `AuthError::InvalidRelayResponse` errors that name the cause, because a retry gets the same answer; timeouts, connection errors and malformed responses stay retryable, as `URLError` is in Swift. | Safety guard | `http`, `auth` |
 | 17 | HTTP request heads refuse control bytes and spaces in the host, path and bearer, so no value can inject a header line. | Safety guard | `http` |
-| 18 | Every Secret Service call times out after 10 s, so a locked or hung keyring cannot hang the app. If no provider answers the first connection, the file store is used for the rest of the run. | Safety guard | `credentials` |
+| 18 | Every Secret Service call times out after 10 s, so a locked or hung keyring cannot hang the app. If no provider answers the first connection, the file store is used for the rest of the run; the reason is logged and kept for Settings (`AutoStore::status`, `AppController::credential_status`). When the keyring answers but holds no pairing while the `0600` file does (left by an earlier fallback), the pairing moves into the keyring and the file copy is deleted. | Safety guard | `credentials`, `app` |
 | 19 | `CMUX_PORT` must be a valid port above 0; anything else falls back to the saved port. | Safety guard | `config` |
 | 20 | `LiveRelaySession::open` re-checks its generation under the lock before publishing the RPC client, because tokio may run `close` on another thread. | Safety guard | `session` |
 | 21 | `close` empties the session's store slot, and socket callbacks hold `Weak` references, so a closed session frees its stores. Swift relies on ARC with `[weak self]`. | Safety guard | `session` |
 | 22 | Credentials are kept in Secret Service (the `secret-service` crate) under the service `cmux-remote`, falling back to a `0600` file in `$XDG_STATE_HOME/cmux-remote/` when no keyring answers. iOS uses the Keychain. | Platform substitution | `credentials` |
-| 23 | tokio-tungstenite and a minimal HTTP/1.1 client replace URLSession. The 60 s idle timeout and the close codes 0 (no close frame) and 1005 (close frame without a code) copy URLSession's behavior. | Platform substitution | `ws`, `http` |
+| 23 | tokio-tungstenite and a minimal HTTP/1.1 client replace URLSession. HTTP requests use URLSession's 60 s idle timeout; the WebSocket handshake has a 60 s total deadline instead (row 38). The close codes 0 (no close frame) and 1005 (close frame without a code) copy URLSession's behavior. | Platform substitution | `ws`, `http` |
 | 24 | `appVersion` in the hello comes from the crate version instead of the bundle version. | Platform substitution | `session::SessionConfig` |
-| 25 | When two keys convert to the same name (for example `updated_at` and `updatedAt`), the decoder takes the first one in the payload; Swift's `convertFromSnakeCase` behavior in that case is unspecified. | Platform substitution | `decoding` |
+| 25 | When two keys convert to the same name (for example `updated_at` and `updatedAt`), a key already in Swift form wins, and between two renamed keys the one that sorts first wins. The payload's own order is not available, because `serde_json` is built without `preserve_order`. Swift's `convertFromSnakeCase` leaves the winner unspecified. | Platform substitution | `decoding::swift_keys` |
 | 26 | The demo `on_subscribe` hook is synchronous; Swift awaits an async hook. Either way the demo screen is in the store before the subscribe call returns. | Platform substitution | `demo::DemoRpcDispatch` |
 | 27 | Demo screens are scrubbed: user names and hosts read `you@my-mac`, addresses read `100.x.y.z`. | Platform substitution (no personal data in the repo) | `demo::screens` |
 | 28 | The demo's column count is a local port of `ANSIParser` plus `TerminalCellWidth`, because `cmux-client` does not depend on `cmux-term`. | Platform substitution | `demo::terminal_columns` |
 | 29 | `connect` drops the `localNotificationsEnabled` parameter, which only fed APNs registration. | Platform substitution | `session` |
 | 30 | The APNs registrar, the hardening check, the splash screen and localization are not ported. | Platform substitution | — |
 | 31 | The demo file-feature fixtures and `file.upload` wait for M6 with the other remote-file features; `RemoteFilesHook` is the seam. | Platform substitution (scheduled) | `session::RemoteFilesHook` |
+| 32 | At most 256 texts wait in the send queue (`ws::MAX_QUEUED_SENDS`); a send past that is dropped and logged. Swift's queue is unbounded. Queued requests are also withdrawn when their call ends (see the stale-send fix below). | Safety guard | `ws` |
+| 33 | After `RpcClient::close`, a call fails at once with `Closed` instead of being queued and waiting out the 10 s deadline. | Linux addition | `rpc` |
+| 34 | `cancel` is never held up by a send stuck on a full socket: taking the writer and writing both race the cancel token. URLSession's `cancel` does not wait for sends; tokio-tungstenite's sink would. | Platform substitution | `ws::TungsteniteConnection` |
+| 35 | The socket keeps the reason it last closed (`WsClient::last_close_reason`) for the UI. A frame over the inbound cap reads "message too large", and an error after the handshake reads as a stream error, never "handshake failed". | Linux addition | `ws` |
+| 36 | On `cancel` the client writes a `1001` close frame and waits at most 1 s for the write before it drops the socket. URLSession's `cancel(with: .goingAway, reason:)` returns at once and closes in the background. | Platform substitution | `ws::CLOSE_FRAME_WAIT` |
+| 37 | The bearer is a `BearerToken`: redacted `Debug`, no `Display`, and one accessor that builds the `Authorization` header. Swift keeps a plain `String`. | Safety guard | `auth::BearerToken`, `http` |
+| 38 | The WebSocket handshake has a 60 s total deadline. URLSession's 60 s `timeoutIntervalForRequest` is an idle timeout, so a relay that trickles the handshake would hold it longer. | Safety guard | `ws::HANDSHAKE_TIMEOUT` |
+| 39 | A settings file that exists but cannot be read or parsed is an error the UI can show (`config::ConfigError`), and the defaults are used. The next save first moves the file to `config.toml.bad` instead of overwriting it. A missing file still gives the defaults, as a fresh `UserDefaults` does. | Linux addition | `config::AppConfig::load`, `save` |
+| 40 | A credential store failure gets its own banner, naming the keyring or file problem. Swift maps it to "The relay returned an invalid response.", since the iOS Keychain rarely fails. | Linux addition | `app::connection_message` |
+| 41 | Every unpair and reconnect starts a new controller generation. A bootstrap queued earlier does nothing, the old session stops preparing credentials at once (a registration in flight is dropped, never stored), and a later bootstrap waits until any running unpair wipe has finished. Swift's wipe is synchronous on the main actor, so it needs none of this; the generation check also fixes a Swift race (see below). | Linux addition (and Swift bug fixed) | `app`, `session::LiveRelaySession::cancel_preparation`, `retrier` |
+| 42 | `on_stores_ready` installs a session's stores only while that session is still the active one, as `on_failure` already checks. Swift needs no check: the main actor runs it right after the session's own generation check. | Safety guard | `app` |
+| 43 | `cmux-client` logs through the `log` facade: error kinds only (an `RpcCallError::kind`, an I/O error kind, a credential or close reason), never the bearer, typed text or rows. Swift uses `os_log`. | Platform substitution | `ws`, `credentials`, `app`, `stores::surface`, `config` |
 
 ### Swift bugs fixed in the port
 
@@ -173,7 +188,10 @@ lenient payload decoding and checksum reconcile.
 | `Stores/RPCDecoding.swift:61` | The needs-input alert reads `ts`, then `updated_at`. The payload is decoded with `SharedKitJSON.snakeCaseDecoder` (line 25), which turns `updated_at` into `updatedAt`, so that lookup never matches and the alert falls back to the current time. Found by reading; not reproduced on a device. | The port reads `updatedAt`. Test: `decoding::tests::needs_input_alert_reads_updated_at`. |
 | `Stores/NotificationStore.swift:25-31` | Evicting past 200 records removes each evicted id from `seenIds` and `readIds`, even when a newer record with the same id is still in the list. That newer copy then shows unread, and the next duplicate raises a second banner. | The port forgets an id only when no kept record carries it. Test: `stores::tests::evicting_an_old_duplicate_keeps_the_newer_copy_read_and_seen`. |
 | `Stores/SurfaceStore.swift:298` | `requestFull` builds the screen at `rev + 1`, which traps when `rev` is `Int.max`. | Saturating add. Test: `stores::tests::read_text_at_max_rev_does_not_overflow`. |
-| `Stores/SurfaceStore.swift:128` (with `Terminal/CellGrid.swift:16`) | A `screen.full` with a negative `rowsCount` builds `CellGrid(rows:)` with a negative count, and `Array(repeating:count:)` traps. | The frame is rejected and the store asks for `surface.read_text`. Test: `stores::tests::full_frame_with_negative_row_count_resyncs_instead_of_trapping`. |
+| `Stores/SurfaceStore.swift:128` (with `Terminal/CellGrid.swift:16`) | A `screen.full` with a negative `rowsCount` builds `CellGrid(cols:rows:)` with a negative count, and `Array(repeating:count:)` traps. | The frame is rejected and the store asks for `surface.read_text`. Test: `stores::tests::full_frame_with_negative_row_count_resyncs_instead_of_trapping`. |
+| `Network/WSClient.swift:79` with `Network/RPCClient.swift:41-45` | A send made while the socket is down is queued. The call's 10 s timeout only fails the call, and the text stays queued, so after the reconnect the Mac runs a command whose caller already gave up (a retry runs it twice). | Each queued request carries its RPC id and is withdrawn when its call times out, is dropped or fails. Tests: `ws::tests::a_timed_out_request_is_withdrawn_and_never_sent_after_the_reconnect`, `ws::tests::a_cancelled_or_failed_request_is_withdrawn_from_the_queue`. |
+| `Network/EndpointPolicy.swift:22` | `Int($0)` accepts leading zeros and a sign, so `100.064.0.1` and `+100.64.0.1` pass the `100.64.0.0/10` check. glibc's resolver reads `064` as octal, so on Linux the first dials `100.52.0.1`, outside the tailnet (verified with `getent ahostsv4`; Apple's resolver not checked). The second is not an address at all and would go to DNS. | Octets are parsed strictly with `Ipv4Addr::from_str`. Test: `endpoint::tests::rejects_leading_zeros_and_signs_that_resolvers_read_as_another_address`. |
+| `CmuxRemoteApp.swift:284-296` with `:300-312` | `reconnect` starts a task that awaits `session.close()` and then calls `bootstrapOnce`. An unpair in between wipes the Keychain and clears `bootstrapped`, so the task bootstraps and registers a new pairing, undoing the unpair. | `reconnect` passes its generation to the bootstrap, and an unpair starts a new one (row 41). Test: `app::tests::an_unpair_right_after_a_reconnect_is_not_undone`. |
 
 ## Relay side
 

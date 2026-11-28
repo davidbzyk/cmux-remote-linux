@@ -39,13 +39,16 @@
   finite). New for Linux: `DELETE /v1/devices/me` on unpair.
 - **Credential retry**: only relay-unavailable and transport failures retry, with
   `Retry-After` or a doubling delay capped at 30 s.
-- **WebSocket** (`WSClient`): generations guard every callback; sends queue until the
-  delegate-open hook finishes, then flush in order; the queue survives reconnects but not a
-  public reconnect or close; backoff 1, 2, 4, 8, 16, 30 s resets only after an open; each
-  reconnect runs the credential preflight first, and a terminal preflight failure stops the
-  loop with 4401 (pairing removed), 4403 (denied) or 4500 (anything else). The handshake and
-  HTTP requests use URLSession's 60 s idle timeout. A drop with no close frame reports close
-  code 0, and a close frame without a code reports 1005, as URLSession does.
+- **WebSocket** (`WSClient`): generations guard every callback; sends queue while the socket
+  is not open, and the queue flushes in order once the delegate-open hook has finished. Sends
+  made during the open hook (the hello, the resubscribe) go out at once, so they can precede
+  older queued texts, as in Swift. The queue survives reconnects but not a public reconnect or
+  close; backoff 1, 2, 4, 8, 16, 30 s resets only after an open; each reconnect runs the
+  credential preflight first, and a terminal preflight failure stops the loop with 4401
+  (pairing removed), 4403 (denied) or 4500 (anything else). HTTP requests use URLSession's
+  60 s idle timeout; the WebSocket handshake has a 60 s total deadline (a Linux safety guard,
+  since URLSession's is idle-based). A drop with no close frame reports close code 0, and a
+  close frame without a code reports 1005, as URLSession does.
 - **RPC**: string ids, a 10 s deadline per call, a dropped call frees its slot, late
   responses are ignored, push frames go to one handler.
 - **Open sequence**: hello, remote-file init (M6 seam), resubscribe the active surface,
@@ -56,13 +59,16 @@
   by id and only raises banners for needs-input and the user's test.
 - **App controller** (`app::AppController`): bootstrap once, refusing an empty or
   non-Tailscale host; swap in the stores a session or demo mode builds; map auth failures and
-  close codes to the Swift banner texts; reconnect; unpair (wipe, then revoke on the relay);
+  close codes to the Swift banner texts; reconnect; unpair (wipe, then revoke on the relay,
+  reporting the step that failed; a bootstrap queued before it never re-pairs);
   the test notification with its relay round trip; demo bootstrap with the inbox filled after
   1.5 s. Its methods return at once and run on the tokio runtime handle the app passes in.
 - **Settings** (`config`): a TOML file under `$XDG_CONFIG_HOME/cmux-remote/` replaces
-  `UserDefaults`. `CMUX_HOST` and `CMUX_PORT` beat saved values, port 0 means 4399, and
-  `--demo`, `CMUX_FAKE_RELAY=1` or `--cmux-fake-relay` start demo mode unless
-  `CMUX_REAL_RELAY=1` or `--cmux-real-relay` opts out.
+  `UserDefaults`. `CMUX_HOST` and `CMUX_PORT` beat saved values, port 0 means 4399.
+  `--demo` or the saved demo flag start demo mode. `CMUX_FAKE_RELAY=1` or
+  `--cmux-fake-relay` start it too, unless `CMUX_REAL_RELAY=1` or `--cmux-real-relay` opts
+  out; that opt-out covers only the fake relay, not `--demo` or the saved flag. A settings
+  file that cannot be parsed is reported and kept as `config.toml.bad` on the next save.
 
 ## Divergences
 

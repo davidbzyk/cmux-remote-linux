@@ -65,9 +65,9 @@ pub const DEFAULT_PORT: u16 = 4399;
 /// The largest inbound WebSocket message the client accepts: 8 MiB.
 ///
 /// The biggest response the contract allows is a terminal-artifact thumbnail of
-/// [`artifact::TerminalArtifactLimits::MAX_THUMBNAIL_BYTES`], which is about 5.6 MiB once
-/// base64-encoded. Relay 1.1.4 closes the connection instead of sending any message over its
-/// 2 MiB outbound queue, so in practice messages stay far below this cap.
+/// [`artifact::TerminalArtifactLimits::MAX_THUMBNAIL_BYTES`] (4 MiB), which is about 5.3 MiB
+/// (5.6 MB) once base64-encoded. Relay 1.1.4 cannot send any message over its 2 MiB outbound
+/// queue (it closes the connection instead), so from that relay nothing over 2 MiB arrives.
 pub const MAX_INBOUND_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
