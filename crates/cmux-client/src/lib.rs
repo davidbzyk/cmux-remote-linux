@@ -9,6 +9,8 @@
 pub mod auth;
 pub mod credentials;
 pub mod decoding;
+pub mod demo;
+pub mod dispatch;
 pub mod endpoint;
 pub mod http;
 pub mod retrier;
