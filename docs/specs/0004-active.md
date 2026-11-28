@@ -50,6 +50,11 @@
     unambiguously, such as Ctrl with `+`, are not sent. Enter submits in CMD mode.
   - Ctrl+wheel and touchpad pinch zoom in place of the pinch gesture, with the same 8-32 pt
     clamp. The paste button reads the clipboard through egui.
+  - Focus stays in the field after a send: Enter and the submit button keep it, and a click
+    on a deck control hands it back (on iOS deck buttons never take first responder). Only
+    the dismiss key drops it.
+  - The wheel and the touchpad scroll the terminal; a mouse drag neither scrolls nor selects,
+    and a long press selects as on iOS. Scroll to bottom moves only the vertical offset.
   - Swift bug fixed: picking a surface of another workspace in the drawer lands on that
     workspace's first surface, because the `selectedId` change runs `switchWorkspace`.
 - **Tests**: `CommandComposerTests` (composer, translator, accessory layout vectors), the
