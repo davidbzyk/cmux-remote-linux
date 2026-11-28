@@ -1,0 +1,141 @@
+//! Headless tests of the terminal canvas on its own: what it paints for a given surface, and
+//! that hostile frames cannot make it panic. They inspect the shapes egui produced, so they
+//! need no GPU.
+
+use cmux_proto::CursorPos;
+use cmux_remote::active_state::SurfaceState;
+use cmux_remote::theme::{self, Weight};
+use cmux_remote::views::terminal::{self, Insets, TerminalUi};
+use eframe::egui::{Rect, Shape, pos2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+
+const SIZE: [f32; 2] = [430.0, 400.0];
+
+/// What the harness draws: a surface and the terminal's view state.
+struct Canvas {
+    surface: SurfaceState,
+    terminal: TerminalUi,
+}
+
+fn surface(cols: i64, rows: &[&str], cursor: CursorPos) -> SurfaceState {
+    let mut surface = SurfaceState::default();
+    surface.begin_subscribe("WS", "SF");
+    let rows: Vec<String> = rows.iter().map(|row| (*row).to_owned()).collect();
+    let count = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+    surface.apply_screen_full("SF", 1, cols, count, &rows, cursor);
+    surface
+}
+
+fn harness(surface: SurfaceState) -> Harness<'static, Canvas> {
+    let terminal = TerminalUi::new(&surface, false, 0);
+    Harness::builder()
+        .with_size(SIZE)
+        .with_step_dt(0.25)
+        .with_max_steps(12)
+        // The glyphs under test are missing from the bundled fonts on purpose.
+        .allow_missing_glyphs()
+        .with_context_setup(theme::install)
+        .build_ui_state(
+            |ui, canvas: &mut Canvas| {
+                let area = ui.max_rect();
+                let insets = Insets {
+                    top: 0.0,
+                    bottom: 0.0,
+                    safe_bottom: 0.0,
+                };
+                terminal::show(
+                    ui,
+                    area,
+                    &canvas.surface,
+                    insets,
+                    0,
+                    &mut canvas.terminal,
+                    true,
+                );
+            },
+            Canvas { surface, terminal },
+        )
+}
+
+/// The width of one column at the harness's 8 pt font.
+fn cell_width(harness: &Harness<'_, Canvas>) -> f32 {
+    harness
+        .ctx
+        .fonts_mut(|f| f.glyph_width(&theme::mono_font(8.0, Weight::Regular), '0'))
+}
+
+fn canvas_rect(harness: &Harness<'_, Canvas>) -> Rect {
+    harness
+        .get_by(|node| node.author_id() == Some("TerminalCanvasBackground"))
+        .rect()
+}
+
+/// Every painted glyph `chr`: its left edge, its advance, and the clip it was painted under.
+fn painted(harness: &Harness<'_, Canvas>, chr: char) -> Vec<(f32, f32, Rect)> {
+    let mut found = Vec::new();
+    for clipped in &harness.output().shapes {
+        let Shape::Text(text) = &clipped.shape else {
+            continue;
+        };
+        for row in &text.galley.rows {
+            for glyph in row.row.glyphs.iter().filter(|g| g.chr == chr) {
+                let left = text.pos.x + row.pos.x + glyph.pos.x;
+                found.push((left, glyph.advance_width, clipped.clip_rect));
+            }
+        }
+    }
+    found
+}
+
+/// The bundled fonts lack `⎿` and `✓`, so their fallback glyphs are wider or narrower than a
+/// column. Claude Code prints `⎿` in front of most tool lines: the rest of the run must keep
+/// its columns, and its last glyph must not be clipped ("Read 218 line").
+///
+/// The row's runs: `⎿ Read 218 lines ⏺ ` (19 columns; `⏺` is drawn as `●`), then `✓`
+/// (2 columns).
+#[test]
+fn glyphs_the_fonts_lack_keep_their_columns() {
+    let mut harness = harness(surface(
+        21,
+        &["⎿ Read 218 lines ⏺ ✓"],
+        CursorPos::new(-1, -1),
+    ));
+    harness.run();
+    let cell = cell_width(&harness);
+    let canvas = canvas_rect(&harness);
+    let column = |n: f32| canvas.left() + 16.0 + n * cell;
+
+    for (chr, at) in [('⎿', 0.0), ('s', 15.0), ('●', 17.0), ('✓', 19.0)] {
+        let glyphs = painted(&harness, chr);
+        assert_eq!(glyphs.len(), 1, "{chr}: {glyphs:?}");
+        let (left, advance, clip) = glyphs[0];
+        assert!(
+            (left - column(at)).abs() < 0.1,
+            "{chr} at {left}, column {at} is {}",
+            column(at)
+        );
+        let visible = advance.min(cell);
+        assert!(
+            clip.contains(pos2(left + visible - 0.01, clip.center().y)),
+            "{chr}: {left} + {visible} clipped by {clip:?}"
+        );
+    }
+}
+
+/// Text the fonts hold is painted as one galley per run.
+#[test]
+fn ordinary_runs_stay_one_galley() {
+    let mut harness = harness(surface(11, &["hello world"], CursorPos::new(-1, -1)));
+    harness.run();
+    let galleys: Vec<String> = harness
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(galleys, ["hello world"]);
+}

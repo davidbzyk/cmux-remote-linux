@@ -19,6 +19,8 @@ use eframe::egui::{
     StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::active_state::SurfaceState;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Weight};
@@ -485,9 +487,33 @@ pub fn paint_canvas(
             } else {
                 Cow::Borrowed(run.text.as_str())
             };
-            painter
-                .with_clip_rect(rect.intersect(painter.clip_rect()))
-                .text(rect.min, Align2::LEFT_TOP, text, font, color);
+            let run_painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+            let galley = run_painter.layout_no_wrap(text.clone().into_owned(), font.clone(), color);
+            // Run widths are small column counts; the product is exact enough for drawing.
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let expected = (run.columns as f64 * metrics.cell_width) as f32;
+            let graphemes = if (galley.size().x - expected).abs() > RUN_WIDTH_TOLERANCE {
+                one_column_graphemes(&text, run.columns)
+            } else {
+                None
+            };
+            match graphemes {
+                Some(graphemes) => {
+                    for (index, grapheme) in graphemes.into_iter().enumerate() {
+                        // Indexes are below the run's column count.
+                        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                        let x = (index as f64 * metrics.cell_width) as f32;
+                        run_painter.text(
+                            rect.min + vec2(x, 0.0),
+                            Align2::LEFT_TOP,
+                            grapheme,
+                            font.clone(),
+                            color,
+                        );
+                    }
+                }
+                None => run_painter.galley(rect.min, galley, color),
+            }
             if run.attr.underline && run.columns > 0 {
                 let thickness = (font_size / 12.0).max(1.0);
                 painter.rect_filled(
@@ -537,6 +563,22 @@ pub fn paint_canvas(
             );
         }
     }
+}
+
+/// How far a run's laid-out width may differ from its columns before each grapheme is placed
+/// at its own column. Text the bundled fonts hold lays out within 0.02 pt of its columns at
+/// every size; a glyph from a fallback font is a third of a column off or more.
+const RUN_WIDTH_TOLERANCE: f32 = 0.1;
+
+/// A run's graphemes when each takes one column, or `None` when they do not (a wide glyph, or
+/// a run whose display text does not split evenly), which keeps the run as one galley.
+///
+/// A **Linux improvement** over `TerminalView.swift:288-304`, which draws each run as one
+/// text: a glyph the bundled fonts lack falls back to a font with another advance, and in
+/// one galley it would push the rest of the run off its columns and under the run's clip.
+fn one_column_graphemes(text: &str, columns: usize) -> Option<Vec<&str>> {
+    let graphemes: Vec<&str> = text.graphemes(true).collect();
+    (graphemes.len() == columns && columns > 1).then_some(graphemes)
 }
 
 /// The scanline darkening over the visible part of the canvas: one band in the first half of
@@ -939,6 +981,22 @@ mod tests {
             ui_state.zoom(factor, 0.0);
             assert_eq!(ui_state.font_size(), 8.0, "{factor}");
         }
+    }
+
+    #[test]
+    fn a_run_splits_into_graphemes_only_when_each_takes_one_column() {
+        assert_eq!(
+            one_column_graphemes("⎿ ● ", 4),
+            Some(vec!["⎿", " ", "●", " "])
+        );
+        // `e` and a combining acute are one grapheme in one column.
+        assert_eq!(
+            one_column_graphemes("e\u{301}x", 2),
+            Some(vec!["e\u{301}", "x"])
+        );
+        assert_eq!(one_column_graphemes("界", 2), None, "a wide glyph");
+        assert_eq!(one_column_graphemes("ab", 3), None);
+        assert_eq!(one_column_graphemes("a", 1), None, "nothing to split");
     }
 
     #[test]
