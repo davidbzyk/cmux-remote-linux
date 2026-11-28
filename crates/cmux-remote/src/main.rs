@@ -24,12 +24,11 @@ fn main() -> ExitCode {
 }
 
 fn run_app(options: Options) -> ExitCode {
+    cmux_remote::logging::install();
     match cmux_remote::app::run(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            write_err(&format!(
-                "cmux-remote: could not open the window: {error}\n"
-            ));
+            write_err(&format!("cmux-remote: {error}\n"));
             ExitCode::FAILURE
         }
     }

@@ -24,6 +24,11 @@ unicode-segmentation.workspace = true
 unicode-properties.workspace = true
 log.workspace = true
 
+[features]
+# The in-memory fake relay in `testing`, for other crates' tests. Only dev-dependencies turn
+# it on, so release builds never contain it.
+test-support = []
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 

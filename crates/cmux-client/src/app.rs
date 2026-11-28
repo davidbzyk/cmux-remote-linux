@@ -183,17 +183,62 @@ impl fmt::Display for UnpairStep {
     }
 }
 
-/// An unpair that did not finish every step. New for Linux: Swift ignores a failed wipe
-/// (`try?`). When several steps fail, the wipe failure is the one returned, because it leaves
-/// the pairing on this machine; every failure is logged.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[error("unpair: {step} failed: {error}")]
-pub struct UnpairError {
-    /// The step that failed.
+/// One unpair step that failed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnpairFailure {
+    /// The step.
     pub step: UnpairStep,
-    /// Why.
+    /// Why it failed.
     pub error: AuthError,
 }
+
+impl fmt::Display for UnpairFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} failed: {}", self.step, self.error)
+    }
+}
+
+/// An unpair that did not finish every step. New for Linux: Swift ignores a failed wipe
+/// (`try?`). Every failed step is kept, in the order the steps ran, and when the wipe worked
+/// the text says the pairing on this computer is already gone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnpairError {
+    /// The steps that failed, never empty.
+    pub failures: Vec<UnpairFailure>,
+}
+
+impl UnpairError {
+    /// The steps that failed, in order.
+    pub fn steps(&self) -> Vec<UnpairStep> {
+        self.failures.iter().map(|failure| failure.step).collect()
+    }
+
+    /// Whether the pairing on this computer was deleted.
+    pub fn wiped(&self) -> bool {
+        !self
+            .failures
+            .iter()
+            .any(|failure| failure.step == UnpairStep::Wipe)
+    }
+}
+
+impl fmt::Display for UnpairError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unpair: ")?;
+        for (index, failure) in self.failures.iter().enumerate() {
+            if index > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "{failure}")?;
+        }
+        if self.wiped() {
+            f.write_str(". The pairing on this computer is already gone.")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnpairError {}
 
 struct AppState {
     options: AppOptions,
@@ -379,14 +424,14 @@ impl AppController {
             let auth = AuthClient::new(host, port, deps.credentials.clone(), deps.http.clone());
             let mut failures = Vec::new();
             let captured = auth.stored_credentials().await.unwrap_or_else(|error| {
-                failures.push(UnpairError {
+                failures.push(UnpairFailure {
                     step: UnpairStep::Read,
                     error,
                 });
                 None
             });
             if let Err(error) = deps.credentials.wipe().await {
-                failures.push(UnpairError {
+                failures.push(UnpairFailure {
                     step: UnpairStep::Wipe,
                     error: error.into(),
                 });
@@ -401,17 +446,18 @@ impl AppController {
             if let Some(credentials) = captured
                 && let Err(error) = auth.unregister(&credentials).await
             {
-                failures.push(UnpairError {
+                failures.push(UnpairFailure {
                     step: UnpairStep::Revoke,
                     error,
                 });
             }
             for failure in &failures {
-                log::warn!("{failure}");
+                log::warn!("unpair: {failure}");
             }
-            match failures.iter().position(|f| f.step == UnpairStep::Wipe) {
-                Some(index) => Err(failures.swap_remove(index)),
-                None => failures.into_iter().next().map_or(Ok(()), Err),
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(UnpairError { failures })
             }
         })
     }
@@ -477,9 +523,9 @@ impl AppController {
 
 impl AppInner {
     /// Clears the session and resets the stores, the synchronous half of Swift's `reconnect`
-    /// and `disconnect`. Also starts a new generation and stops the old session preparing
-    /// credentials at once, so neither a queued bootstrap nor a registration in flight can
-    /// pair again behind an unpair. Returns the new generation.
+    /// and `disconnect`, then installs fresh offline stores. Also starts a new generation and
+    /// stops the old session preparing credentials at once, so neither a queued bootstrap nor
+    /// a registration in flight can pair again behind an unpair. Returns the new generation.
     fn forget_session(&self) -> (Option<LiveRelaySession>, u64) {
         let mut state = lock(&self.state);
         state.generation = state.generation.wrapping_add(1);
@@ -491,6 +537,14 @@ impl AppInner {
         state.workspace.reset();
         state.surface.reset();
         state.host_status.reset();
+        // Swift bug fix: Swift keeps the reset stores, so after demo mode (or a session) a
+        // bootstrap that installs none, such as one with no host, leaves the next refresh
+        // talking to the old dispatch. Fresh offline stores stop that, and a call still
+        // running on the old stores writes only to them.
+        let offline = || -> Arc<dyn RpcDispatch> { Arc::new(OfflineRpcDispatch::new()) };
+        state.workspace = WorkspaceStore::new(offline(), self.notifier.clone());
+        state.surface = SurfaceStore::new(offline(), self.notifier.clone());
+        state.host_status = HostStatusStore::new(offline(), self.notifier.clone());
         state.bootstrapped = false;
         (session, state.generation)
     }
@@ -607,10 +661,19 @@ impl AppInner {
                 workspace.set_connection(connection_state_for_close(code));
                 app.runtime.spawn(app.deps.remote_files.deactivate(false));
             }),
+            // Swift bug fix: Swift's `onRetryWaiting` has no session check. A reconnect's
+            // credential check cannot be cancelled once it runs, so one that fails after an
+            // unpair or reconnect would mark the stores that replaced its session.
             on_retry_waiting: Box::new(move |_| {
-                if let Some(app) = waiting() {
-                    app.workspace().set_connection(ConnectionState::Recovering);
-                }
+                let Some(app) = waiting() else { return };
+                let workspace = {
+                    let state = lock(&app.state);
+                    if state.active_session.as_ref().map(LiveRelaySession::id) != Some(session_id) {
+                        return;
+                    }
+                    state.workspace.clone()
+                };
+                workspace.set_connection(ConnectionState::Recovering);
             }),
             on_failure: Box::new(move |error| {
                 let Some(app) = failed() else { return };

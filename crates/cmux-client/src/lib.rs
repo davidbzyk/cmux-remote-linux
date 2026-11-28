@@ -19,6 +19,8 @@ pub mod retrier;
 pub mod rpc;
 pub mod session;
 pub mod stores;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 mod util;
 pub mod ws;
 

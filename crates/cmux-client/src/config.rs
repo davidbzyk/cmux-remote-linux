@@ -3,6 +3,7 @@
 //! environment and launch-argument overrides.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -68,38 +69,74 @@ impl AppConfig {
     /// while it runs on [`AppConfig::default`]; the file is left as it is.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => {
-                toml::from_str(&text).map_err(|e| ConfigError::Parse(e.message().to_owned()))
-            }
+            Ok(text) => toml::from_str(&text).map_err(|e| {
+                let place = match e.span() {
+                    Some(span) => {
+                        let (line, column) = position(&text, span.start);
+                        format!("line {line}, column {column}: ")
+                    }
+                    None => String::new(),
+                };
+                ConfigError::Parse(format!(
+                    "{}: {place}{}",
+                    path.display(),
+                    e.message().trim_end()
+                ))
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(ConfigError::Read(e.kind().to_string())),
+            Err(e) => Err(ConfigError::Read(format!("{}: {e}", path.display()))),
         }
     }
 
     /// Writes the settings, replacing the file in one step. An existing file that cannot be
     /// loaded is first renamed to the first free name of `config.toml.bad`,
     /// `config.toml.bad.1`, `config.toml.bad.2`…, so a save never destroys settings the user
-    /// may want to fix by hand, including an earlier bad copy.
+    /// may want to fix by hand, including an earlier bad copy. Returns where that file went.
     ///
     /// # Errors
     ///
     /// Fails when the directory or file cannot be written.
-    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let failed = |e: std::io::Error| ConfigError::Save(e.kind().to_string());
+    pub fn save(&self, path: &Path) -> Result<Option<PathBuf>, ConfigError> {
+        let failed = |e: std::io::Error| ConfigError::Save(format!("{}: {e}", path.display()));
         let text = toml::to_string(self).map_err(|e| ConfigError::Save(e.to_string()))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(failed)?;
         }
+        let mut moved = None;
         if path.exists() && Self::load(path).is_err() {
             let backup = free_backup_name(path)?;
             std::fs::rename(path, &backup).map_err(failed)?;
             let name = backup.file_name().unwrap_or_default().to_string_lossy();
             log::warn!("settings: moved an unreadable settings file aside to {name}");
+            moved = Some(backup);
         }
-        let temporary = path.with_extension("toml.tmp");
-        std::fs::write(&temporary, text).map_err(failed)?;
-        std::fs::rename(&temporary, path).map_err(failed)
+        let temporary = temporary_path(path);
+        let written =
+            std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
+        if let Err(error) = written {
+            // Nothing else uses this name, so a half-written copy is only clutter.
+            let _ = std::fs::remove_file(&temporary);
+            return Err(failed(error));
+        }
+        Ok(moved)
     }
+}
+
+/// A name in `path`'s directory that no other save uses: `config.toml.tmp.<pid>.<n>`. Two
+/// saves running at once, in this process or another, never write the same temporary file,
+/// so one cannot rename the other's half-written copy into place.
+fn temporary_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("toml.tmp.{}.{n}", std::process::id()))
+}
+
+/// The 1-based line and column of the byte `offset` in `text`, in characters.
+fn position(text: &str, offset: usize) -> (usize, usize) {
+    let before = text.get(..offset).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    (line, column)
 }
 
 /// The most backups of unreadable settings files kept side by side.
@@ -315,8 +352,12 @@ mod tests {
             "load never writes"
         );
 
-        AppConfig::default().save(&path).unwrap();
         let bad = path.with_extension("toml.bad");
+        assert_eq!(
+            AppConfig::default().save(&path).unwrap(),
+            Some(bad.clone()),
+            "the save says where the file went"
+        );
         assert_eq!(
             std::fs::read_to_string(&bad).unwrap(),
             bad_text,
@@ -325,9 +366,66 @@ mod tests {
         assert_eq!(AppConfig::load(&path), Ok(AppConfig::default()));
 
         // A good file is simply replaced, and an older `.bad` copy is left alone.
-        saved("my-mac", 4400).save(&path).unwrap();
+        assert_eq!(saved("my-mac", 4400).save(&path).unwrap(), None);
         assert_eq!(std::fs::read_to_string(&bad).unwrap(), bad_text);
         assert_eq!(AppConfig::load(&path), Ok(saved("my-mac", 4400)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn errors_name_the_file_and_where_the_toml_breaks() {
+        let (dir, path) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let shown = path.display().to_string();
+
+        std::fs::write(&path, "host = \"my-mac\"\nport = \"not a number\"\n").unwrap();
+        let parse = AppConfig::load(&path).unwrap_err().to_string();
+        assert!(parse.contains(&shown), "{parse}");
+        assert!(parse.contains("line 2, column 8"), "{parse}");
+        assert!(parse.contains("expected u16"), "{parse}");
+        assert!(!parse.contains('\n'), "one line for the banner: {parse}");
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let read = AppConfig::load(&path).unwrap_err().to_string();
+        assert!(read.contains(&shown), "{read}");
+        assert!(
+            read.contains("directory"),
+            "the io error's own text: {read}"
+        );
+
+        // A file where the config directory should be makes the save fail.
+        std::fs::write(dir.join("blocked"), "").unwrap();
+        let other = dir.join("blocked").join("config.toml");
+        let save = AppConfig::default().save(&other).unwrap_err().to_string();
+        assert!(save.contains(&other.display().to_string()), "{save}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_save_writes_its_own_temporary_file() {
+        let (dir, path) = temp_config();
+        let first = temporary_path(&path);
+        let second = temporary_path(&path);
+        assert_ne!(first, second);
+        let prefix = format!("config.toml.tmp.{}.", std::process::id());
+        for temporary in [&first, &second] {
+            assert_eq!(temporary.parent(), path.parent());
+            let name = temporary.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with(&prefix), "{name}");
+        }
+
+        // A temporary file left by another writer never blocks a save, and a save leaves
+        // none of its own behind.
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(path.with_extension("toml.tmp")).unwrap();
+        AppConfig::default().save(&path).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["config.toml", "config.toml.tmp"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,92 +1,37 @@
 //! Plain view state and the intents the views emit.
 //!
-//! The structs mirror what the Swift views read from the stores (`WorkspaceStore`,
-//! `NotificationStore`) and from `@AppStorage`. Views read them and never call the network.
-//! Every user intent becomes a [`UiAction`]; the caller drains them each frame with
+//! The store-owned parts are the `cmux-client` types themselves, copied in once per frame by
+//! [`crate::wiring`]: [`WorkspacesState`] is the workspace store's state and
+//! [`InboxSummary`] holds the notification store's unread counts. The rest belongs to the
+//! shell: [`WorkspaceActivity`] and [`SettingsState`] stand in for the Swift views' `@State`
+//! and `@AppStorage`. Views read these structs and never call the network. Every user intent
+//! becomes a [`UiAction`]; the caller drains them each frame with
 //! [`crate::app::CmuxApp::drain_actions`] and runs them against the stores.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
-/// The relay connection, as `WorkspaceStore.connection` reports it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum ConnectionState {
-    /// No session.
-    #[default]
-    Disconnected,
-    /// The first connection attempt is running.
-    Connecting,
-    /// The session dropped and the client is retrying.
-    Recovering,
-    /// The session is open.
-    Connected,
-    /// The session failed with a message for the user.
-    Error(String),
-}
+use cmux_client::stores::NotificationState;
 
-/// One workspace row (`SharedKit.Workspace`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceRow {
-    /// cmux workspace id.
-    pub id: String,
-    /// Display name.
-    pub name: String,
-    /// Zero-based position in cmux; cards show `index + 1`.
-    pub index: i64,
-}
+/// The relay connection, as `WorkspaceStore.connection` reports it: cmux-client's type.
+pub use cmux_client::stores::ConnectionState;
+
+/// One workspace row (`SharedKit.Workspace`). Cards show `index + 1`.
+pub type WorkspaceRow = cmux_proto::Workspace;
 
 /// One terminal surface in a workspace (`SharedKit.Surface`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SurfaceRow {
-    /// cmux surface id.
-    pub id: String,
-    /// Display title.
-    pub title: String,
-    /// Zero-based position in its workspace; the list is kept sorted on it.
-    pub index: i64,
-}
+pub type SurfaceRow = cmux_proto::Surface;
 
-/// What the Workspaces list and the drawer read from `WorkspaceStore`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct WorkspacesState {
-    /// `workspaces`, in cmux order.
-    pub workspaces: Vec<WorkspaceRow>,
-    /// `selectedId`.
-    pub selected_id: Option<String>,
-    /// `surfacesByWorkspaceId`. Cards show the count; the drawer lists them.
-    pub surfaces_by_workspace_id: BTreeMap<String, Vec<SurfaceRow>>,
-    /// `connection`.
-    pub connection: ConnectionState,
-    /// A refresh started by [`UiAction::RefreshWorkspaces`] is running. While it is, a
-    /// pull-to-refresh spinner stays up (`.refreshable` awaits `store.refresh()`).
-    pub refreshing: bool,
-}
-
-impl WorkspacesState {
-    /// `surfaces(for:)`: the surfaces of one workspace, empty when unknown.
-    pub fn surfaces(&self, workspace_id: &str) -> &[SurfaceRow] {
-        self.surfaces_by_workspace_id
-            .get(workspace_id)
-            .map_or(&[], Vec::as_slice)
-    }
-
-    /// `surfaceCount(for:)`.
-    pub fn surface_count(&self, workspace_id: &str) -> usize {
-        self.surfaces(workspace_id).len()
-    }
-
-    /// Stores one workspace's surfaces sorted by `index`, as `refreshSurfaces` does.
-    pub fn set_surfaces(&mut self, workspace_id: &str, mut surfaces: Vec<SurfaceRow>) {
-        surfaces.sort_by_key(|s| s.index);
-        self.surfaces_by_workspace_id
-            .insert(workspace_id.to_owned(), surfaces);
-    }
-}
+/// What the Workspaces list and the drawer read from `WorkspaceStore`: the store's own
+/// state, with workspaces and each workspace's surfaces sorted by `index`, the selection,
+/// and the connection.
+pub type WorkspacesState = cmux_client::stores::WorkspaceState;
 
 /// Workspace actions in flight, and the last failure.
 ///
 /// In Swift these are `@State` on `WorkspaceListView`, cleared when the awaited store call
 /// returns. Here the view sets the id when it emits the action; the caller clears it and sets
-/// `action_error` (`String(describing: error)`) when the call finishes.
+/// `action_error` to the error's `Display` text when the call finishes, where Swift shows
+/// `String(describing: error)` (see `docs/porting-map.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkspaceActivity {
     /// The workspace whose rename is running.
@@ -95,20 +40,26 @@ pub struct WorkspaceActivity {
     pub closing_workspace_id: Option<String>,
     /// The error banner text, if the last rename or close failed.
     pub action_error: Option<String>,
+    /// A refresh started by [`UiAction::RefreshWorkspaces`] is running. While it is, a
+    /// pull-to-refresh spinner stays up (`.refreshable` awaits `store.refresh()`).
+    pub refreshing: bool,
 }
 
-/// What the views read from `NotificationStore`.
+/// What the views read from `NotificationStore`: its unread counts, copied each frame.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InboxSummary {
     /// `unreadByWorkspace`: the badge on each workspace card.
-    pub unread_by_workspace: BTreeMap<String, usize>,
+    pub unread_by_workspace: HashMap<String, usize>,
+    /// `unreadCount`: the tab bar badge.
+    pub unread_count: usize,
 }
 
 impl InboxSummary {
-    /// `unreadCount`, the tab bar badge: the sum of the per-workspace counts, as
-    /// `NotificationStore` computes it.
-    pub fn unread_count(&self) -> usize {
-        self.unread_by_workspace.values().sum()
+    /// Copies the counts from the store's state, reusing this summary's allocation.
+    pub fn copy_from(&mut self, state: &NotificationState) {
+        self.unread_by_workspace
+            .clone_from(&state.unread_by_workspace);
+        self.unread_count = state.unread_count;
     }
 }
 
@@ -124,7 +75,13 @@ pub enum TestNotificationStatus {
     Sent,
     /// Failed with a reason.
     Failed(String),
+    /// A line that is neither sent nor failed, shown as it is.
+    Note(String),
 }
+
+/// The `local:` line while no desktop banner presenter exists. M5 brings the presenter back
+/// and with it Swift's "sent, arriving in Inbox shortly".
+const NO_DESKTOP_BANNER: &str = "no desktop banner yet (M5)";
 
 impl TestNotificationStatus {
     /// Whether the send button should be disabled.
@@ -139,6 +96,7 @@ impl TestNotificationStatus {
             Self::Sending => Some("sending…".to_owned()),
             Self::Sent => Some("sent, arriving in Inbox shortly".to_owned()),
             Self::Failed(message) => Some(format!("failed: {message}")),
+            Self::Note(message) => Some(message.clone()),
         }
     }
 }
@@ -162,6 +120,24 @@ pub struct SettingsState {
     pub local_test_status: TestNotificationStatus,
     /// The `round-trip:` line under SEND TEST NOTIFICATION.
     pub round_trip_status: TestNotificationStatus,
+    /// Where the pairing is kept, as one status line under Mac Connection. Linux only, from
+    /// `AppController::credential_status`; refreshed every frame.
+    pub credential_status: Option<CredentialLine>,
+    /// Why the settings file could not be read or saved, shown as a banner. Linux only: iOS
+    /// `UserDefaults` cannot fail this way. A load error stays for the whole run.
+    pub config_error: Option<String>,
+    /// Which unpair step failed. Linux only: Swift ignores a failed Keychain wipe and does
+    /// not revoke the pairing on the Mac.
+    pub unpair_error: Option<String>,
+}
+
+/// The pairing-storage line in Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialLine {
+    /// The line's text.
+    pub text: String,
+    /// Whether it reports a fallback or a problem, drawn as a warning.
+    pub warning: bool,
 }
 
 impl Default for SettingsState {
@@ -173,6 +149,9 @@ impl Default for SettingsState {
             local_notifications_enabled: true,
             local_test_status: TestNotificationStatus::Idle,
             round_trip_status: TestNotificationStatus::Idle,
+            credential_status: None,
+            config_error: None,
+            unpair_error: None,
         }
     }
 }
@@ -189,9 +168,12 @@ pub struct TestNotificationResult {
 impl SettingsState {
     /// The first half of `SettingsView.triggerTestNotification()`: sets both lines from what
     /// the trigger reported. Call [`Self::finish_round_trip`] when a started round trip ends.
+    ///
+    /// Until the banner presenter arrives (M5), a requested banner is never shown, so the
+    /// `local:` line says that instead of Swift's "sent".
     pub fn begin_test_notification(&mut self, result: TestNotificationResult) {
         self.local_test_status = if result.local_banner_requested {
-            TestNotificationStatus::Sent
+            TestNotificationStatus::Note(NO_DESKTOP_BANNER.to_owned())
         } else {
             TestNotificationStatus::Failed("local notifications disabled; Inbox only".to_owned())
         };
@@ -202,8 +184,8 @@ impl SettingsState {
         };
     }
 
-    /// The round trip's task finished: `Ok` when cmux accepted it, or the error text
-    /// (`String(describing: error)`).
+    /// The round trip's task finished: `Ok` when cmux accepted it, or the error's `Display`
+    /// text, where Swift shows `String(describing: error)`.
     pub fn finish_round_trip(&mut self, outcome: Result<(), String>) {
         self.round_trip_status = match outcome {
             Ok(()) => TestNotificationStatus::Sent,
@@ -228,6 +210,9 @@ pub struct ViewModel {
     pub inbox: InboxSummary,
     /// Settings values.
     pub settings: SettingsState,
+    /// A background task panicked: shown in Workspaces and Settings for the rest of the run.
+    /// Linux only.
+    pub internal_error: Option<String>,
 }
 
 /// The four tabs (`AppTab`).
@@ -344,7 +329,11 @@ mod tests {
             local_banner_requested: true,
             round_trip_started: true,
         });
-        assert_eq!(settings.local_test_status, TestNotificationStatus::Sent);
+        // No presenter until M5, so the local line says no banner was shown.
+        assert_eq!(
+            settings.local_test_status.label().as_deref(),
+            Some("no desktop banner yet (M5)")
+        );
         assert_eq!(settings.round_trip_status, TestNotificationStatus::Sending);
         settings.finish_round_trip(Err("timeout".to_owned()));
         assert_eq!(
@@ -369,38 +358,22 @@ mod tests {
     }
 
     #[test]
-    fn surface_count_is_zero_for_unknown_workspaces() {
-        let state = WorkspacesState::default();
-        assert_eq!(state.surface_count("nope"), 0);
-    }
-
-    fn surface(id: &str, index: i64) -> SurfaceRow {
-        SurfaceRow {
-            id: id.to_owned(),
-            title: id.to_owned(),
-            index,
+    fn the_inbox_summary_copies_the_store_counts() {
+        // The counts are the store's (`NotificationStore.swift:53`); the shell only copies.
+        use cmux_client::ChangeNotifier;
+        use cmux_client::stores::{NotificationDeliveryPolicy, NotificationStore};
+        let store = NotificationStore::new(ChangeNotifier::none());
+        for record in cmux_client::demo::notifications() {
+            store.append(record, NotificationDeliveryPolicy::InboxOnly);
         }
-    }
-
-    #[test]
-    fn surfaces_are_kept_in_cmux_order() {
-        // `refreshSurfaces` stores `payload.surfaces.sorted { $0.index < $1.index }`.
-        let mut state = WorkspacesState::default();
-        state.set_surfaces(
-            "WS",
-            vec![surface("c", 2), surface("a", 0), surface("b", 1)],
-        );
-        let ids: Vec<_> = state.surfaces("WS").iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["a", "b", "c"]);
-    }
-
-    #[test]
-    fn the_unread_count_is_the_sum_of_the_workspace_counts() {
-        // `unreadCount = unreadByWorkspace.values.reduce(0, +)` (NotificationStore.swift:53).
         let mut inbox = InboxSummary::default();
-        assert_eq!(inbox.unread_count(), 0);
-        inbox.unread_by_workspace.insert("WS-1".to_owned(), 2);
-        inbox.unread_by_workspace.insert("WS-2".to_owned(), 3);
-        assert_eq!(inbox.unread_count(), 5);
+        store.read(|state| inbox.copy_from(state));
+        assert_eq!(inbox.unread_count, 3);
+        assert_eq!(inbox.unread_by_workspace.get("WS-DEMO-1"), Some(&1));
+
+        store.mark_workspace_seen("WS-DEMO-1");
+        store.read(|state| inbox.copy_from(state));
+        assert_eq!(inbox.unread_count, 2);
+        assert_eq!(inbox.unread_by_workspace.get("WS-DEMO-1"), None);
     }
 }

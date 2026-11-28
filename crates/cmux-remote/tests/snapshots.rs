@@ -8,12 +8,14 @@
 //! The comparison uses kittest's strict defaults, so a machine with a different GPU driver
 //! may need to regenerate the PNGs before comparing its own changes.
 
-use cmux_remote::app::{ActionMode, CmuxApp};
+use cmux_remote::app::CmuxApp;
 use cmux_remote::cli::Options;
+use cmux_remote::theme;
 use cmux_remote::views::splash;
-use cmux_remote::{sample, theme};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::{Harness, SnapshotResults};
+
+mod support;
 
 /// An iPhone-sized compact window.
 const COMPACT: [f32; 2] = [430.0, 932.0];
@@ -21,11 +23,8 @@ const COMPACT: [f32; 2] = [430.0, 932.0];
 const REGULAR: [f32; 2] = [1100.0, 760.0];
 
 fn harness(size: [f32; 2], skip_splash: bool) -> Harness<'static, CmuxApp> {
-    let options = Options {
-        demo: false,
-        skip_splash,
-    };
-    let app = CmuxApp::new(sample::demo(), &options, ActionMode::Local);
+    let options = Options { skip_splash };
+    let app = CmuxApp::new(support::demo(), &options);
     Harness::builder()
         .with_size(size)
         .with_pixels_per_point(2.0)

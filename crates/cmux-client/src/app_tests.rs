@@ -21,11 +21,13 @@ use crate::ws::tests::FakeFactory;
 const HOST: &str = "100.64.0.7";
 
 /// The pairing routes: register and me succeed, revoke answers `delete_status`. A register
-/// can be held until the test adds a permit to `register_gate`.
+/// can be held until the test adds a permit to `register_gate`. A credential check (`GET
+/// /v1/devices/me`) can be held at `me_gate` and then fail as an unreachable relay.
 struct RelayHttp {
     requests: Mutex<Vec<(Method, String, Option<String>)>>,
     delete_status: Mutex<u16>,
     register_gate: Mutex<Option<Arc<Semaphore>>>,
+    me_gate: Mutex<Option<Arc<Semaphore>>>,
 }
 
 impl Default for RelayHttp {
@@ -34,6 +36,7 @@ impl Default for RelayHttp {
             requests: Mutex::new(Vec::new()),
             delete_status: Mutex::new(204),
             register_gate: Mutex::new(None),
+            me_gate: Mutex::new(None),
         }
     }
 }
@@ -43,6 +46,21 @@ impl RelayHttp {
         let gate = Arc::new(Semaphore::new(0));
         *lock(&self.register_gate) = Some(gate.clone());
         gate
+    }
+
+    /// Holds every later credential check until the gate gets a permit, then fails it with a
+    /// transport error, which is retryable.
+    fn gate_me_then_fail(&self) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        *lock(&self.me_gate) = Some(gate.clone());
+        gate
+    }
+
+    fn count(&self, method: Method, path: &str) -> usize {
+        lock(&self.requests)
+            .iter()
+            .filter(|(m, p, _)| *m == method && p == path)
+            .count()
     }
 
     fn paths(&self) -> Vec<(Method, String)> {
@@ -80,9 +98,15 @@ impl HttpClient for RelayHttp {
         let gate = register
             .then(|| lock(&self.register_gate).clone())
             .flatten();
+        let me = (request.method, request.path.as_str()) == (Method::Get, "/v1/devices/me");
+        let me_gate = me.then(|| lock(&self.me_gate).clone()).flatten();
         Box::pin(async move {
             if let Some(gate) = gate {
                 let _permit = gate.acquire().await;
+            }
+            if let Some(gate) = me_gate {
+                let _permit = gate.acquire().await;
+                return Err(HttpError::Transport("relay unreachable".into()));
             }
             Ok(response)
         })
@@ -511,6 +535,48 @@ async fn stores_from_a_session_that_is_no_longer_active_are_ignored() {
 }
 
 #[tokio::test]
+async fn a_failed_reconnect_check_shows_recovering() {
+    // `onRetryWaiting` sets `.recovering` (CmuxRemoteApp.swift:198-200).
+    let fixture = fixture(options(HOST, false));
+    let connection = fixture.connect_live().await;
+    let gate = fixture.http.gate_me_then_fail();
+    connection.emit_close(1006).await;
+    gate.add_permits(1);
+    eventually("recovering", || {
+        fixture.app.connection() == ConnectionState::Recovering
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stale_reconnect_check_does_not_mark_the_stores_that_replaced_it() {
+    // The reconnect preflight runs after the socket client dropped its cancel token, so an
+    // unpair cannot stop a credential check already in flight. When that check then fails
+    // with a retryable error it reports retry waiting, which must not reach the stores the
+    // unpair installed. Swift's `onRetryWaiting` has no guard (CmuxRemoteApp.swift:198-200).
+    let fixture = fixture(options(HOST, false));
+    let connection = fixture.connect_live().await;
+    let gate = fixture.http.gate_me_then_fail();
+    let checks = fixture.http.count(Method::Get, "/v1/devices/me");
+    connection.emit_close(1006).await;
+    eventually("the reconnect's credential check", || {
+        fixture.http.count(Method::Get, "/v1/devices/me") > checks
+    })
+    .await;
+
+    within("unpair", fixture.app.disconnect())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
+
+    gate.add_permits(1);
+    eventually("the check to fail", || gate.available_permits() == 0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
+}
+
+#[tokio::test]
 async fn a_failed_revoke_still_wipes_resets_and_is_reported() {
     let fixture = fixture(options(HOST, false));
     fixture.connect_live().await;
@@ -521,10 +587,20 @@ async fn a_failed_revoke_still_wipes_resets_and_is_reported() {
         .unwrap()
         .unwrap_err();
 
-    assert_eq!(error.step, UnpairStep::Revoke);
+    assert_eq!(error.steps(), [UnpairStep::Revoke]);
     assert!(
-        matches!(error.error, AuthError::RelayUnavailable { status: 500, .. }),
+        matches!(
+            error.failures[0].error,
+            AuthError::RelayUnavailable { status: 500, .. }
+        ),
         "{error:?}"
+    );
+    assert!(error.wiped());
+    assert!(
+        error
+            .to_string()
+            .ends_with("The pairing on this computer is already gone."),
+        "{error}"
     );
     assert!(fixture.store.keys().is_empty(), "the pairing is wiped");
     assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
@@ -550,8 +626,10 @@ async fn a_failed_wipe_is_reported_and_the_ui_still_resets() {
         .unwrap()
         .unwrap_err();
 
-    assert_eq!(error.step, UnpairStep::Wipe);
+    assert_eq!(error.steps(), [UnpairStep::Wipe]);
+    assert!(!error.wiped());
     assert!(error.to_string().contains("locked"), "{error}");
+    assert!(!error.to_string().contains("already gone"), "{error}");
     assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
     assert!(
         fixture
@@ -570,6 +648,31 @@ async fn a_failed_wipe_is_reported_and_the_ui_still_resets() {
 }
 
 #[tokio::test]
+async fn every_failed_unpair_step_is_reported() {
+    let fixture = fixture(options(HOST, false));
+    fixture.connect_live().await;
+    fixture.credentials.fail_wipe.store(true, Ordering::SeqCst);
+    *lock(&fixture.http.delete_status) = 500;
+
+    let error = within("unpair", fixture.app.disconnect())
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(error.steps(), [UnpairStep::Wipe, UnpairStep::Revoke]);
+    let text = error.to_string();
+    assert!(
+        text.starts_with("unpair: deleting the saved pairing failed: "),
+        "{text}"
+    );
+    assert!(
+        text.contains("; revoking the pairing on the Mac failed: "),
+        "{text}"
+    );
+    assert!(!text.contains("tok-1"), "{text}");
+}
+
+#[tokio::test]
 async fn a_failed_read_skips_the_revoke_and_still_wipes() {
     let fixture = fixture(options(HOST, false));
     fixture.connect_live().await;
@@ -580,7 +683,7 @@ async fn a_failed_read_skips_the_revoke_and_still_wipes() {
         .unwrap()
         .unwrap_err();
 
-    assert_eq!(error.step, UnpairStep::Read);
+    assert_eq!(error.steps(), [UnpairStep::Read]);
     assert!(fixture.store.keys().is_empty(), "the pairing is wiped");
     assert!(
         !fixture
@@ -687,6 +790,44 @@ async fn demo_bootstrap_fills_the_stores_then_the_inbox() {
     tokio::time::sleep(DEMO_NOTIFICATION_DELAY + Duration::from_millis(10)).await;
     assert_eq!(stores.notifications.snapshot().items.len(), 4);
     assert_eq!(fixture.factory.connection_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn leaving_demo_with_no_host_stops_routing_to_the_demo() {
+    // Swift bug: `reconnect` resets the demo stores but keeps them (CmuxRemoteApp.swift:284-297)
+    // and the no-host bootstrap installs none (:153-156), so the list's next refresh shows the
+    // demo workspaces as a connected Mac.
+    let fixture = fixture(options("", true));
+    within("bootstrap", fixture.app.bootstrap()).await.unwrap();
+    let demo_store = fixture.app.stores().workspace;
+
+    fixture.app.set_options(options("", false));
+    within("reconnect", fixture.app.reconnect()).await.unwrap();
+
+    assert_eq!(
+        fixture.app.connection(),
+        ConnectionState::Error(connection_message(&AuthError::MissingHost))
+    );
+    let workspace = fixture.app.stores().workspace;
+    within("refresh", workspace.refresh()).await;
+    let state = workspace.snapshot();
+    assert!(state.workspaces.is_empty(), "{:?}", state.workspaces);
+    assert_eq!(
+        state.connection,
+        ConnectionState::Error("offline: Configure Mac host in Settings".to_owned())
+    );
+
+    // A refresh still running on the old demo store never reaches the live one.
+    within("late refresh", demo_store.refresh()).await;
+    assert!(
+        fixture
+            .app
+            .stores()
+            .workspace
+            .snapshot()
+            .workspaces
+            .is_empty()
+    );
 }
 
 #[tokio::test]
