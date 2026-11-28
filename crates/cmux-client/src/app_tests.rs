@@ -726,6 +726,44 @@ async fn demo_bootstrap_fills_the_stores_then_the_inbox() {
     assert_eq!(fixture.factory.connection_count(), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn leaving_demo_with_no_host_stops_routing_to_the_demo() {
+    // Swift bug: `reconnect` resets the demo stores but keeps them (CmuxRemoteApp.swift:284-297)
+    // and the no-host bootstrap installs none (:153-156), so the list's next refresh shows the
+    // demo workspaces as a connected Mac.
+    let fixture = fixture(options("", true));
+    within("bootstrap", fixture.app.bootstrap()).await.unwrap();
+    let demo_store = fixture.app.stores().workspace;
+
+    fixture.app.set_options(options("", false));
+    within("reconnect", fixture.app.reconnect()).await.unwrap();
+
+    assert_eq!(
+        fixture.app.connection(),
+        ConnectionState::Error(connection_message(&AuthError::MissingHost))
+    );
+    let workspace = fixture.app.stores().workspace;
+    within("refresh", workspace.refresh()).await;
+    let state = workspace.snapshot();
+    assert!(state.workspaces.is_empty(), "{:?}", state.workspaces);
+    assert_eq!(
+        state.connection,
+        ConnectionState::Error("offline: Configure Mac host in Settings".to_owned())
+    );
+
+    // A refresh still running on the old demo store never reaches the live one.
+    within("late refresh", demo_store.refresh()).await;
+    assert!(
+        fixture
+            .app
+            .stores()
+            .workspace
+            .snapshot()
+            .workspaces
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn credential_status_reports_the_auto_store_backend_once_chosen() {
     let fixture = fixture(options(HOST, false));

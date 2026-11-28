@@ -520,7 +520,7 @@ impl AppController {
 
 impl AppInner {
     /// Clears the session and resets the stores, the synchronous half of Swift's `reconnect`
-    /// and `disconnect`. Also starts a new generation and stops the old session preparing
+    /// and `disconnect`, then installs fresh offline stores. Also starts a new generation and stops the old session preparing
     /// credentials at once, so neither a queued bootstrap nor a registration in flight can
     /// pair again behind an unpair. Returns the new generation.
     fn forget_session(&self) -> (Option<LiveRelaySession>, u64) {
@@ -534,6 +534,14 @@ impl AppInner {
         state.workspace.reset();
         state.surface.reset();
         state.host_status.reset();
+        // Swift bug fix: Swift keeps the reset stores, so after demo mode (or a session) a
+        // bootstrap that installs none, such as one with no host, leaves the next refresh
+        // talking to the old dispatch. Fresh offline stores stop that, and a call still
+        // running on the old stores writes only to them.
+        let offline = || -> Arc<dyn RpcDispatch> { Arc::new(OfflineRpcDispatch::new()) };
+        state.workspace = WorkspaceStore::new(offline(), self.notifier.clone());
+        state.surface = SurfaceStore::new(offline(), self.notifier.clone());
+        state.host_status = HostStatusStore::new(offline(), self.notifier.clone());
         state.bootstrapped = false;
         (session, state.generation)
     }
