@@ -88,10 +88,10 @@ scheduled for the milestone that first needs it.
 | Milestone | Follow-up |
 |---|---|
 | M1 | Cap columns and cursor values before the grid allocates from them. |
-| M2 | One entry point for inbound messages that tells unknown frame types apart from malformed `screen.*` frames (which must trigger `surface.read_text`), and keeps the `surface_id`. |
-| M2 | Decode the response `id` even when the error object is malformed, so the request is not left to time out. |
-| M2 | Tie each request type to its method and result type, and export the decode helpers for `cmux-client` payloads. |
-| M2 | Hand-written `Debug` for row-bearing types (`Screen`, `ScreenFull`, `ScreenDiff`, `DiffOp`, `RpcRequest`) before any logging lands. |
+| M2 | One entry point for inbound messages that tells unknown frame types apart from malformed `screen.*` frames (which must trigger `surface.read_text`), and keeps the `surface_id`. **Done** in `fae815d` (`inbound::decode`); the session resyncs on `MalformedScreen`. |
+| M2 | Decode the response `id` even when the error object is malformed, so the request is not left to time out. **Done** in `fae815d` (`Inbound::MalformedResponse`); `RpcClient` fails that call at once. |
+| M2 | Tie each request type to its method and result type, and export the decode helpers for `cmux-client` payloads. **Done** in `fae815d` (`RemoteCall`, public `lenient` readers). |
+| M2 | Hand-written `Debug` for row-bearing types (`Screen`, `ScreenFull`, `ScreenDiff`, `DiffOp`, `RpcRequest`) before any logging lands. **Done** in `fae815d` (`redact.rs`, which also covers `RpcResponse`). |
 | M4 | Reject key names that encode ambiguously (`ctrl++`, `ctrl+`), and settle how cmux names the plus key. |
 | M5 | Make `inbox::record_from_event` report why it fell back from the full-record decode. |
 | M6 | Store decoded bytes instead of base64 text in the upload and artifact types, add fallible constructors for requests the client builds, and port the iOS chunk and fetch continuity checks. |
@@ -102,22 +102,78 @@ scheduled for the milestone that first needs it.
 |---|---|---|
 | `Terminal/ANSIParser.swift`, `CellGrid.swift`, `TerminalCellWidth.swift`, `TerminalColumnSpan.swift`, `TerminalGrid*.swift` | `crates/cmux-term` | planned (M1) |
 | `Terminal/TerminalSelection*.swift`, `TerminalTextRange.swift` | `crates/cmux-term` (selection snapshot, copy text) | planned (M1) |
-| `Network/EndpointPolicy.swift` | `crates/cmux-client` | planned (M2) |
-| `Network/AuthClient.swift`, `RelayCredentialRetrier.swift` | `crates/cmux-client` | planned (M2) |
-| `Network/WSClient*.swift`, `URLSessionWebSocket*.swift`, `LiveRelaySession.swift`, `RPCClient.swift` | `crates/cmux-client` (tokio-tungstenite) | planned (M2) |
-| `Storage/Keychain.swift` | `crates/cmux-client` (Secret Service through `keyring`, `0600` file fallback) | planned (M2) |
-| `Stores/WorkspaceStore.swift`, `SurfaceStore.swift`, `HostStatusStore.swift`, `RPCDecoding.swift` | `crates/cmux-client` | planned (M2) |
-| `CmuxRemoteApp.swift`, `ContentView.swift`, `UI/CmuxTheme.swift`, `UI/SplashView.swift` | `crates/cmux-remote` | planned (M3) |
+| `Network/EndpointPolicy.swift` | `crates/cmux-client` (`endpoint`) | done (M2) |
+| `Network/AuthClient.swift`, `RelayCredentialRetrier.swift` | `crates/cmux-client` (`auth`, `retrier`, `http`) | done (M2) |
+| `Network/WSClient*.swift`, `URLSessionWebSocket*.swift`, `LiveRelaySession.swift`, `RPCClient.swift` | `crates/cmux-client` (`ws` on tokio-tungstenite, `session`, `rpc`) | done (M2) |
+| `Storage/Keychain.swift` | `crates/cmux-client` (`credentials`: Secret Service through the `secret-service` crate, `0600` file fallback) | done (M2) |
+| `Stores/WorkspaceStore.swift`, `SurfaceStore.swift`, `HostStatusStore.swift`, `RPCDecoding.swift` | `crates/cmux-client` (`stores`, `decoding`) | done (M2) |
+| `CmuxRemoteApp.swift` (orchestration), `CmuxRemoteApp+ConnectionMessage.swift`, `TestNotificationResult.swift` | `crates/cmux-client` (`app`, `config`) | done (M2) |
+| `Demo/DemoContent.swift`, `Demo/DemoRPCDispatch.swift`, `OfflineRPCDispatch.swift`, `FakeRPCDispatch.swift` | `crates/cmux-client` (`demo`, `dispatch`); `--demo` is parsed in `config` | done (M2) |
+| `Stores/NotificationStore.swift` | `crates/cmux-client` (`stores::notification`, logic only) | done (M2) |
+| `CmuxRemoteApp.swift` (scene and views), `ContentView.swift`, `UI/CmuxTheme.swift`, `UI/SplashView.swift` | `crates/cmux-remote` | planned (M3) |
 | `Settings/SettingsView.swift`, `Workspace/WorkspaceListView.swift`, `Workspace/WorkspaceDrawer.swift` | `crates/cmux-remote` | planned (M3) |
-| `Demo/DemoContent.swift`, `Demo/DemoRPCDispatch.swift`, `OfflineRPCDispatch.swift`, `FakeRPCDispatch.swift` | `crates/cmux-remote` (`--demo`) | planned (M3) |
 | `Workspace/WorkspaceView.swift`, `Terminal/TerminalView.swift`, `Keyboard/CommandComposer.swift` | `crates/cmux-remote` | planned (M4) |
-| `Stores/NotificationStore.swift`, `Notifications/NotificationCenterView.swift`, `Notifications/LocalNotificationPresenter.swift` | `crates/cmux-client` + `crates/cmux-remote` (D-Bus via `notify-rust`) | planned (M5) |
+| `Notifications/NotificationCenterView.swift`, `Notifications/LocalNotificationPresenter.swift` | `crates/cmux-remote` (D-Bus via `notify-rust`) | planned (M5) |
 | `Stores/Attachment*.swift`, `Workspace/Attachment*.swift`, `Workspace/ShellPathQuoter.swift`, `Stores/RemoteFileFeatureCoordinator.swift` | `crates/cmux-client` + `crates/cmux-remote` | planned (M6) |
 | `Stores/TerminalArtifact*.swift`, `Terminal/TerminalArtifact*.swift` | `crates/cmux-client` + `crates/cmux-remote` | planned (M6) |
 | `Notifications/RemoteNotificationRegistrar.swift` | not ported | APNs is iOS only |
 | `Security/HardeningCheck.swift` | not ported | iOS jailbreak and debugger checks |
 | `Terminal/SystemTerminalSelectionFeedback.swift` | not ported | haptics |
 | `Workspace/PhotoAttachButton.swift`, `AttachmentPhotoStaging.swift`, `FoundationAttachmentPhotoStager.swift` | replaced | desktop uses the file picker, drag and drop, and clipboard images |
+
+### Divergences in `cmux-client`
+
+Every place the M2 port behaves differently from the Swift source, with its reason. The
+reasons are: **Linux addition** (new behavior, or a better choice for a desktop client, with the
+core algorithm unchanged), **safety guard** (bounded input stays bounded, nothing panics),
+**platform substitution** (an iOS facility replaced by its Linux counterpart), and **Swift bug
+fixed** (also in the next table). Everything not listed maps 1:1: the open sequence, the
+backoff schedule (1, 2, 4, 8, 16, 30 s), the 10 s RPC deadline, the preflight and close-code
+mapping, the focus gate, newest selection wins, the 200-record inbox, the needs-input rules,
+lenient payload decoding and checksum reconcile.
+
+| # | Difference | Reason | Where |
+|---|---|---|---|
+| 1 | Inbound messages up to 8 MiB (`cmux_proto::MAX_INBOUND_MESSAGE_BYTES`) are accepted. URLSession's WebSocket default is 1 MB, which a large legal response can exceed. | Linux addition | `ws` |
+| 2 | Unpair also sends `DELETE /v1/devices/me` with the bearer read before the local wipe, best effort, so the relay forgets the device too. iOS only wipes the Keychain. | Linux addition | `auth::unregister`, `app::AppController::disconnect` |
+| 3 | A `cmux.reset` event resubscribes the active surface. iOS ignores it and keeps a stale screen until the next selection. | Linux addition | `session` |
+| 4 | A response whose error object is malformed fails its call at once with the id kept, instead of waiting out the 10 s deadline. | Linux addition | `rpc`, `cmux_proto::inbound` |
+| 5 | A malformed `screen.*` frame for the active surface asks for `surface.read_text`. iOS drops the frame. | Linux addition | `session`, `stores::surface` |
+| 6 | Liveness probe: every 30 s an open session calls `host.capabilities`; a timeout while the socket is still open forces a reconnect (`WsClient::force_reconnect`, close code 1006). The relay never pings, and a laptop that sleeps leaves a half-open TCP connection that URLSession would notice on iOS but tungstenite does not. | Linux addition | `session::LIVENESS_INTERVAL`, `ws::WsClient::is_open` |
+| 7 | The surface store keeps raw rows (`cmux_proto::Screen` plus an epoch) instead of a `CellGrid`; the view parses rows with `cmux-term`. Same frames accepted and rejected, same checksum. | Linux addition | `stores::surface` |
+| 8 | The test notification body says "desktop notification" and the round-trip body says "relay → cmux → events.stream → Linux" where Swift says iOS. | Linux addition | `app::AppController::trigger_test_notification` |
+| 9 | A failed `workspace.list` shows the Rust error's `Display` text where Swift shows `String(describing: error)`. | Platform substitution | `stores::workspace` |
+| 10 | Inside one `workspace.list` refresh the port applies the list and the selection fix in one update, then publishes alerts; Swift sets the list, publishes alerts, then fixes the selection. Neither awaits in between, so no observer can see the difference. | Platform substitution | `stores::workspace` |
+| 11 | The fake-relay switch (`CMUX_FAKE_RELAY=1`, `--cmux-fake-relay`) works in every build, not only DEBUG, and `--demo` is added. Both start demo mode, which is read-only and never dials out. | Linux addition | `config::AppOptions::resolve` |
+| 12 | Settings live in `$XDG_CONFIG_HOME/cmux-remote/config.toml` instead of `UserDefaults`, with the same keys and precedence (environment beats saved values, port 0 means 4399). | Platform substitution | `config` |
+| 13 | `AppController::set_options` and `set_local_notifications_enabled` replace SwiftUI's `@AppStorage` bindings. | Platform substitution | `app` |
+| 14 | A diff that writes a row at or past `diff::MAX_ROWS` resyncs. Swift grows the grid to any index the relay names. | Safety guard | `stores::surface` |
+| 15 | A `screen.full` with negative `cols`, a `rowsCount` outside `0..=MAX_ROWS`, or too many rows resyncs instead of building the grid. | Safety guard (and Swift bug fixed, see below) | `stores::surface` |
+| 16 | HTTP response bodies are capped at 1 MiB, and chunked transfer encoding is refused. The pairing routes answer with small, `Content-Length` bodies. | Safety guard | `http` |
+| 17 | HTTP request heads refuse control bytes and spaces in the host, path and bearer, so no value can inject a header line. | Safety guard | `http` |
+| 18 | Every Secret Service call times out after 10 s, so a locked or hung keyring cannot hang the app. If no provider answers the first connection, the file store is used for the rest of the run. | Safety guard | `credentials` |
+| 19 | `CMUX_PORT` must be a valid port above 0; anything else falls back to the saved port. | Safety guard | `config` |
+| 20 | `LiveRelaySession::open` re-checks its generation under the lock before publishing the RPC client, because tokio may run `close` on another thread. | Safety guard | `session` |
+| 21 | `close` empties the session's store slot, and socket callbacks hold `Weak` references, so a closed session frees its stores. Swift relies on ARC with `[weak self]`. | Safety guard | `session` |
+| 22 | Credentials are kept in Secret Service (the `secret-service` crate) under the service `cmux-remote`, falling back to a `0600` file in `$XDG_STATE_HOME/cmux-remote/` when no keyring answers. iOS uses the Keychain. | Platform substitution | `credentials` |
+| 23 | tokio-tungstenite and a minimal HTTP/1.1 client replace URLSession. The 60 s idle timeout and the close codes 0 (no close frame) and 1005 (close frame without a code) copy URLSession's behavior. | Platform substitution | `ws`, `http` |
+| 24 | `appVersion` in the hello comes from the crate version instead of the bundle version. | Platform substitution | `session::SessionConfig` |
+| 25 | When two keys convert to the same name (for example `updated_at` and `updatedAt`), the decoder takes the first one in the payload; Swift's `convertFromSnakeCase` behavior in that case is unspecified. | Platform substitution | `decoding` |
+| 26 | The demo `on_subscribe` hook is synchronous; Swift awaits an async hook. Either way the demo screen is in the store before the subscribe call returns. | Platform substitution | `demo::DemoRpcDispatch` |
+| 27 | Demo screens are scrubbed: user names and hosts read `you@my-mac`, addresses read `100.x.y.z`. | Platform substitution (no personal data in the repo) | `demo::screens` |
+| 28 | The demo's column count is a local port of `ANSIParser` plus `TerminalCellWidth`, because `cmux-client` does not depend on `cmux-term`. | Platform substitution | `demo::terminal_columns` |
+| 29 | `connect` drops the `localNotificationsEnabled` parameter, which only fed APNs registration. | Platform substitution | `session` |
+| 30 | The APNs registrar, the hardening check, the splash screen and localization are not ported. | Platform substitution | — |
+| 31 | The demo file-feature fixtures and `file.upload` wait for M6 with the other remote-file features; `RemoteFilesHook` is the seam. | Platform substitution (scheduled) | `session::RemoteFilesHook` |
+
+### Swift bugs fixed in the port
+
+| Swift (`ios/CmuxRemote/`) | Bug | Fix and test |
+|---|---|---|
+| `Stores/RPCDecoding.swift:61` | The needs-input alert reads `ts`, then `updated_at`. The payload is decoded with `SharedKitJSON.snakeCaseDecoder` (line 25), which turns `updated_at` into `updatedAt`, so that lookup never matches and the alert falls back to the current time. Found by reading; not reproduced on a device. | The port reads `updatedAt`. Test: `decoding::tests::needs_input_alert_reads_updated_at`. |
+| `Stores/NotificationStore.swift:25-31` | Evicting past 200 records removes each evicted id from `seenIds` and `readIds`, even when a newer record with the same id is still in the list. That newer copy then shows unread, and the next duplicate raises a second banner. | The port forgets an id only when no kept record carries it. Test: `stores::tests::evicting_an_old_duplicate_keeps_the_newer_copy_read_and_seen`. |
+| `Stores/SurfaceStore.swift:298` | `requestFull` builds the screen at `rev + 1`, which traps when `rev` is `Int.max`. | Saturating add. Test: `stores::tests::read_text_at_max_rev_does_not_overflow`. |
+| `Stores/SurfaceStore.swift:128` (with `Terminal/CellGrid.swift:16`) | A `screen.full` with a negative `rowsCount` builds `CellGrid(rows:)` with a negative count, and `Array(repeating:count:)` traps. | The frame is rejected and the store asks for `surface.read_text`. Test: `stores::tests::full_frame_with_negative_row_count_resyncs_instead_of_trapping`. |
 
 ## Relay side
 

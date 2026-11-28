@@ -14,6 +14,21 @@
     `Demo/DemoContent.swift`
   - `CmuxRemoteApp.swift`, `CmuxRemoteApp+ConnectionMessage.swift`, `TestNotificationResult.swift`
 
+## Modules
+
+| Module | Ports |
+|---|---|
+| `endpoint` | `EndpointPolicy.swift` |
+| `http` | the URLSession data tasks `AuthClient` uses (a minimal HTTP/1.1 client) |
+| `credentials` | `Keychain.swift` (Secret Service, with a `0600` file fallback) |
+| `auth`, `retrier` | `AuthClient.swift`, `RelayCredentialRetrier.swift` |
+| `ws` | `WSClient*.swift`, `URLSessionWebSocket*.swift` (tokio-tungstenite) |
+| `rpc` | `RPCClient.swift`, the `RPCDispatch` protocol |
+| `session` | `LiveRelaySession.swift` |
+| `decoding`, `stores` | `RPCDecoding.swift` and the four stores |
+| `dispatch`, `demo` | the offline, fake and demo dispatches and the demo content |
+| `app`, `config` | the orchestration in `CmuxRemoteApp.swift`, and its `@AppStorage` settings |
+
 ## Behavior
 
 - **Endpoint policy**: dial only `localhost`, `127.0.0.1`, `*.ts.net` and `100.64.0.0/10`.
@@ -28,7 +43,9 @@
   delegate-open hook finishes, then flush in order; the queue survives reconnects but not a
   public reconnect or close; backoff 1, 2, 4, 8, 16, 30 s resets only after an open; each
   reconnect runs the credential preflight first, and a terminal preflight failure stops the
-  loop with 4401 (pairing removed), 4403 (denied) or 4500 (anything else).
+  loop with 4401 (pairing removed), 4403 (denied) or 4500 (anything else). The handshake and
+  HTTP requests use URLSession's 60 s idle timeout. A drop with no close frame reports close
+  code 0, and a close frame without a code reports 1005, as URLSession does.
 - **RPC**: string ids, a 10 s deadline per call, a dropped call frees its slot, late
   responses are ignored, push frames go to one handler.
 - **Open sequence**: hello, remote-file init (M6 seam), resubscribe the active surface,
@@ -37,8 +54,20 @@
   wins, frames for a released or rejected surface are dropped, and a checksum mismatch asks
   for `surface.read_text`. The notification inbox keeps 200 records, de-duplicates banners
   by id and only raises banners for needs-input and the user's test.
+- **App controller** (`app::AppController`): bootstrap once, refusing an empty or
+  non-Tailscale host; swap in the stores a session or demo mode builds; map auth failures and
+  close codes to the Swift banner texts; reconnect; unpair (wipe, then revoke on the relay);
+  the test notification with its relay round trip; demo bootstrap with the inbox filled after
+  1.5 s. Its methods return at once and run on the tokio runtime handle the app passes in.
+- **Settings** (`config`): a TOML file under `$XDG_CONFIG_HOME/cmux-remote/` replaces
+  `UserDefaults`. `CMUX_HOST` and `CMUX_PORT` beat saved values, port 0 means 4399, and
+  `--demo`, `CMUX_FAKE_RELAY=1` or `--cmux-fake-relay` start demo mode unless
+  `CMUX_REAL_RELAY=1` or `--cmux-real-relay` opts out.
 
 ## Divergences
+
+Every difference from Swift, with its reason, is listed in
+[`docs/porting-map.md`](../porting-map.md#divergences-in-cmux-client). The main ones:
 
 - `cmux.reset` resubscribes the active surface (iOS ignores it).
 - Liveness: every 30 s the session sends `host.capabilities`; a timed-out probe forces a
@@ -54,11 +83,20 @@
 
 ## Tests
 
-`AuthClientTests`, `RPCClientTests`, `RelayCredentialRetrierTests`, `WSClientTests`,
-`WSClientPreflightTests`, `LiveConnectionOpenSequenceTests`, `StoresTests`,
-`ChecksumReconcileTests`, `KeychainTests`, plus an in-process fake relay that enforces bearer,
-subprotocol, the 100 ms hello and the envelope rules, and an opt-in live smoke
-(`examples/smoke.rs`).
+Ported suites: `AuthClientTests`, `RPCClientTests`, `RelayCredentialRetrierTests`,
+`WSClientTests`, `WSClientPreflightTests`, `LiveConnectionOpenSequenceTests`, `StoresTests`,
+`ChecksumReconcileTests`, `KeychainTests`, the demo content tests, and the app's
+connection-message tests. They run against in-memory fakes of the socket, HTTP and credential
+store.
+
+- **Live smoke** (`examples/smoke.rs`): read-only by default; `--write` adds one
+  `notification.create`. Built and run once against a real relay on 2026-11-28: health
+  answered 200, and registration was refused with 403 because that relay's policy does not
+  admit this machine's Tailscale login (an independent `curl` got the same 403). The client
+  reported the denial correctly; the WebSocket, RPC and checksum steps are not verified live
+  yet.
+- **In-process fake relay** (a real tungstenite listener enforcing bearer, subprotocol, the
+  100 ms hello and the envelope rules): planned.
 
 ## Out of scope
 
