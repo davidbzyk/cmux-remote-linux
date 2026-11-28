@@ -344,10 +344,7 @@ impl Wiring {
         }
         // The rows are measured against the live grid as it is now.
         self.sync(&mut shell.vm);
-        shell
-            .vm
-            .active
-            .history_finished(&pending.surface_id, outcome);
+        shell.vm.active.history_finished(pending.read_id, outcome);
     }
 
     /// The single place an ACTIVE call's result reaches the view.
@@ -608,18 +605,19 @@ impl Wiring {
                     Ok(None)
                 });
             }
-            // A desktop addition: the terminal's scrollback for the history view. No focus
-            // call: reading history never moves focus on the Mac.
+            // A desktop addition: the terminal's scrollback for the history view. The read
+            // never sends `surface.focus`.
             UiAction::ReadHistory {
                 workspace_id,
                 surface_id,
+                read_id,
             } => {
                 let read = stores.surface.read_history(&workspace_id, &surface_id);
                 let pending = active::spawn_history(
                     &self.runtime,
                     &self.faults,
                     &self.notifier,
-                    surface_id,
+                    read_id,
                     shell.active_appearance(),
                     read,
                 );

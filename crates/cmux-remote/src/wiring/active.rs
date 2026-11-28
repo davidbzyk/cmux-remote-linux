@@ -134,8 +134,8 @@ pub(super) type HistoryResult = Result<TerminalHistoryResult, HistoryError>;
 /// A `ReadHistory` whose result the view has not had yet (a desktop addition,
 /// `docs/specs/0008-terminal-history.md`).
 pub(super) struct HistoryPending {
-    /// The surface read.
-    pub(super) surface_id: String,
+    /// The read's id, from [`UiAction::ReadHistory`].
+    pub(super) read_id: u64,
     /// How many times ACTIVE had appeared when the read was queued.
     pub(super) appearance: u64,
     result: oneshot::Receiver<HistoryResult>,
@@ -158,7 +158,7 @@ pub(super) fn spawn_history<F>(
     runtime: &Handle,
     faults: &Faults,
     notifier: &ChangeNotifier,
-    surface_id: String,
+    read_id: u64,
     appearance: u64,
     read: F,
 ) -> HistoryPending
@@ -166,7 +166,7 @@ where
     F: Future<Output = HistoryResult> + Send + 'static,
 {
     HistoryPending {
-        surface_id,
+        read_id,
         appearance,
         result: spawn_reported(runtime, faults, notifier, HISTORY_READ, read),
     }
@@ -292,7 +292,7 @@ mod tests {
             runtime.handle(),
             &faults,
             &ChangeNotifier::none(),
-            "A1".to_owned(),
+            7,
             1,
             async { panic!("secret row text") },
         );

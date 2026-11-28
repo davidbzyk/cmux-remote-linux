@@ -126,9 +126,15 @@ pub fn show(
         .terminal
         .get_or_insert_with(|| TerminalUi::new(&vm.active.surface, is_pad, scroll_request));
     let terminal = match vm.active.history_grid() {
-        Some(history) => {
-            terminal::show_history(ui, screen, history, insets, terminal_state, interactive)
-        }
+        Some(history) => terminal::show_history(
+            ui,
+            screen,
+            history,
+            vm.active.history_truncated(),
+            insets,
+            terminal_state,
+            interactive,
+        ),
         None => terminal::show(
             ui,
             screen,
@@ -164,11 +170,13 @@ pub fn show(
     let event = header(ui, vm, state, screen, actions);
 
     let keyboard = keyboard && state.pending_close.is_none();
-    // A desktop addition: Esc or End returns from history to the live terminal, and is not
-    // sent on, so an Esc meant for the history view never reaches a Mac app.
+    // A desktop addition: Esc, or End, returns from history to the live terminal and is not
+    // sent on, so an Esc meant for the history view never reaches a Mac app. End is left to
+    // the CMD field while it has focus, where it moves the caret.
     if keyboard && interactive && vm.active.history_grid().is_some() {
         let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        let end = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End));
+        let end = !accessory::command_field_focused(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End));
         if escape || end {
             vm.active.leave_history();
         }

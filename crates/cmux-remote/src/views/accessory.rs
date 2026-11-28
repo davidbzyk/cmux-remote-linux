@@ -68,6 +68,11 @@ pub struct AccessoryUi {
     terminal_click: bool,
 }
 
+/// Whether the CMD field has keyboard focus.
+pub fn command_field_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.has_focus(field_id(Field::Command)))
+}
+
 /// Records a click on the terminal canvas, a desktop addition
 /// (`docs/specs/0007-click-to-type.md`). The next [`show`] applies it after the requested
 /// paste is taken and before the deck is drawn: CMD mode with an empty draft switches to LIVE

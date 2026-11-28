@@ -287,7 +287,8 @@ impl ContentLayout {
 }
 
 /// This frame's vertical wheel motion in egui's sign: positive scrolls up, toward older rows.
-/// A zoom wheel (Ctrl or Cmd) and a horizontal one (Shift) do not count.
+/// Only a plain wheel counts: not a zoom wheel (Ctrl or Cmd), a horizontal one (Shift), or
+/// one with Alt.
 fn vertical_wheel(ui: &Ui) -> f32 {
     ui.input(|i| {
         i.events
@@ -298,7 +299,8 @@ fn vertical_wheel(ui: &Ui) -> f32 {
                 } if !(modifiers.ctrl
                     || modifiers.command
                     || modifiers.mac_cmd
-                    || modifiers.shift) =>
+                    || modifiers.shift
+                    || modifiers.alt) =>
                 {
                     delta.y
                 }
@@ -465,8 +467,8 @@ pub fn show(
 }
 
 /// Draws `grid`, the shown surface's history, in place of the live terminal: no cursor and no
-/// selection, opening at its bottom, under the HISTORY pill. A desktop addition
-/// (`docs/specs/0008-terminal-history.md`).
+/// selection, opening at its bottom, under the HISTORY pill, which also says when the oldest
+/// rows were cut (`truncated`). A desktop addition (`docs/specs/0008-terminal-history.md`).
 ///
 /// Returns [`HistoryGesture::Leave`] when the wheel scrolled down with the history already at
 /// its bottom, when Back to live was pressed, or when the canvas was clicked; a click also
@@ -475,6 +477,7 @@ pub fn show_history(
     ui: &mut Ui,
     area: Rect,
     grid: &CellGrid,
+    truncated: bool,
     insets: Insets,
     state: &mut TerminalUi,
     interactive: bool,
@@ -543,7 +546,12 @@ pub fn show_history(
     );
     widgets::accessibility_value(&viewport_response, || rows_summary(grid));
 
-    if history_pill(ui, viewport, "HISTORY", true, interactive) || clicked {
+    let label = if truncated {
+        "HISTORY: OLDEST ROWS CUT"
+    } else {
+        "HISTORY"
+    };
+    if history_pill(ui, viewport, label, true, interactive) || clicked {
         history = Some(HistoryGesture::Leave);
     }
     TerminalOutput { clicked, history }
