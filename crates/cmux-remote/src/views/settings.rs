@@ -12,16 +12,16 @@ use crate::view_model::{ConnectionState, MIN_PORT, TestNotificationStatus, UiAct
 use crate::widgets::{self, ButtonColors, FieldStyle};
 
 /// Demo mode description. Swift adds "This is also the App Review evaluation path."
-pub const DEMO_DESCRIPTION: &str = "Explore the app without a Mac or Tailscale. Demo workspaces, terminals, and notifications are preloaded.";
+const DEMO_DESCRIPTION: &str = "Explore the app without a Mac or Tailscale. Demo workspaces, terminals, and notifications are preloaded.";
 /// The notifications toggle label. Swift: `LOCAL IOS NOTIFICATIONS`.
-pub const NOTIFICATIONS_LABEL: &str = "LOCAL DESKTOP NOTIFICATIONS";
+const NOTIFICATIONS_LABEL: &str = "LOCAL DESKTOP NOTIFICATIONS";
 /// Notifications toggle description. Swift says "iOS banners".
-pub const NOTIFICATIONS_DESCRIPTION: &str = "Only events that require your input appear as desktop banners. Inbox history and badges remain available.";
+const NOTIFICATIONS_DESCRIPTION: &str = "Only events that require your input appear as desktop banners. Inbox history and badges remain available.";
 /// Test notification description. Swift says "An iOS banner".
-pub const TEST_DESCRIPTION: &str = "Local injection appears in Inbox immediately without waiting for cmux. A desktop banner is requested only when the setting above is enabled. The round-trip status separately verifies the relay → cmux → events.stream path.";
+const TEST_DESCRIPTION: &str = "Local injection appears in Inbox immediately without waiting for cmux. A desktop banner is requested only when the setting above is enabled. The round-trip status separately verifies the relay → cmux → events.stream path.";
 
 /// The connection tutorial: title and detail of each step.
-pub const GUIDE_STEPS: [(&str, &str); 5] = [
+const GUIDE_STEPS: [(&str, &str); 5] = [
     (
         "Start cmux and Tailscale on your Mac.",
         // Swift: "Your iPhone and Mac must be on the same tailnet."
@@ -46,7 +46,7 @@ pub const GUIDE_STEPS: [(&str, &str); 5] = [
 ];
 
 /// The status line next to the connection dot.
-pub fn connection_label(state: &ConnectionState) -> String {
+fn connection_label(state: &ConnectionState) -> String {
     match state {
         ConnectionState::Connected => "connected".to_owned(),
         ConnectionState::Connecting => "connecting…".to_owned(),
@@ -78,11 +78,19 @@ pub fn show(ui: &mut Ui, vm: &mut ViewModel, bottom_inset: f32, actions: &mut Ve
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 18.0;
                     ui.label(theme::display("settings", 28.0).color(theme::INK));
+                    // Linux: a background task panicked, or the settings file could not be
+                    // read or saved.
+                    for error in [&vm.internal_error, &vm.settings.config_error]
+                        .into_iter()
+                        .flatten()
+                    {
+                        super::workspaces::error_banner(ui, error);
+                    }
                     guide(ui);
                     demo_section(ui, vm, actions);
                     connection_section(ui, vm, actions);
                     notifications_section(ui, vm, actions);
-                    device_section(ui, actions);
+                    device_section(ui, vm, actions);
                 });
             // `.safeAreaInset(edge: .bottom)` for the floating tab bar.
             ui.add_space(bottom_inset);
@@ -201,6 +209,15 @@ fn connection_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiActio
                     .color(theme::MUTED),
             );
         });
+        // Linux: where the pairing is kept.
+        if let Some(line) = &vm.settings.credential_status {
+            let color = if line.warning {
+                theme::ACCENT_YELLOW
+            } else {
+                theme::MUTED
+            };
+            wrapped(ui, &line.text, 11.0, color);
+        }
         let button = widgets::action_button(
             ui,
             Icon::ArrowClockwise,
@@ -268,8 +285,9 @@ fn notifications_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiAc
     });
 }
 
-fn device_section(ui: &mut Ui, actions: &mut Vec<UiAction>) {
+fn device_section(ui: &mut Ui, vm: &ViewModel, actions: &mut Vec<UiAction>) {
     widgets::section(ui, "device", |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
         if widgets::action_button(
             ui,
             Icon::Xmark,
@@ -284,6 +302,11 @@ fn device_section(ui: &mut Ui, actions: &mut Vec<UiAction>) {
         .clicked()
         {
             actions.push(UiAction::Unpair);
+        }
+        // Linux: every unpair step that failed, in order, and whether the pairing on this
+        // computer is already gone.
+        if let Some(error) = &vm.settings.unpair_error {
+            wrapped(ui, error, 11.0, theme::ACCENT_RED);
         }
     });
 }

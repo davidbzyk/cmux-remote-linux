@@ -22,7 +22,7 @@ pub const MAX_ROWS: usize = 10_000;
 
 /// One diff operation. Encoded as `{"op":"row","y":…,"text":…}`, `{"op":"cursor","x":…,"y":…}`,
 /// or `{"op":"clear"}`; an unknown `op` fails to decode.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum DiffOp {
     /// Replace row `y` with `text`, growing the screen when `y` is past the end.

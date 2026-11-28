@@ -5,12 +5,14 @@
 //! app's `SharedKit` module so the Linux client and the relay agree byte for byte:
 //!
 //! - [`rpc`]: the request/response envelope (cmux's own format, not JSON-RPC 2.0).
+//! - [`inbound`]: one classifier for every message the relay sends.
 //! - [`wire`]: the hello frame and the server-pushed frames (`screen.full`, `screen.diff`,
 //!   `screen.checksum`, `event`).
 //! - [`screen`], [`diff`], [`hasher`]: the terminal screen model, row diffs, and the
 //!   checksum used to detect drift.
 //! - [`keys`]: the key-name vocabulary for `surface.send_key`.
 //! - [`models`], [`inbox`], [`tally`]: workspace/surface models and notification inbox rules.
+//! - [`lenient`]: readers for loosely typed payloads passed through from cmux hooks.
 //! - [`remote`], [`upload`], [`artifact`]: capability negotiation, chunked uploads, and
 //!   terminal artifacts.
 //!
@@ -21,8 +23,10 @@ pub mod artifact;
 pub mod diff;
 pub mod error;
 pub mod hasher;
+pub mod inbound;
 pub mod inbox;
 pub mod keys;
+pub mod lenient;
 pub mod models;
 pub mod remote;
 pub mod rpc;
@@ -31,13 +35,15 @@ pub mod tally;
 pub mod upload;
 pub mod wire;
 
+mod redact;
 mod validate;
 
 pub use diff::DiffOp;
 pub use error::{ProtoError, RemoteProtocolError};
+pub use inbound::Inbound;
 pub use keys::{Key, KeyModifier};
 pub use models::{EventCategory, NotificationRecord, Surface, Workspace};
-pub use rpc::{RpcError, RpcRequest, RpcResponse, WireDecode};
+pub use rpc::{RemoteCall, RpcError, RpcRequest, RpcResponse, WireDecode};
 pub use screen::{CursorPos, Screen};
 pub use serde_json::Value as JsonValue;
 pub use wire::{
@@ -59,9 +65,9 @@ pub const DEFAULT_PORT: u16 = 4399;
 /// The largest inbound WebSocket message the client accepts: 8 MiB.
 ///
 /// The biggest response the contract allows is a terminal-artifact thumbnail of
-/// [`artifact::TerminalArtifactLimits::MAX_THUMBNAIL_BYTES`], which is about 5.6 MiB once
-/// base64-encoded. Relay 1.1.4 closes the connection instead of sending any message over its
-/// 2 MiB outbound queue, so in practice messages stay far below this cap.
+/// [`artifact::TerminalArtifactLimits::MAX_THUMBNAIL_BYTES`] (4 MiB), which is about 5.3 MiB
+/// (5.6 MB) once base64-encoded. Relay 1.1.4 cannot send any message over its 2 MiB outbound
+/// queue (it closes the connection instead), so from that relay nothing over 2 MiB arrives.
 pub const MAX_INBOUND_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]

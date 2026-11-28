@@ -140,7 +140,7 @@ pub fn show(
 ) {
     let now = ui.input(|i| i.time);
     let viewport_height = ui.available_height();
-    let refreshing = state.pull.refresh_started.is_some() && vm.workspaces.refreshing;
+    let refreshing = state.pull.refresh_started.is_some() && vm.workspace_activity.refreshing;
     state.pull.sync(refreshing, viewport_height, now);
     let pull_offset = state.pull.offset(viewport_height, refreshing, now);
 
@@ -157,6 +157,10 @@ pub fn show(
                     header(ui, vm, state);
                     search_bar(ui, state);
                     list(ui, vm, state, actions);
+                    // Linux: a background task panicked.
+                    if let Some(error) = &vm.internal_error {
+                        error_banner(ui, error);
+                    }
                     if let Some(error) = &vm.workspace_activity.action_error {
                         error_banner(ui, error);
                     }
@@ -567,7 +571,8 @@ fn name_galley(ui: &Ui, name: &str, max_width: f32) -> std::sync::Arc<egui::Gall
     })
 }
 
-fn error_banner(ui: &mut Ui, error: &str) {
+/// The red `!` banner under the list, also used for the Settings file banner.
+pub(crate) fn error_banner(ui: &mut Ui, error: &str) {
     widgets::bordered_frame(
         theme::SURFACE,
         theme::ERROR_BORDER,
@@ -585,8 +590,10 @@ fn error_banner(ui: &mut Ui, error: &str) {
                 theme::ACCENT_RED,
                 ui.available_width(),
             );
+            // `.lineLimit(3)`. A label in a horizontal row extends by default, so ask for
+            // wrapping or a long error widens the whole page.
             job.wrap.max_rows = 3;
-            ui.label(job);
+            ui.add(egui::Label::new(job).wrap());
         });
     });
 }

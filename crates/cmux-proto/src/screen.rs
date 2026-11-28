@@ -34,7 +34,7 @@ impl CursorPos {
 ///
 /// `rows` are raw ANSI strings (truecolor SGR plus the relay's private width marker); the
 /// viewer parses them. Hashing and diffs operate on the raw strings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screen {
     /// Relay-owned delivery revision.
     pub rev: i64,

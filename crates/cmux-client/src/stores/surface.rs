@@ -1,0 +1,670 @@
+//! The subscribed terminal: the port of `Stores/SurfaceStore.swift`.
+//!
+//! Swift keeps a parsed `CellGrid`. This store keeps the raw ANSI rows plus the grid's
+//! selection epoch, and the view parses rows with `cmux-term`, so `cmux-client` does not
+//! depend on the renderer. Every row rule of `CellGrid` that the store relies on is ported:
+//! a new grid has blank rows, a negative row index is ignored, a row past the end grows
+//! the grid with blank rows, and `clear` blanks rows in place and starts a new epoch.
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use cmux_proto::diff::MAX_ROWS;
+use cmux_proto::{CursorPos, DiffOp, Key, PushFrame, ScreenFull, hasher};
+use serde_json::json;
+
+use crate::decoding::{decode_read_text, read_text_screen};
+use crate::rpc::{RpcCallError, RpcDispatch, require_ok, unwrap_result};
+use crate::util::{ChangeNotifier, lock};
+
+/// How many lines of history a subscription asks for.
+pub const DEFAULT_SUBSCRIPTION_LINES: usize = 120;
+
+/// Why the current selection epoch began: Swift's `TerminalGridEpochChangeReason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochReason {
+    /// A new grid replaced the old one.
+    FullSnapshot,
+    /// A diff cleared the screen.
+    Clear,
+}
+
+/// The raw screen of the subscribed surface.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TerminalScreen {
+    /// Raw ANSI rows.
+    pub rows: Vec<String>,
+    /// Render-grid column count from the relay.
+    pub cols: i64,
+    /// Cursor position.
+    pub cursor: CursorPos,
+    /// Changes whenever a text selection on the old content would be meaningless:
+    /// Swift's `selectionEpochID`.
+    pub epoch: u64,
+    /// Why the epoch last changed.
+    pub epoch_reason: EpochReason,
+}
+
+impl fmt::Debug for TerminalScreen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TerminalScreen")
+            .field("rows", &format_args!("<{} rows>", self.rows.len()))
+            .field("cols", &self.cols)
+            .field("cursor", &self.cursor)
+            .field("epoch", &self.epoch)
+            .field("epoch_reason", &self.epoch_reason)
+            .finish()
+    }
+}
+
+impl TerminalScreen {
+    /// Swift's `CellGrid(cols:rows:)`.
+    fn blank(cols: i64, rows: usize, epoch: u64) -> Self {
+        Self {
+            rows: vec![String::new(); rows],
+            cols,
+            cursor: CursorPos::new(0, 0),
+            epoch,
+            epoch_reason: EpochReason::FullSnapshot,
+        }
+    }
+
+    /// Swift's `CellGrid.replaceRow`, with a growth guard. Returns false when the row was
+    /// past the guard and skipped.
+    fn replace_row(&mut self, y: i64, raw: &str) -> bool {
+        let Ok(y) = usize::try_from(y) else {
+            return true;
+        };
+        if y >= self.rows.len() {
+            // Safety guard: Swift grows the grid to any index the relay names.
+            if y >= MAX_ROWS {
+                return false;
+            }
+            self.rows.resize(y + 1, String::new());
+        }
+        raw.clone_into(&mut self.rows[y]);
+        true
+    }
+}
+
+/// The input bar's status line: Swift's `TerminalInputStatus`. `Debug` prints the length of
+/// a status text, never the text, since it can quote what was typed.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum InputStatus {
+    /// Nothing sent yet.
+    #[default]
+    Idle,
+    /// A send is in flight.
+    Sending,
+    /// The last send succeeded.
+    Sent(String),
+    /// The last send failed.
+    Failed(String),
+}
+
+impl fmt::Debug for InputStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InputStatus::Idle => f.write_str("Idle"),
+            InputStatus::Sending => f.write_str("Sending"),
+            InputStatus::Sent(text) => write!(f, "Sent(<{} bytes>)", text.len()),
+            InputStatus::Failed(text) => write!(f, "Failed(<{} bytes>)", text.len()),
+        }
+    }
+}
+
+impl InputStatus {
+    /// The text to show, if any.
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            InputStatus::Idle => None,
+            InputStatus::Sending => Some("Sending…"),
+            InputStatus::Sent(text) | InputStatus::Failed(text) => Some(text),
+        }
+    }
+
+    /// Whether the last send failed.
+    pub fn is_error(&self) -> bool {
+        matches!(self, InputStatus::Failed(_))
+    }
+}
+
+/// What the terminal view shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceState {
+    /// The screen.
+    pub screen: TerminalScreen,
+    /// The relay revision of the screen.
+    pub rev: i64,
+    /// The subscribed surface.
+    pub subscribed: Option<String>,
+    /// The subscribed surface's workspace.
+    pub subscribed_workspace_id: Option<String>,
+    /// The input bar's status.
+    pub input_status: InputStatus,
+    /// Set when the relay rejected the subscription; the screen stays blank until a later
+    /// subscribe succeeds.
+    pub subscription_error: Option<String>,
+}
+
+struct Internal {
+    state: SurfaceState,
+    /// The surface released by the last unsubscribe while nothing new is subscribed; its
+    /// in-flight frames must not repaint the cleared screen.
+    released_surface_id: Option<String>,
+    next_epoch: u64,
+}
+
+impl Internal {
+    fn initial() -> Self {
+        Self {
+            state: SurfaceState {
+                screen: TerminalScreen::blank(80, 24, 0),
+                rev: 0,
+                subscribed: None,
+                subscribed_workspace_id: None,
+                input_status: InputStatus::Idle,
+                subscription_error: None,
+            },
+            released_surface_id: None,
+            next_epoch: 1,
+        }
+    }
+
+    fn epoch(&mut self) -> u64 {
+        let epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+        epoch
+    }
+
+    /// A blank grid of the current size, as Swift does when switching surfaces.
+    fn blank_current(&mut self) {
+        let cols = self.state.screen.cols;
+        let rows = self.state.screen.rows.len();
+        let epoch = self.epoch();
+        self.state.screen = TerminalScreen::blank(cols, rows, epoch);
+    }
+
+    /// Swift's `acceptsFrame`: a rejected subscription stays blank, and only the
+    /// subscribed surface (or, with none, anything but the released one) may paint.
+    fn accepts_frame(&self, surface_id: &str) -> bool {
+        if self.state.subscription_error.is_some() {
+            return false;
+        }
+        match &self.state.subscribed {
+            Some(subscribed) => surface_id == subscribed,
+            None => self.released_surface_id.as_deref() != Some(surface_id),
+        }
+    }
+}
+
+/// The subscribed terminal surface: its screen, selection and input status.
+#[derive(Clone)]
+pub struct SurfaceStore {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    rpc: Arc<dyn RpcDispatch>,
+    notifier: ChangeNotifier,
+    internal: Mutex<Internal>,
+}
+
+impl fmt::Debug for SurfaceStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let internal = lock(&self.inner.internal);
+        f.debug_struct("SurfaceStore")
+            .field("subscribed", &internal.state.subscribed)
+            .field("rev", &internal.state.rev)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SurfaceStore {
+    /// A store that calls `rpc` and reports changes to `notifier`.
+    pub fn new(rpc: Arc<dyn RpcDispatch>, notifier: ChangeNotifier) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                rpc,
+                notifier,
+                internal: Mutex::new(Internal::initial()),
+            }),
+        }
+    }
+
+    /// A copy of the state.
+    pub fn snapshot(&self) -> SurfaceState {
+        lock(&self.inner.internal).state.clone()
+    }
+
+    /// Reads the state without copying it.
+    pub fn read<R>(&self, f: impl FnOnce(&SurfaceState) -> R) -> R {
+        f(&lock(&self.inner.internal).state)
+    }
+
+    fn update<R>(&self, f: impl FnOnce(&mut Internal) -> R) -> R {
+        let result = f(&mut lock(&self.inner.internal));
+        self.inner.notifier.notify();
+        result
+    }
+
+    fn is_subscribed(&self, surface_id: &str) -> bool {
+        self.read(|state| state.subscribed.as_deref() == Some(surface_id))
+    }
+
+    /// The selected workspace and surface, when both are set.
+    fn selection(&self) -> Option<(String, String)> {
+        self.read(|state| {
+            Some((
+                state.subscribed_workspace_id.clone()?,
+                state.subscribed.clone()?,
+            ))
+        })
+    }
+
+    /// Sets the selection without calling the relay, as the Swift tests do by assigning
+    /// `subscribed` and `subscribedWorkspaceId`.
+    #[cfg(test)]
+    pub(crate) fn set_selection(&self, workspace_id: Option<&str>, surface_id: Option<&str>) {
+        self.update(|internal| {
+            internal.state.subscribed_workspace_id = workspace_id.map(str::to_owned);
+            internal.state.subscribed = surface_id.map(str::to_owned);
+        });
+    }
+
+    /// Shows `surface_id`. The newest selection wins: the identity switches before any
+    /// `await`, and a selection that a newer one replaced while it waited stops.
+    pub async fn subscribe(&self, workspace_id: &str, surface_id: &str) {
+        // `Some(previous)` when the selection switched to `surface_id`.
+        let switched = self.update(|internal| {
+            let state = &mut internal.state;
+            state.subscribed_workspace_id = Some(workspace_id.to_owned());
+            if state.subscribed.as_deref() == Some(surface_id) {
+                return None;
+            }
+            // Switch identity first, so neither the previous surface's screen nor its
+            // error shows under the new selection.
+            let previous = state.subscribed.replace(surface_id.to_owned());
+            state.subscription_error = None;
+            internal.blank_current();
+            Some(previous)
+        });
+        if let Some(Some(previous)) = switched {
+            self.unsubscribe(&previous).await;
+            // A newer selection may have started while the unsubscribe was in flight.
+            if !self.is_subscribed(surface_id) {
+                return;
+            }
+        }
+        if !self.request_subscription(workspace_id, surface_id).await {
+            return;
+        }
+        self.focus_current_surface().await;
+        self.request_full(surface_id).await;
+    }
+
+    /// Subscribes the current selection again, after a reconnect.
+    pub async fn resubscribe(&self) {
+        let Some((workspace_id, surface_id)) = self.selection() else {
+            return;
+        };
+        if !self.request_subscription(&workspace_id, &surface_id).await {
+            return;
+        }
+        self.focus_current_surface().await;
+        self.request_full(&surface_id).await;
+    }
+
+    async fn request_subscription(&self, workspace_id: &str, surface_id: &str) -> bool {
+        let params = json!({
+            "workspace_id": workspace_id,
+            "surface_id": surface_id,
+            "fps": 15,
+            "lines": DEFAULT_SUBSCRIPTION_LINES,
+        });
+        let result = self
+            .inner
+            .rpc
+            .call("surface.subscribe", params)
+            .await
+            .and_then(require_ok);
+        self.update(|internal| {
+            let state = &mut internal.state;
+            if state.subscribed.as_deref() != Some(surface_id) {
+                return false;
+            }
+            match result {
+                Ok(_) => {
+                    state.subscription_error = None;
+                    true
+                }
+                Err(error) => {
+                    let reason = error
+                        .rpc_code()
+                        .map_or_else(|| error.to_string(), str::to_owned);
+                    state.subscription_error =
+                        Some(format!("Couldn't open this terminal ({reason})"));
+                    false
+                }
+            }
+        })
+    }
+
+    /// Pins cmux's pane focus to the surface on screen, so key input lands there and not
+    /// wherever the desktop window last focused. Errors are ignored.
+    pub async fn focus_current_surface(&self) {
+        let Some((workspace_id, surface_id)) = self.selection() else {
+            return;
+        };
+        let _ = self
+            .inner
+            .rpc
+            .call(
+                "surface.focus",
+                json!({"workspace_id": workspace_id, "surface_id": surface_id}),
+            )
+            .await;
+    }
+
+    /// Stops streaming `surface_id`. When it is the selection, the screen clears and its
+    /// late frames are dropped. Errors are ignored.
+    pub async fn unsubscribe(&self, surface_id: &str) {
+        self.update(|internal| {
+            if internal.state.subscribed.as_deref() == Some(surface_id) {
+                internal.state.subscribed = None;
+                internal.state.subscribed_workspace_id = None;
+                internal.released_surface_id = Some(surface_id.to_owned());
+                internal.blank_current();
+            }
+        });
+        let _ = self
+            .inner
+            .rpc
+            .call("surface.unsubscribe", json!({"surface_id": surface_id}))
+            .await;
+    }
+
+    /// Applies a push frame. A checksum mismatch, and (Linux additions) a frame that fails
+    /// a safety guard, ask the relay for the screen again on the current tokio runtime.
+    pub fn ingest(&self, frame: &PushFrame) {
+        let resync = match frame {
+            PushFrame::ScreenFull(frame) => self.ingest_full(frame),
+            PushFrame::ScreenDiff(frame) => {
+                self.ingest_diff(&frame.surface_id, frame.rev, &frame.ops)
+            }
+            PushFrame::ScreenChecksum(frame) => {
+                let matches = self.read(|state| {
+                    if state.subscribed.as_deref() != Some(frame.surface_id.as_str()) {
+                        return true;
+                    }
+                    let screen = &state.screen;
+                    hasher::hash_parts(&screen.rows, screen.cursor.x, screen.cursor.y) == frame.hash
+                });
+                (!matches).then(|| frame.surface_id.clone())
+            }
+            PushFrame::Event(_) | PushFrame::Ping(_) | PushFrame::Pong(_) => None,
+        };
+        if let Some(surface_id) = resync {
+            self.spawn_request_full(surface_id);
+        }
+    }
+
+    /// Linux addition: a `screen.*` frame that failed to decode means the screen may be
+    /// stale, so the subscribed surface (or the frame's own, when readable) is read again.
+    pub fn resync_after_malformed_frame(&self, surface_id: Option<&str>) {
+        let target = self.read(|state| state.subscribed.clone());
+        let Some(target) = target else { return };
+        if surface_id.is_some_and(|id| id != target) {
+            return;
+        }
+        let accepted = lock(&self.inner.internal).accepts_frame(&target);
+        if accepted {
+            self.spawn_request_full(target);
+        }
+    }
+
+    fn ingest_full(&self, frame: &ScreenFull) -> Option<String> {
+        let mut internal = lock(&self.inner.internal);
+        if !internal.accepts_frame(&frame.surface_id) {
+            return None;
+        }
+        // Swift traps on a negative `rowsCount` (a Swift bug fixed here); the other bounds
+        // are safety guards. Each failure asks for the screen again.
+        let rows_count = match usize::try_from(frame.rows_count) {
+            Ok(n) if n <= MAX_ROWS && frame.cols >= 0 && frame.rows.len() <= MAX_ROWS => n,
+            _ => return Some(frame.surface_id.clone()),
+        };
+        let screen = &internal.state.screen;
+        if screen.cols != frame.cols
+            || screen.rows.len() != rows_count
+            || frame.rows.len() != rows_count
+        {
+            let epoch = internal.epoch();
+            internal.state.screen = TerminalScreen::blank(frame.cols, rows_count, epoch);
+        }
+        for (index, row) in frame.rows.iter().enumerate() {
+            internal
+                .state
+                .screen
+                .replace_row(i64::try_from(index).unwrap_or(i64::MAX), row);
+        }
+        internal.state.screen.cursor = frame.cursor;
+        internal.state.rev = frame.rev;
+        drop(internal);
+        self.inner.notifier.notify();
+        None
+    }
+
+    fn ingest_diff(&self, surface_id: &str, rev: i64, ops: &[DiffOp]) -> Option<String> {
+        let mut internal = lock(&self.inner.internal);
+        if !internal.accepts_frame(surface_id) {
+            return None;
+        }
+        let mut skipped = false;
+        for op in ops {
+            match op {
+                DiffOp::Clear => {
+                    internal
+                        .state
+                        .screen
+                        .rows
+                        .iter_mut()
+                        .for_each(String::clear);
+                    internal.state.screen.epoch = internal.epoch();
+                    internal.state.screen.epoch_reason = EpochReason::Clear;
+                }
+                DiffOp::Row { y, text } => skipped |= !internal.state.screen.replace_row(*y, text),
+                DiffOp::Cursor { x, y } => internal.state.screen.cursor = CursorPos::new(*x, *y),
+            }
+        }
+        internal.state.rev = rev;
+        drop(internal);
+        self.inner.notifier.notify();
+        skipped.then(|| surface_id.to_owned())
+    }
+
+    fn spawn_request_full(&self, surface_id: String) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let store = self.clone();
+            runtime.spawn(async move { store.request_full(&surface_id).await });
+        }
+    }
+
+    /// Reads the surface's text and replaces the screen with it, unless the selection
+    /// moved while the read was in flight. A failed read leaves the screen as it is, as in
+    /// Swift; Linux also logs the error kind.
+    async fn request_full(&self, surface_id: &str) {
+        let request = self.read(|state| {
+            let workspace_id = state.subscribed_workspace_id.clone()?;
+            let lines = state.screen.rows.len().max(DEFAULT_SUBSCRIPTION_LINES);
+            Some((workspace_id, lines))
+        });
+        let Some((workspace_id, lines)) = request else {
+            return;
+        };
+        let params = json!({
+            "workspace_id": workspace_id,
+            "surface_id": surface_id,
+            "lines": lines,
+        });
+        let text = self
+            .inner
+            .rpc
+            .call("surface.read_text", params)
+            .await
+            .and_then(unwrap_result)
+            .and_then(|result| decode_read_text(&result));
+        let text = match text {
+            Ok(text) => text,
+            Err(error) => {
+                log::info!("surface.read_text resync failed: {}", error.kind());
+                return;
+            }
+        };
+        let mut internal = lock(&self.inner.internal);
+        let state = &internal.state;
+        if state.subscribed.as_deref() != Some(surface_id)
+            || state.subscribed_workspace_id.as_deref() != Some(workspace_id.as_str())
+        {
+            return;
+        }
+        // Swift computes `rev + 1`, which traps at `Int.max`.
+        let screen = read_text_screen(&text, state.rev.saturating_add(1));
+        let epoch = internal.epoch();
+        internal.state.screen = TerminalScreen {
+            rows: screen.rows,
+            cols: screen.cols,
+            cursor: screen.cursor,
+            epoch,
+            epoch_reason: EpochReason::FullSnapshot,
+        };
+        internal.state.rev = screen.rev;
+        drop(internal);
+        self.inner.notifier.notify();
+    }
+
+    /// Sends text. The status reads `Sent <trimmed text>`, or `Sent text` when it is all
+    /// whitespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the call's error, after setting the failed status.
+    pub async fn send_text(
+        &self,
+        workspace_id: &str,
+        surface_id: &str,
+        text: &str,
+    ) -> Result<(), RpcCallError> {
+        let trimmed = text.trim();
+        let message = if trimmed.is_empty() {
+            "Sent text".to_owned()
+        } else {
+            format!("Sent {trimmed}")
+        };
+        let params = json!({"workspace_id": workspace_id, "surface_id": surface_id, "text": text});
+        self.dispatch_input(message, async {
+            require_ok(self.inner.rpc.call("surface.send_text", params).await?).map(drop)
+        })
+        .await
+    }
+
+    /// Sends a command as one line of text followed by Enter. Line breaks become spaces;
+    /// an empty command sends Enter alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failing call's error, after setting the failed status.
+    pub async fn submit_command(
+        &self,
+        workspace_id: &str,
+        surface_id: &str,
+        command: &str,
+    ) -> Result<(), RpcCallError> {
+        let single_line = single_line(command.trim());
+        if single_line.is_empty() {
+            return self.send_key(workspace_id, surface_id, &Key::Enter).await;
+        }
+        let text_params =
+            json!({"workspace_id": workspace_id, "surface_id": surface_id, "text": single_line});
+        let key_params = json!({"workspace_id": workspace_id, "surface_id": surface_id, "key": Key::Enter.encode()});
+        self.dispatch_input(format!("Sent {single_line}"), async {
+            require_ok(
+                self.inner
+                    .rpc
+                    .call("surface.send_text", text_params)
+                    .await?,
+            )?;
+            require_ok(self.inner.rpc.call("surface.send_key", key_params).await?).map(drop)
+        })
+        .await
+    }
+
+    /// Sends one key. Focus is pinned first (errors ignored), because cmux only delivers
+    /// the synthesized key event to the focused surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `surface.send_key` error, after setting the failed status.
+    pub async fn send_key(
+        &self,
+        workspace_id: &str,
+        surface_id: &str,
+        key: &Key,
+    ) -> Result<(), RpcCallError> {
+        let encoded = key.encode();
+        let focus = json!({"workspace_id": workspace_id, "surface_id": surface_id});
+        let params =
+            json!({"workspace_id": workspace_id, "surface_id": surface_id, "key": encoded});
+        self.dispatch_input(format!("Sent {encoded}"), async {
+            let _ = self.inner.rpc.call("surface.focus", focus).await;
+            require_ok(self.inner.rpc.call("surface.send_key", params).await?).map(drop)
+        })
+        .await
+    }
+
+    async fn dispatch_input(
+        &self,
+        success: String,
+        operation: impl Future<Output = Result<(), RpcCallError>>,
+    ) -> Result<(), RpcCallError> {
+        self.update(|internal| internal.state.input_status = InputStatus::Sending);
+        let result = operation.await;
+        self.update(|internal| {
+            internal.state.input_status = match &result {
+                Ok(()) => InputStatus::Sent(success),
+                Err(error) => InputStatus::Failed(error.to_string()),
+            };
+        });
+        result
+    }
+
+    /// Forgets everything, on disconnect.
+    pub fn reset(&self) {
+        self.update(|internal| {
+            let next_epoch = internal.next_epoch;
+            *internal = Internal::initial();
+            internal.next_epoch = next_epoch;
+            internal.blank_current();
+        });
+    }
+}
+
+/// Swift's `trimmed.map { $0.isNewline ? " " : String($0) }.joined()`. `Character` is a
+/// grapheme cluster, so `\r\n` is one newline and becomes one space.
+fn single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}

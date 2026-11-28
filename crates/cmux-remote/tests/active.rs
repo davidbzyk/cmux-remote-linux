@@ -3,10 +3,10 @@
 //! app without a window or GPU. Swift's fake relay becomes the demo dispatch in
 //! `sample.rs`, which answers each send with the same `Sent …` line.
 
-use cmux_remote::app::{ActionMode, CmuxApp};
+use cmux_remote::app::CmuxApp;
 use cmux_remote::cli::Options;
+use cmux_remote::theme;
 use cmux_remote::view_model::UiAction;
-use cmux_remote::{sample, theme};
 use eframe::egui::{
     self, Color32, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand,
     PointerButton, Pos2, Rect, Shape, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
@@ -15,16 +15,15 @@ use eframe::epaint::ColorMode;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
+mod support;
+
 /// An iPhone-sized compact window.
 const COMPACT: [f32; 2] = [430.0, 932.0];
 /// A desktop-sized regular window.
 const REGULAR: [f32; 2] = [1100.0, 760.0];
 
 fn options() -> Options {
-    Options {
-        demo: false,
-        skip_splash: true,
-    }
+    Options { skip_splash: true }
 }
 
 fn harness(app: CmuxApp, size: [f32; 2]) -> Harness<'static, CmuxApp> {
@@ -41,7 +40,7 @@ fn harness(app: CmuxApp, size: [f32; 2]) -> Harness<'static, CmuxApp> {
 
 /// The demo, applying actions locally, showing ACTIVE for `workspace`.
 fn open(workspace: &str, size: [f32; 2]) -> Harness<'static, CmuxApp> {
-    let mut harness = harness(CmuxApp::sample(&options()), size);
+    let mut harness = harness(CmuxApp::new(support::demo(), &options()), size);
     harness.run();
     harness.get_by_label(workspace).click();
     harness.run();
@@ -695,7 +694,7 @@ fn sends(actions: &[UiAction]) -> Vec<&UiAction> {
 
 /// The demo showing ACTIVE for `workspace`, with actions queued instead of applied.
 fn open_queued(workspace: &str, size: [f32; 2]) -> Harness<'static, CmuxApp> {
-    let app = CmuxApp::new(sample::demo(), &options(), ActionMode::Queue);
+    let app = CmuxApp::new(support::demo(), &options());
     let mut harness = harness(app, size);
     harness.run();
     harness.get_by_label(workspace).click();
@@ -1084,7 +1083,7 @@ fn zoom_clears_the_selection() {
 
 #[test]
 fn the_battery_badge_refreshes_the_battery() {
-    let app = CmuxApp::new(sample::demo(), &options(), ActionMode::Queue);
+    let app = CmuxApp::new(support::demo(), &options());
     let mut harness = harness(app, COMPACT);
     harness.run();
     harness.get_by_label("agent-lab").click();

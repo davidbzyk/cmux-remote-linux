@@ -74,11 +74,9 @@ impl ActiveUi {
     }
 }
 
-/// The id and name of [`WorkspacesState::current_workspace`], if the selection is listed.
+/// The id and name of [`crate::view_model::current_workspace`], if the selection is listed.
 fn current_workspace(vm: &ViewModel) -> Option<(&str, &str)> {
-    vm.workspaces
-        .current_workspace()
-        .map(|w| (w.id.as_str(), w.name.as_str()))
+    crate::view_model::current_workspace(&vm.workspaces).map(|w| (w.id.as_str(), w.name.as_str()))
 }
 
 /// The bottom safe area the deck sits above. A desktop window has none, so the deck is

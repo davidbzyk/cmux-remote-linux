@@ -12,15 +12,17 @@
 //! box-drawing and Hangul text) with system fonts, so the PNGs also depend on the fonts
 //! installed.
 
-use cmux_remote::app::{ActionMode, CmuxApp};
+use cmux_remote::app::CmuxApp;
 use cmux_remote::cli::Options;
+use cmux_remote::theme;
 use cmux_remote::views::splash;
-use cmux_remote::{sample, theme};
 use eframe::egui;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::{Harness, SnapshotResults};
 use egui_system_font_provider::SystemFontProvider;
 use std::sync::Arc;
+
+mod support;
 
 /// An iPhone-sized compact window.
 const COMPACT: [f32; 2] = [430.0, 932.0];
@@ -28,11 +30,8 @@ const COMPACT: [f32; 2] = [430.0, 932.0];
 const REGULAR: [f32; 2] = [1100.0, 760.0];
 
 fn harness(size: [f32; 2], skip_splash: bool) -> Harness<'static, CmuxApp> {
-    let options = Options {
-        demo: false,
-        skip_splash,
-    };
-    let app = CmuxApp::new(sample::demo(), &options, ActionMode::Local);
+    let options = Options { skip_splash };
+    let app = CmuxApp::new(support::demo(), &options);
     Harness::builder()
         .with_size(size)
         .with_pixels_per_point(2.0)

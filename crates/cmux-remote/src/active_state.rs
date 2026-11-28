@@ -945,15 +945,23 @@ impl ActiveState {
     }
 }
 
-/// The id of [`WorkspacesState::current_workspace`].
+/// The id of [`crate::view_model::current_workspace`].
 fn current_workspace(workspaces: &WorkspacesState) -> Option<&str> {
-    workspaces.current_workspace().map(|w| w.id.as_str())
+    crate::view_model::current_workspace(workspaces).map(|w| w.id.as_str())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use cmux_proto::KeyModifier;
+
+    /// Stores one workspace's surfaces sorted by index, as `refreshSurfaces` does.
+    fn set_surfaces(state: &mut WorkspacesState, workspace_id: &str, mut rows: Vec<SurfaceRow>) {
+        rows.sort_by_key(|s| s.index);
+        state
+            .surfaces_by_workspace_id
+            .insert(workspace_id.to_owned(), rows);
+    }
 
     fn row(id: &str, index: i64) -> SurfaceRow {
         SurfaceRow {
@@ -973,8 +981,8 @@ mod tests {
             selected_id: Some("WS-A".to_owned()),
             ..WorkspacesState::default()
         };
-        state.set_surfaces("WS-A", rows(&["A1", "A2", "A3"]));
-        state.set_surfaces("WS-B", rows(&["B1", "B2"]));
+        set_surfaces(&mut state, "WS-A", rows(&["A1", "A2", "A3"]));
+        set_surfaces(&mut state, "WS-B", rows(&["B1", "B2"]));
         state.workspaces = ["WS-A", "WS-B"]
             .iter()
             .zip(0..)
@@ -1207,7 +1215,7 @@ mod tests {
     #[test]
     fn a_workspace_with_no_surfaces_is_refreshed_before_subscribing() {
         let mut ws = workspaces();
-        ws.set_surfaces("WS-A", Vec::new());
+        set_surfaces(&mut ws, "WS-A", Vec::new());
         let mut active = ActiveState::default();
         assert_eq!(
             active.appear(&ws),
@@ -1216,7 +1224,7 @@ mod tests {
             }]
         );
         // The rest of `.task` waits for the refresh.
-        ws.set_surfaces("WS-A", rows(&["A9"]));
+        set_surfaces(&mut ws, "WS-A", rows(&["A9"]));
         assert_eq!(
             active.surfaces_refreshed(&ws, "WS-A"),
             [subscribe("WS-A", "A9"), UiAction::RefreshBattery]
@@ -1227,11 +1235,11 @@ mod tests {
     #[test]
     fn a_refresh_that_returns_after_a_switch_subscribes_nothing() {
         let mut ws = workspaces();
-        ws.set_surfaces("WS-A", Vec::new());
+        set_surfaces(&mut ws, "WS-A", Vec::new());
         let mut active = ActiveState::default();
         active.appear(&ws);
         ws.selected_id = Some("WS-B".to_owned());
-        ws.set_surfaces("WS-A", rows(&["A9"]));
+        set_surfaces(&mut ws, "WS-A", rows(&["A9"]));
         assert_eq!(
             active.surfaces_refreshed(&ws, "WS-A"),
             [UiAction::RefreshBattery]
@@ -1278,7 +1286,7 @@ mod tests {
         assert!(active.view.surface_action_in_flight);
         assert_eq!(active.create_surface("WS-A"), [], "one action at a time");
 
-        ws.set_surfaces("WS-A", rows(&["A1", "A2", "A3", "A4"]));
+        set_surfaces(&mut ws, "WS-A", rows(&["A1", "A2", "A3", "A4"]));
         let actions = active.surface_created(&mut ws, "WS-A", Ok("A4".to_owned()));
         assert_eq!(actions, [subscribe("WS-A", "A4")]);
         assert_eq!(active.view.active_surface_id.as_deref(), Some("A4"));
@@ -1309,7 +1317,7 @@ mod tests {
     #[test]
     fn the_last_surface_cannot_be_closed() {
         let mut ws = workspaces();
-        ws.set_surfaces("WS-A", rows(&["A1"]));
+        set_surfaces(&mut ws, "WS-A", rows(&["A1"]));
         let mut active = showing_a1(&ws);
         assert_eq!(active.close_surface(&ws, "A1"), []);
         assert_eq!(
@@ -1330,7 +1338,7 @@ mod tests {
                 surface_id: "A1".to_owned()
             }]
         );
-        ws.set_surfaces("WS-A", rows(&["A2", "A3"]));
+        set_surfaces(&mut ws, "WS-A", rows(&["A2", "A3"]));
         let actions = active.surface_closed(&ws, Ok(()));
         assert_eq!(actions, [unsubscribe("A1"), subscribe("WS-A", "A2")]);
         assert_eq!(active.view.active_surface_id.as_deref(), Some("A2"));
@@ -1347,7 +1355,7 @@ mod tests {
         let mut ws = workspaces();
         let mut active = showing_a1(&ws);
         active.close_surface(&ws, "A1");
-        ws.set_surfaces("WS-A", rows(&["A2", "A3"]));
+        set_surfaces(&mut ws, "WS-A", rows(&["A2", "A3"]));
         active.surface_closed(&ws, Ok(()));
         assert!(active.view.surface_action_in_flight);
         active.subscribe_finished();
@@ -1362,7 +1370,7 @@ mod tests {
         let mut ws = workspaces();
         let mut active = showing_a1(&ws);
         active.close_surface(&ws, "A1");
-        ws.set_surfaces("WS-A", Vec::new());
+        set_surfaces(&mut ws, "WS-A", Vec::new());
         active.surface_closed(&ws, Ok(()));
         assert!(active.view.surface_action_in_flight);
         active.unsubscribe_finished();
@@ -1374,7 +1382,7 @@ mod tests {
         let mut ws = workspaces();
         let mut active = showing_a1(&ws);
         active.close_surface(&ws, "A1");
-        ws.set_surfaces("WS-A", rows(&["A3"]));
+        set_surfaces(&mut ws, "WS-A", rows(&["A3"]));
         let actions = active.surface_closed(&ws, Ok(()));
         assert_eq!(actions, [unsubscribe("A1"), subscribe("WS-A", "A3")]);
     }
@@ -1384,7 +1392,7 @@ mod tests {
         let mut ws = workspaces();
         let mut active = showing_a1(&ws);
         active.close_surface(&ws, "A1");
-        ws.set_surfaces("WS-A", Vec::new());
+        set_surfaces(&mut ws, "WS-A", Vec::new());
         assert_eq!(active.surface_closed(&ws, Ok(())), [unsubscribe("A1")]);
         assert_eq!(active.view.active_surface_id, None);
         active.unsubscribe_finished();
@@ -1396,7 +1404,7 @@ mod tests {
         let mut ws = workspaces();
         let mut active = showing_a1(&ws);
         active.close_surface(&ws, "A3");
-        ws.set_surfaces("WS-A", rows(&["A1", "A2"]));
+        set_surfaces(&mut ws, "WS-A", rows(&["A1", "A2"]));
         assert_eq!(active.surface_closed(&ws, Ok(())), []);
         assert_eq!(active.view.active_surface_id.as_deref(), Some("A1"));
         assert!(!active.view.surface_action_in_flight);
