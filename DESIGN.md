@@ -187,8 +187,9 @@ These have no iOS equivalent.
 
 - **Keyboard passthrough.** When the LIVE field has focus, key presses go to the Mac
   terminal: text, Enter, Tab, Escape, Backspace, Delete, Home, End, Page Up and Down, the
-  arrows, and Ctrl or Alt combinations (`views::passthrough`). Shift+Escape leaves the field,
-  so keyboard-only users can reach the rest of the UI.
+  arrows, and Ctrl or Alt with those keys, a letter, or a digit (`views::passthrough`).
+  Shift+Escape leaves the field, so keyboard-only users can reach the rest of the UI. A key
+  the relay cannot name, such as F5, is not sent, and the status line says so.
 - **Enter submits** in CMD mode; Shift+Enter starts a new line.
 - **Ctrl+wheel and touchpad pinch zoom** change the terminal font size, 8 to 32 pt.
 - **Drag and drop attachments** (planned, M6). Dropping files on the window starts an

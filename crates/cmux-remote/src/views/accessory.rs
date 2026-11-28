@@ -19,7 +19,7 @@ use crate::composer::{LiveInputTranslator, TerminalInputMode};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Weight};
 use crate::view_model::UiAction;
-use crate::views::passthrough;
+use crate::views::passthrough::{self, LivePress};
 use crate::widgets;
 
 /// The side of an `IconKey`, the submit button, and an attachment slot.
@@ -42,6 +42,9 @@ const PASTE_WAIT_SECS: f64 = 1.0;
 
 /// The status line when the clipboard sent nothing within [`PASTE_WAIT_SECS`].
 pub const CLIPBOARD_SENT_NOTHING: &str = "Clipboard did not return text";
+
+/// The status line before a LIVE key the relay has no name for, such as `f5`.
+pub const KEY_NOT_SENT: &str = "Not sent: ";
 
 /// The two text fields of the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -913,14 +916,15 @@ impl Deck<'_> {
                     modifiers,
                     ..
                 } => {
-                    if passthrough::leaves_live_field(key, modifiers) {
-                        response.surrender_focus();
-                        continue;
-                    }
-                    // Alt with a letter also types the letter; that text is not sent.
-                    skip_text = passthrough::alt_letter(key, modifiers).is_some();
-                    if let Some(key) = passthrough::live_key(key, modifiers) {
-                        self.actions.extend(self.active.live_key(key));
+                    // Alt with a letter or a digit also types it; that text is not sent.
+                    skip_text = passthrough::drops_text(key, modifiers);
+                    match passthrough::live_press(key, modifiers) {
+                        LivePress::Send(key) => self.actions.extend(self.active.live_key(key)),
+                        LivePress::Leave => response.surrender_focus(),
+                        LivePress::Text => {}
+                        LivePress::Refused(combo) => self
+                            .active
+                            .local_input_error(&format!("{KEY_NOT_SENT}{combo}")),
                     }
                 }
                 Event::Text(text) if !skip => {

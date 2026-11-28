@@ -459,6 +459,18 @@ fn live_input_sends_characters_without_submit() {
 
 // MARK: LIVE passthrough (a desktop addition)
 
+/// The keys among `actions`' sends, encoded, and the texts, in order.
+fn sent(actions: &[UiAction]) -> Vec<String> {
+    sends(actions)
+        .into_iter()
+        .filter_map(|action| match action {
+            UiAction::SendKey { key, .. } => Some(key.encode()),
+            UiAction::SendText { text, .. } => Some(format!("text {}", text.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn live_input_passes_physical_keys_through() {
     let mut harness = open("agent-lab", COMPACT);
@@ -501,6 +513,87 @@ fn live_input_passes_physical_keys_through() {
     harness.event(Event::Paste("ls -la".to_owned()));
     harness.run();
     assert_eq!(status(&harness), "Sent ls -la");
+}
+
+/// Each press is sent once: Ctrl+C arrives as a copy event only, and Alt+D's typed "d" is
+/// dropped.
+#[test]
+fn live_keys_are_each_sent_once() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+    let _ = harness.state_mut().drain_actions();
+
+    harness.input_mut().events.extend([
+        Event::Copy,
+        Event::ModifiersChanged(Modifiers::ALT),
+        Event::Key {
+            key: Key::D,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        },
+        Event::Text("d".to_owned()),
+    ]);
+    harness.step();
+    harness.event(Event::ModifiersChanged(Modifiers::NONE));
+    harness.run();
+    assert_eq!(
+        sent(&harness.state_mut().drain_actions()),
+        ["ctrl+c", "alt+d"]
+    );
+}
+
+/// Ctrl and Alt with a digit are sent; a key the relay has no name for is not, and the
+/// status line says so (Swift always shows what a key sent, `WorkspaceView.swift:739`).
+#[test]
+fn live_keys_the_relay_cannot_name_say_they_were_not_sent() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+    let _ = harness.state_mut().drain_actions();
+
+    harness.input_mut().events.extend([
+        Event::Key {
+            key: Key::Num1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        },
+        Event::ModifiersChanged(Modifiers::ALT),
+        Event::Key {
+            key: Key::Num2,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        },
+        Event::Text("2".to_owned()),
+    ]);
+    harness.step();
+    harness.event(Event::ModifiersChanged(Modifiers::NONE));
+    harness.run();
+    assert_eq!(
+        sent(&harness.state_mut().drain_actions()),
+        ["ctrl+1", "alt+2"]
+    );
+
+    harness.key_press(Key::F5);
+    harness.run();
+    assert!(sent(&harness.state_mut().drain_actions()).is_empty());
+    assert_eq!(status(&harness), "Not sent: f5");
+    assert!(focused(&harness, "LiveInputField"));
+
+    harness.key_press_modifiers(Modifiers::CTRL | Modifiers::SHIFT, Key::Escape);
+    harness.run();
+    assert_eq!(
+        sent(&harness.state_mut().drain_actions()),
+        ["ctrl+shift+esc"]
+    );
+    assert!(
+        focused(&harness, "LiveInputField"),
+        "only Shift+Escape leaves"
+    );
 }
 
 #[test]
