@@ -886,4 +886,4 @@ impl WsConnection for TungsteniteConnection {
 
 #[cfg(test)]
 #[path = "ws_tests.rs"]
-mod tests;
+pub(crate) mod tests;

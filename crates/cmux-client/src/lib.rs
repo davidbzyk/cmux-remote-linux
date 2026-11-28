@@ -15,6 +15,7 @@ pub mod endpoint;
 pub mod http;
 pub mod retrier;
 pub mod rpc;
+pub mod session;
 pub mod stores;
 mod util;
 pub mod ws;

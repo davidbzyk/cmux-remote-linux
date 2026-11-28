@@ -16,7 +16,6 @@ pub(crate) struct ScriptedPreparer {
     steps: Mutex<VecDeque<Result<AuthCredentials, AuthError>>>,
     validate_steps: Mutex<VecDeque<Result<AuthCredentials, AuthError>>>,
     calls: Mutex<usize>,
-    validate_calls: Mutex<usize>,
 }
 
 impl ScriptedPreparer {
@@ -25,7 +24,6 @@ impl ScriptedPreparer {
             steps: Mutex::new(steps.into()),
             validate_steps: Mutex::new(VecDeque::new()),
             calls: Mutex::new(0),
-            validate_calls: Mutex::new(0),
         }
     }
 
@@ -36,10 +34,6 @@ impl ScriptedPreparer {
 
     pub(crate) fn calls(&self) -> usize {
         *lock(&self.calls)
-    }
-
-    pub(crate) fn validate_calls(&self) -> usize {
-        *lock(&self.validate_calls)
     }
 }
 
@@ -53,7 +47,6 @@ impl CredentialPreparer for ScriptedPreparer {
     }
 
     fn validate_stored_credentials(&self) -> BoxFuture<'_, Result<AuthCredentials, AuthError>> {
-        *lock(&self.validate_calls) += 1;
         let step = lock(&self.validate_steps)
             .pop_front()
             .unwrap_or(Ok(AuthCredentials::new("d1", "token")));
