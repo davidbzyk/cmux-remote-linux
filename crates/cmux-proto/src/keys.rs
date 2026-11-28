@@ -2,7 +2,9 @@
 //!
 //! Ported from `SharedKit/KeyEncoder.swift`. A key is encoded as its modifiers in canonical
 //! order (`ctrl`, `alt`, `shift`, `cmd`) followed by the key name, joined with `+`, for
-//! example `ctrl+shift+c`. Page keys are `pgup` and `pgdn`.
+//! example `ctrl+shift+c`. Page keys are `pageup` and `pagedown`: Swift writes `pgup` and
+//! `pgdn`, which cmux 0.65.2 answers with "Unknown key" (measured live 2026-11-28). Both
+//! spellings decode.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -63,9 +65,9 @@ pub enum Key {
     Home,
     /// End.
     End,
-    /// Page up (`pgup`).
+    /// Page up (`pageup`).
     PageUp,
-    /// Page down (`pgdn`).
+    /// Page down (`pagedown`).
     PageDown,
     /// Backspace.
     Backspace,
@@ -103,8 +105,8 @@ impl Key {
             Key::Right => "right",
             Key::Home => "home",
             Key::End => "end",
-            Key::PageUp => "pgup",
-            Key::PageDown => "pgdn",
+            Key::PageUp => "pageup",
+            Key::PageDown => "pagedown",
             Key::Backspace => "backspace",
             Key::Delete => "delete",
             Key::Named { name, .. } => name,
@@ -152,8 +154,8 @@ impl Key {
             "right" => Key::Right,
             "home" => Key::Home,
             "end" => Key::End,
-            "pgup" => Key::PageUp,
-            "pgdn" => Key::PageDown,
+            "pageup" | "pgup" => Key::PageUp,
+            "pagedown" | "pgdn" => Key::PageDown,
             "backspace" => Key::Backspace,
             "delete" => Key::Delete,
             other => Key::named(other, []),
@@ -178,8 +180,18 @@ mod tests {
         assert_eq!(Key::Tab.encode(), "tab");
         assert_eq!(Key::Up.encode(), "up");
         assert_eq!(Key::Esc.encode(), "esc");
-        assert_eq!(Key::PageUp.encode(), "pgup");
-        assert_eq!(Key::PageDown.encode(), "pgdn");
+        assert_eq!(Key::PageUp.encode(), "pageup");
+        assert_eq!(Key::PageDown.encode(), "pagedown");
+    }
+
+    #[test]
+    fn page_keys_decode_from_both_spellings() {
+        // cmux 0.65.2 answers `pgup` and `pgdn` with "Unknown key" (measured live 2026-11-28);
+        // Swift's `KeyEncoder` still writes them, so they keep decoding.
+        assert_eq!(Key::decode("pageup"), Some(Key::PageUp));
+        assert_eq!(Key::decode("pagedown"), Some(Key::PageDown));
+        assert_eq!(Key::decode("pgup"), Some(Key::PageUp));
+        assert_eq!(Key::decode("pgdn"), Some(Key::PageDown));
     }
 
     #[test]

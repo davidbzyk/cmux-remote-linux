@@ -26,7 +26,8 @@ pub enum LivePress {
 ///
 /// Named keys (Enter, Tab, Escape, Backspace, Delete, Home, End, Page Up and Down, and the
 /// arrows) are sent with any of Ctrl, Alt, and Shift, except plain Shift+Escape, which
-/// leaves the field. A letter or a digit is sent with Ctrl or Alt and types text without
+/// leaves the field, and Page Up and Down with a modifier, which cmux 0.65.2 answers with
+/// "Unknown key" (measured live 2026-11-28). A letter or a digit is sent with Ctrl or Alt and types text without
 /// them; other text keys type text unless Ctrl is held. Everything else is refused: the
 /// relay's `KeyEncoder` (`Sources/SharedKit/KeyEncoder.swift`) has no function keys or
 /// Insert, and it joins modifiers with `+`, so Ctrl with `+` has no name it could split back.
@@ -39,7 +40,11 @@ pub fn live_press(key: egui::Key, modifiers: egui::Modifiers) -> LivePress {
         if held.is_empty() {
             return LivePress::Send(named);
         }
-        return LivePress::Send(Key::named(named.encode(), held));
+        let modified = Key::named(named.encode(), held);
+        if matches!(named, Key::PageUp | Key::PageDown) {
+            return LivePress::Refused(modified.encode());
+        }
+        return LivePress::Send(modified);
     }
     if let Some(character) = letter_or_digit(key) {
         return if modifiers.ctrl || modifiers.alt {
@@ -177,10 +182,6 @@ mod tests {
         assert_eq!(encoded(K::ArrowUp, M::ALT).as_deref(), Some("alt+up"));
         assert_eq!(encoded(K::Tab, M::SHIFT).as_deref(), Some("shift+tab"));
         assert_eq!(
-            encoded(K::PageUp, M::CTRL | M::SHIFT).as_deref(),
-            Some("ctrl+shift+pgup")
-        );
-        assert_eq!(
             encoded(K::Backspace, M::ALT).as_deref(),
             Some("alt+backspace")
         );
@@ -221,6 +222,22 @@ mod tests {
             Some("ctrl+shift+f12")
         );
         assert_eq!(refused(K::Insert, M::NONE).as_deref(), Some("insert"));
+    }
+
+    #[test]
+    fn page_keys_with_a_modifier_are_refused() {
+        // cmux 0.65.2 answers "Unknown key" for `shift+pageup` and `ctrl+shift+pageup`
+        // (measured live 2026-11-28), so they are not sent.
+        assert_eq!(
+            refused(K::PageUp, M::CTRL | M::SHIFT).as_deref(),
+            Some("ctrl+shift+pageup")
+        );
+        assert_eq!(
+            refused(K::PageDown, M::SHIFT).as_deref(),
+            Some("shift+pagedown")
+        );
+        assert_eq!(refused(K::PageUp, M::ALT).as_deref(), Some("alt+pageup"));
+        assert_eq!(live_press(K::PageUp, M::NONE), LivePress::Send(Key::PageUp));
     }
 
     #[test]
