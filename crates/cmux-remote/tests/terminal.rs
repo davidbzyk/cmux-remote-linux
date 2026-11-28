@@ -6,7 +6,7 @@ use cmux_proto::CursorPos;
 use cmux_remote::active_state::SurfaceState;
 use cmux_remote::theme::{self, Weight};
 use cmux_remote::views::terminal::{self, Insets, TerminalUi};
-use eframe::egui::{Rect, Shape, pos2};
+use eframe::egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
@@ -210,4 +210,52 @@ fn scrolling_to_the_bottom_is_animated() {
         partway > 0.0 && partway < bottom - 1.0,
         "partway {partway} of {bottom}"
     );
+}
+
+/// A long press at `from`, held a second, dragged to `to`, and released.
+fn long_press_drag(harness: &mut Harness<'_, Canvas>, from: Pos2, to: Pos2) {
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    harness.event(Event::PointerMoved(from));
+    harness.event(button(from, true));
+    for _ in 0..4 {
+        harness.step();
+    }
+    harness.event(Event::PointerMoved(to));
+    harness.step();
+    harness.event(button(to, false));
+    harness.run();
+}
+
+/// A safety guard: frames with extreme or negative widths and cursors render, select, and
+/// describe themselves without a panic.
+#[test]
+fn hostile_frames_never_panic() {
+    let extremes = [i64::MIN, -1, 0, 1, i64::MAX];
+    for cols in extremes {
+        for (x, y) in [
+            (i64::MIN, i64::MIN),
+            (-1, -1),
+            (i64::MAX, 0),
+            (0, i64::MAX),
+            (i64::MAX, i64::MAX),
+        ] {
+            let surface = surface(cols, &["héllo 界 ⎿ world", ""], CursorPos::new(x, y));
+            let mut harness = harness(surface);
+            harness.run();
+            let canvas = canvas_rect(&harness);
+            long_press_drag(
+                &mut harness,
+                canvas.min + eframe::egui::vec2(20.0, 12.0),
+                canvas.min + eframe::egui::vec2(300.0, 40.0),
+            );
+            let state = harness.state();
+            let _ = state.surface.grid.selection_snapshot();
+            let _ = terminal::accessibility_value(&state.surface.grid, state.terminal.controller());
+        }
+    }
 }
