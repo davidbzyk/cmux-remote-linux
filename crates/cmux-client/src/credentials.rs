@@ -654,9 +654,19 @@ async fn migrate_file_pairing(
     if keyring.get(KEY_BEARER).await?.is_some() {
         return Ok(None);
     }
-    // A file that cannot be read holds nothing to move; the keyring is still usable.
-    let Ok(Some(bearer)) = file.get(KEY_BEARER).await else {
-        return Ok(None);
+    let bearer = match file.get(KEY_BEARER).await {
+        Ok(Some(bearer)) => bearer,
+        Ok(None) => return Ok(None),
+        // The keyring is still usable, but a pairing may be stuck in the file: say so, as a
+        // failed delete of the file copy does.
+        Err(error) => {
+            let warning = format!(
+                "the pairing file could not be read ({}); the keyring is used instead",
+                error.0
+            );
+            log::warn!("credentials: {warning}");
+            return Ok(Some(warning));
+        }
     };
     for key in [KEY_DEVICE_ID, KEY_RELAY_HOST] {
         if let Some(value) = file.get(key).await? {
@@ -1094,6 +1104,25 @@ mod tests {
             "an unpair still names the file: {error}"
         );
         assert!(keys.keys().is_empty(), "the keyring copy is wiped");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_pairing_file_is_reported_and_the_keyring_is_used() {
+        let path = temp_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let keys = MemoryStore::new();
+        let store =
+            AutoStore::with_keyring(CREDENTIAL_SERVICE, &path, connector(vec![Ok(keys.clone())]));
+
+        assert_eq!(store.get(KEY_BEARER).await.unwrap(), None);
+
+        assert_eq!(store.backend(), Some(CredentialBackend::SecretService));
+        let status = store.status().unwrap();
+        let warning = status.warning.unwrap();
+        assert!(warning.contains("not valid JSON"), "{warning}");
+        assert!(warning.contains("could not be read"), "{warning}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
