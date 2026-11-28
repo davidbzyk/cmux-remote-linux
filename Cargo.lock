@@ -742,6 +742,7 @@ dependencies = [
  "egui_kittest",
  "egui_system_font_provider",
  "log",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]

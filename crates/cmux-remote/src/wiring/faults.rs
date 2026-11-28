@@ -1,0 +1,204 @@
+//! Background tasks that stop by panicking, and the startup gate.
+//!
+//! A panic in a task on the runtime would otherwise vanish into a dropped `JoinHandle`. Each
+//! one the wiring starts is awaited here: a panic is logged and raises the internal-error
+//! banner, which stays for the run. Its payload is never shown or logged, since it could hold
+//! anything, terminal rows included.
+
+use std::sync::Arc;
+
+use cmux_client::ChangeNotifier;
+use cmux_client::stores::{ConnectionState, WorkspaceStore};
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// The text that starts every internal-error message.
+pub const INTERNAL_ERROR: &str = "internal error";
+
+/// Records background tasks that panicked, for the internal-error banner. Cheap to clone.
+#[derive(Clone)]
+pub(crate) struct Faults {
+    banner: Arc<watch::Sender<Option<String>>>,
+    notifier: ChangeNotifier,
+}
+
+impl Faults {
+    pub(crate) fn new(notifier: ChangeNotifier) -> Self {
+        Self {
+            banner: Arc::new(watch::Sender::new(None)),
+            notifier,
+        }
+    }
+
+    /// The banner text, once a task has panicked.
+    pub(crate) fn banner(&self) -> Option<String> {
+        self.banner.borrow().clone()
+    }
+
+    /// Logs that `what` panicked and raises the banner.
+    pub(crate) fn report(&self, what: &str) {
+        log::error!("{what} panicked");
+        self.banner.send_replace(Some(format!(
+            "{INTERNAL_ERROR}: {what} stopped unexpectedly. Restart cmux-remote."
+        )));
+        self.notifier.notify();
+    }
+
+    /// Waits for `task`. `None` when it panicked, which is reported, or was cancelled because
+    /// the runtime is shutting down.
+    pub(crate) async fn watch<T>(&self, what: &str, task: JoinHandle<T>) -> Option<T> {
+        match task.await {
+            Ok(value) => Some(value),
+            Err(error) => {
+                if error.is_panic() {
+                    self.report(what);
+                }
+                None
+            }
+        }
+    }
+
+    /// Refreshes `workspace` on its own task. A panic leaves the store in `Connecting`, so it
+    /// is set to an error instead, and reported.
+    pub(crate) async fn refresh(
+        &self,
+        runtime: &Handle,
+        workspace: WorkspaceStore,
+    ) -> Result<(), String> {
+        let task = runtime.spawn({
+            let workspace = workspace.clone();
+            async move { workspace.refresh().await }
+        });
+        match self.watch("a workspace refresh", task).await {
+            Some(()) => Ok(()),
+            None => {
+                let message = format!("{INTERNAL_ERROR}: the refresh stopped");
+                workspace.set_connection(ConnectionState::Error(message.clone()));
+                Err(message)
+            }
+        }
+    }
+}
+
+/// Opens once the launch bootstrap has ended, however it ended. Refreshes wait on it, so the
+/// list's first refresh always lands after the bootstrap, as it does in Swift, where the
+/// no-host bootstrap never suspends. Cheap to clone.
+#[derive(Clone)]
+pub(crate) struct StartupGate(watch::Receiver<bool>);
+
+impl StartupGate {
+    /// A gate that opens when `bootstrap` ends. A panic is reported to `faults`.
+    pub(crate) fn after(runtime: &Handle, bootstrap: JoinHandle<()>, faults: Faults) -> Self {
+        let (open, gate) = watch::channel(false);
+        drop(runtime.spawn(async move {
+            faults.watch("the launch bootstrap", bootstrap).await;
+            open.send_replace(true);
+        }));
+        Self(gate)
+    }
+
+    /// Waits until the gate is open.
+    pub(crate) async fn wait(mut self) {
+        let _ = self.0.wait_for(|open| *open).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use cmux_client::BoxFuture;
+    use cmux_client::rpc::{RpcCallError, RpcDispatch};
+    use cmux_proto::RpcResponse;
+    use serde_json::Value;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_refresh_waits_for_the_launch_bootstrap() {
+        let runtime = runtime();
+        let handle = runtime.handle().clone();
+        let faults = Faults::new(ChangeNotifier::none());
+        let (finish, finished) = oneshot::channel::<()>();
+        let bootstrap = handle.spawn(async move {
+            let _ = finished.await;
+        });
+        let gate = StartupGate::after(&handle, bootstrap, faults.clone());
+        let refreshed = Arc::new(AtomicBool::new(false));
+        let refresh = handle.spawn({
+            let refreshed = refreshed.clone();
+            async move {
+                gate.wait().await;
+                refreshed.store(true, Ordering::SeqCst);
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !refreshed.load(Ordering::SeqCst),
+            "the bootstrap is still running"
+        );
+        finish.send(()).unwrap();
+        runtime.block_on(refresh).unwrap();
+        assert!(refreshed.load(Ordering::SeqCst));
+        assert_eq!(faults.banner(), None);
+    }
+
+    #[test]
+    fn a_bootstrap_panic_opens_the_gate_and_raises_the_banner() {
+        let runtime = runtime();
+        let handle = runtime.handle().clone();
+        let faults = Faults::new(ChangeNotifier::none());
+        let bootstrap = handle.spawn(async { panic!("secret row text") });
+        let gate = StartupGate::after(&handle, bootstrap, faults.clone());
+        runtime.block_on(gate.wait());
+        let banner = faults.banner().unwrap();
+        assert!(
+            banner.starts_with("internal error: the launch bootstrap"),
+            "{banner}"
+        );
+        assert!(
+            !banner.contains("secret"),
+            "the payload is never shown: {banner}"
+        );
+    }
+
+    /// A dispatch whose every call panics.
+    struct Panics;
+
+    impl RpcDispatch for Panics {
+        fn call<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: Value,
+        ) -> BoxFuture<'a, Result<RpcResponse, RpcCallError>> {
+            Box::pin(async { panic!("dispatch blew up") })
+        }
+    }
+
+    #[test]
+    fn a_refresh_that_panics_leaves_an_error_not_connecting() {
+        let runtime = runtime();
+        let handle = runtime.handle().clone();
+        let faults = Faults::new(ChangeNotifier::none());
+        let workspace = WorkspaceStore::new(Arc::new(Panics), ChangeNotifier::none());
+
+        let outcome = runtime.block_on(faults.refresh(&handle, workspace.clone()));
+
+        let message = "internal error: the refresh stopped".to_owned();
+        assert_eq!(outcome, Err(message.clone()));
+        assert_eq!(workspace.connection(), ConnectionState::Error(message));
+        assert!(faults.banner().is_some());
+    }
+}

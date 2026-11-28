@@ -8,8 +8,8 @@
 //! demo workspaces. An unknown method, or a call missing a param the relay or cmux needs, is
 //! answered with an error, as the relay does (`invalid_params`), so a test sees a wrong call
 //! instead of a quiet success. A test can make a method fail, hold a method, one call, or the
-//! registration until it releases it, have the relay refuse registration with `403`, or
-//! refuse the revoke.
+//! registration or the revoke until it releases it, have the relay refuse registration with
+//! `403`, or refuse the revoke.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,6 +84,7 @@ struct Relay {
     deny_registration: AtomicBool,
     refuse_revoke: AtomicBool,
     registration_hold: Mutex<Option<Hold>>,
+    revoke_hold: Mutex<Option<Hold>>,
     failures: Mutex<HashMap<String, (String, String)>>,
     holds: Mutex<HashMap<String, Hold>>,
     next_holds: Mutex<HashMap<String, VecDeque<Hold>>>,
@@ -139,6 +140,13 @@ impl FakeRelay {
     pub fn hold_registration(&self) -> Hold {
         let hold = Hold::default();
         *lock(&self.inner.registration_hold) = Some(hold.clone());
+        hold
+    }
+
+    /// Holds every revoke (`DELETE /v1/devices/me`) until the returned hold is released.
+    pub fn hold_revoke(&self) -> Hold {
+        let hold = Hold::default();
+        *lock(&self.inner.revoke_hold) = Some(hold.clone());
         hold
     }
 
@@ -203,6 +211,10 @@ impl HttpClient for FakeRelay {
                     HttpResponse::new(200, json!({"device_id": DEVICE_ID}).to_string())
                 }
                 (Method::Delete, "/v1/devices/me") => {
+                    let hold = lock(&self.inner.revoke_hold).clone();
+                    if let Some(hold) = hold {
+                        hold.wait().await;
+                    }
                     if self.inner.refuse_revoke.load(Ordering::SeqCst) {
                         HttpResponse::new(500, "")
                     } else {

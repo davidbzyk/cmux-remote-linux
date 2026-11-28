@@ -157,6 +157,10 @@ pub fn show(
                     header(ui, vm, state);
                     search_bar(ui, state);
                     list(ui, vm, state, actions);
+                    // Linux: a background task panicked.
+                    if let Some(error) = &vm.internal_error {
+                        error_banner(ui, error);
+                    }
                     if let Some(error) = &vm.workspace_activity.action_error {
                         error_banner(ui, error);
                     }

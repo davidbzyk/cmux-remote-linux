@@ -228,10 +228,10 @@ impl CmuxApp {
             }
             Tab::Settings => {
                 // `localStatus` and `roundTripStatus` start `.idle`. The Linux unpair line is
-                // view state too.
+                // not view state: it stays until the next unpair or a live connection, so
+                // Settings never looks unpaired while a pairing is still stored.
                 self.vm.settings.local_test_status = TestNotificationStatus::Idle;
                 self.vm.settings.round_trip_status = TestNotificationStatus::Idle;
-                self.vm.settings.unpair_error = None;
             }
             Tab::Active | Tab::Inbox => {}
         }

@@ -209,6 +209,9 @@ pub struct ViewModel {
     pub inbox: InboxSummary,
     /// Settings values.
     pub settings: SettingsState,
+    /// A background task panicked: shown in Workspaces and Settings for the rest of the run.
+    /// Linux only.
+    pub internal_error: Option<String>,
 }
 
 /// The four tabs (`AppTab`).

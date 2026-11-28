@@ -175,7 +175,7 @@ fn picking_active_from_the_bar_slides_the_bar_away() {
 }
 
 #[test]
-fn reopening_settings_clears_the_test_status() {
+fn reopening_settings_clears_the_test_status_but_keeps_the_unpair_line() {
     let mut harness = local(WIDE);
     harness.get_by_label("Settings").click();
     harness.run();
@@ -192,10 +192,11 @@ fn reopening_settings_clears_the_test_status() {
     harness.run();
     harness.get_by_label("Settings").click();
     harness.run();
-    // `@State` starts over when the view appears again.
+    // `@State` starts over when the view appears again. The unpair line is not view state:
+    // a pairing may still be stored, so it stays.
     assert!(harness.query_by_label_contains("local:").is_none());
     assert!(harness.query_by_label_contains("round-trip:").is_none());
-    assert!(harness.query_by_label_contains("unpair:").is_none());
+    harness.get_by_label("unpair: deleting the saved pairing failed: x");
     assert_eq!(harness.state().settings_appearance(), first + 1);
 }
 

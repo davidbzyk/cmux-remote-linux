@@ -5,7 +5,11 @@
 //! Each frame, [`WiredApp`] polls the actions still running, copies the store snapshots into
 //! the shell's view model, draws the shell, then runs the actions the shell queued. Async
 //! actions run on the tokio runtime and report through a `oneshot` that the next frames poll
-//! with `try_recv`. See `docs/specs/0005-wiring.md`.
+//! with `try_recv`. Settings are saved by a background writer. A task that panics raises the
+//! internal-error banner. See `docs/specs/0005-wiring.md`.
+
+mod faults;
+mod writer;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -15,10 +19,15 @@ use cmux_client::ChangeNotifier;
 use cmux_client::app::{AppController, AppDeps};
 use cmux_client::config::{AppConfig, AppOptions, ConfigError, DEFAULT_PORT};
 use cmux_client::credentials::{CredentialBackend, CredentialError, CredentialStatus};
+use cmux_client::stores::ConnectionState;
 use eframe::egui::{self, Ui};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{oneshot, watch};
+
+pub use faults::INTERNAL_ERROR;
+use faults::{Faults, StartupGate};
+use writer::{ConfigWriter, SaveReport};
 
 use crate::app::CmuxApp;
 use crate::cli::Options;
@@ -71,7 +80,7 @@ impl Launch {
 pub const NO_CONFIG_DIR: &str = "settings cannot be saved: neither XDG_CONFIG_HOME nor HOME is set";
 
 /// Added to a load error: what a save does with the file that failed.
-const KEPT_ASIDE: &str = "Saving a setting keeps that file as config.toml.bad.";
+const KEPT_ASIDE: &str = "Saving a setting moves that file aside instead of overwriting it.";
 
 /// The window's app: the shell, wired to an [`AppController`].
 pub struct WiredApp {
@@ -120,7 +129,7 @@ impl WiredApp {
         &self.wiring.controller
     }
 
-    /// The settings as last saved or loaded.
+    /// The settings as last changed or loaded.
     pub fn config(&self) -> &AppConfig {
         &self.wiring.config
     }
@@ -128,6 +137,11 @@ impl WiredApp {
     /// How many async actions have not reported yet.
     pub fn pending_actions(&self) -> usize {
         self.wiring.pending.len()
+    }
+
+    /// Whether the settings writer has written, or failed to write, every change.
+    pub fn settings_written(&self) -> bool {
+        self.wiring.writer.is_idle()
     }
 
     /// One frame: poll finished actions, copy the stores, draw, run the new actions.
@@ -165,10 +179,24 @@ enum Kind {
 }
 
 impl Kind {
-    fn screen(self) -> Screen {
+    /// The screen whose reappearance drops the result, or `None` when the result outlives
+    /// the screen: an unpair that left a pairing behind must stay reported.
+    fn screen(self) -> Option<Screen> {
         match self {
-            Kind::Rename | Kind::Close | Kind::Refresh(_) => Screen::Workspaces,
-            Kind::RoundTrip | Kind::Unpair => Screen::Settings,
+            Kind::Rename | Kind::Close | Kind::Refresh(_) => Some(Screen::Workspaces),
+            Kind::RoundTrip => Some(Screen::Settings),
+            Kind::Unpair => None,
+        }
+    }
+
+    /// What the action is, for the internal-error banner.
+    fn what(self) -> &'static str {
+        match self {
+            Kind::Rename => "a workspace rename",
+            Kind::Close => "a workspace close",
+            Kind::Refresh(_) => "a workspace refresh",
+            Kind::RoundTrip => "the test notification",
+            Kind::Unpair => "an unpair",
         }
     }
 }
@@ -180,54 +208,65 @@ struct Pending {
     result: oneshot::Receiver<Result<(), String>>,
 }
 
+/// Why the settings could not be loaded at launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoadProblem {
+    /// There is no config directory, so nothing is saved.
+    NoDirectory,
+    /// The file exists but could not be read or parsed.
+    Unreadable(String),
+}
+
 struct Wiring {
+    runtime: Handle,
     controller: AppController,
     notifier: ChangeNotifier,
+    faults: Faults,
     config: AppConfig,
-    config_path: Option<PathBuf>,
-    /// Why the settings could not be loaded; kept for the whole run.
-    load_error: Option<String>,
-    /// Why the last save failed, until one succeeds.
-    save_error: Option<String>,
+    writer: ConfigWriter,
+    load_problem: Option<LoadProblem>,
     resolve: ResolveOptions,
-    /// Turns true when the launch bootstrap has run.
-    startup: watch::Receiver<bool>,
+    startup: StartupGate,
     pending: Vec<Pending>,
     refreshes: u64,
 }
 
 impl Wiring {
     fn start(launch: Launch, notifier: ChangeNotifier) -> (Self, SettingsState) {
-        let (config, load_error) = match &launch.config_path {
+        let (config, load_problem) = match &launch.config_path {
             Some(path) => match AppConfig::load(path) {
                 Ok(config) => (config, None),
-                Err(error) => (AppConfig::default(), Some(load_banner(&error))),
+                Err(error) => (
+                    AppConfig::default(),
+                    Some(LoadProblem::Unreadable(load_banner(&error))),
+                ),
             },
-            None => (AppConfig::default(), Some(NO_CONFIG_DIR.to_owned())),
+            None => (AppConfig::default(), Some(LoadProblem::NoDirectory)),
         };
+        let faults = Faults::new(notifier.clone());
         let controller = AppController::new(
-            launch.runtime,
+            launch.runtime.clone(),
             (launch.resolve)(&config),
             launch.deps,
             notifier.clone(),
         );
-        let bootstrap = controller.bootstrap();
-        let (started, startup) = watch::channel(false);
-        // Swift's no-host bootstrap never suspends, so the list's first refresh always lands
-        // after it. Refreshes wait for the launch bootstrap to keep that order here.
-        drop(controller.spawn(async move {
-            let _ = bootstrap.await;
-            let _ = started.send(true);
-        }));
+        let startup = StartupGate::after(&launch.runtime, controller.bootstrap(), faults.clone());
+        let writer = ConfigWriter::start(
+            &launch.runtime,
+            launch.config_path,
+            &config,
+            notifier.clone(),
+        );
         let mut settings = settings_from(&config);
-        settings.config_error.clone_from(&load_error);
+        settings.config_error = config_banner(load_problem.as_ref(), &writer.report());
         let wiring = Self {
+            runtime: launch.runtime,
             controller,
             notifier,
+            faults,
             config,
-            config_path: launch.config_path,
-            load_error,
-            save_error: None,
+            writer,
+            load_problem,
             resolve: launch.resolve,
             startup,
             pending: Vec::new(),
@@ -236,7 +275,7 @@ impl Wiring {
         (wiring, settings)
     }
 
-    /// Copies the store snapshots into the store-owned parts of `vm`.
+    /// Copies the store snapshots, the writer's report and the fault banner into `vm`.
     fn sync(&self, vm: &mut ViewModel) {
         let stores = self.controller.stores();
         stores
@@ -247,6 +286,16 @@ impl Wiring {
             .controller
             .credential_status()
             .map(|status| credential_line(&status));
+        vm.settings.config_error = config_banner(self.load_problem.as_ref(), &self.writer.report());
+        vm.internal_error = self.faults.banner();
+        // A failed unpair stays until the next unpair or a live session connects again.
+        if vm.settings.unpair_error.is_some()
+            && vm.workspaces.connection == ConnectionState::Connected
+            && !self.controller.options().demo
+            && !self.pending.iter().any(|p| p.kind == Kind::Unpair)
+        {
+            vm.settings.unpair_error = None;
+        }
     }
 
     /// Finishes every action whose result has arrived.
@@ -258,8 +307,8 @@ impl Wiring {
                     self.pending.push(pending);
                     continue;
                 }
-                // The task ended without a result: the runtime is shutting down.
-                Err(TryRecvError::Closed) => Err("cancelled".to_owned()),
+                // The reporting task ended without a result: the runtime is shutting down.
+                Err(TryRecvError::Closed) => Err(INTERNAL_ERROR.to_owned()),
             };
             self.finish(shell, pending.kind, pending.appearance, outcome);
         }
@@ -275,7 +324,7 @@ impl Wiring {
     ) {
         // SwiftUI rebuilt the screen's `@State` when it appeared again; the old task writes
         // to state that is gone.
-        if appearance != Self::appearance(shell, kind) {
+        if Self::appearance(shell, kind).is_some_and(|now| now != appearance) {
             return;
         }
         let vm = &mut shell.vm;
@@ -307,24 +356,30 @@ impl Wiring {
         }
     }
 
-    fn appearance(shell: &CmuxApp, kind: Kind) -> u64 {
-        match kind.screen() {
+    fn appearance(shell: &CmuxApp, kind: Kind) -> Option<u64> {
+        kind.screen().map(|screen| match screen {
             Screen::Workspaces => shell.workspaces_appearance(),
             Screen::Settings => shell.settings_appearance(),
-        }
+        })
     }
 
-    /// Runs `future` on the runtime and hands back its result's receiver. The UI repaints
-    /// when the result is sent, so the next frame polls it.
-    fn spawn_action<T, F>(&self, future: F) -> oneshot::Receiver<T>
+    /// Runs `future` on the runtime and hands back its result's receiver. A panic becomes an
+    /// internal error and raises the banner. The UI repaints when the result is sent, so the
+    /// next frame polls it.
+    fn spawn_action<F>(&self, kind: Kind, future: F) -> oneshot::Receiver<Result<(), String>>
     where
-        T: Send + 'static,
-        F: Future<Output = T> + Send + 'static,
+        F: Future<Output = Result<(), String>> + Send + 'static,
     {
         let (sender, receiver) = oneshot::channel();
+        let task = self.controller.spawn(future);
+        let faults = self.faults.clone();
         let notifier = self.notifier.clone();
         drop(self.controller.spawn(async move {
-            let _ = sender.send(future.await);
+            let outcome = faults
+                .watch(kind.what(), task)
+                .await
+                .unwrap_or_else(|| Err(INTERNAL_ERROR.to_owned()));
+            let _ = sender.send(outcome);
             notifier.notify();
         }));
         receiver
@@ -334,12 +389,20 @@ impl Wiring {
     where
         F: Future<Output = Result<(), String>> + Send + 'static,
     {
-        let result = self.spawn_action(future);
+        let result = self.spawn_action(kind, future);
         self.pending.push(Pending {
             kind,
-            appearance: Self::appearance(shell, kind),
+            appearance: Self::appearance(shell, kind).unwrap_or(0),
             result,
         });
+    }
+
+    /// Runs `task` to its end, reporting a panic as `what`.
+    fn watch(&self, what: &'static str, task: tokio::task::JoinHandle<()>) {
+        let faults = self.faults.clone();
+        drop(self.controller.spawn(async move {
+            faults.watch(what, task).await;
+        }));
     }
 
     fn run(&mut self, shell: &mut CmuxApp, actions: Vec<UiAction>) {
@@ -351,16 +414,17 @@ impl Wiring {
     fn dispatch(&mut self, shell: &mut CmuxApp, action: UiAction) {
         let stores = self.controller.stores();
         match action {
-            // `.task` and `.refreshable { await store.refresh() }`.
+            // `.task` and `.refreshable { await store.refresh() }`, after the launch bootstrap.
             UiAction::RefreshWorkspaces => {
-                let mut startup = self.startup.clone();
+                let startup = self.startup.clone();
+                let faults = self.faults.clone();
+                let runtime = self.runtime.clone();
                 let workspace = stores.workspace;
                 self.refreshes += 1;
                 shell.vm.workspace_activity.refreshing = true;
                 self.track(shell, Kind::Refresh(self.refreshes), async move {
-                    let _ = startup.wait_for(|started| *started).await;
-                    workspace.refresh().await;
-                    Ok(())
+                    startup.wait().await;
+                    faults.refresh(&runtime, workspace).await
                 });
             }
             // `store.selectedId = workspace.id`, then `onSelect`'s `markWorkspaceSeen`. The
@@ -370,12 +434,13 @@ impl Wiring {
                 stores.workspace.select(Some(workspace_id.clone()));
                 stores.notifications.mark_workspace_seen(&workspace_id);
             }
-            // `try? await store.create(name:)`: Swift drops the error.
+            // `try? await store.create(name:)`: Swift drops the error. A panic still counts.
             UiAction::CreateWorkspace { name } => {
                 let workspace = stores.workspace;
-                drop(self.controller.spawn(async move {
+                let task = self.controller.spawn(async move {
                     let _ = workspace.create(&name).await;
-                }));
+                });
+                self.watch("a workspace create", task);
             }
             UiAction::RenameWorkspace {
                 workspace_id,
@@ -401,27 +466,29 @@ impl Wiring {
             // `@AppStorage` stores each change at once.
             UiAction::SetDemoMode(on) => {
                 self.config.demo_mode = on;
-                self.save(&mut shell.vm.settings);
+                self.save();
             }
             UiAction::SetHost(host) => {
                 self.config.host = host;
-                self.save(&mut shell.vm.settings);
+                self.save();
             }
             UiAction::SetPort(port) => {
                 self.config.port = port;
-                self.save(&mut shell.vm.settings);
+                self.save();
             }
-            // `onReconnect`: `bootstrapOnce` reads the stored settings again.
+            // `onReconnect`: `bootstrapOnce` reads the stored settings again. The options come
+            // from the settings in memory, so a slow or failed save never delays the dial.
             UiAction::Reconnect => {
-                self.save(&mut shell.vm.settings);
+                self.save();
                 self.controller.set_options((self.resolve)(&self.config));
-                drop(self.controller.reconnect());
+                let task = self.controller.reconnect();
+                self.watch("a reconnect", task);
             }
             // The `onChange(of: localNotificationsEnabled)` in `CmuxRemoteApp`. Asking for
             // desktop notification permission belongs to the banner presenter (M5).
             UiAction::SetLocalNotificationsEnabled(on) => {
                 self.config.local_notifications_enabled = on;
-                self.save(&mut shell.vm.settings);
+                self.save();
                 self.controller.set_local_notifications_enabled(on);
             }
             UiAction::TriggerTestNotification => {
@@ -434,40 +501,56 @@ impl Wiring {
                         round_trip_started: result.round_trip.is_some(),
                     });
                 if let Some(round_trip) = result.round_trip {
+                    let faults = self.faults.clone();
                     self.track(shell, Kind::RoundTrip, async move {
-                        match round_trip.await {
-                            Ok(outcome) => outcome.map_err(|error| error.to_string()),
-                            Err(error) => Err(error.to_string()),
+                        match faults.watch(Kind::RoundTrip.what(), round_trip).await {
+                            Some(outcome) => outcome.map_err(|error| error.to_string()),
+                            None => Err(INTERNAL_ERROR.to_owned()),
                         }
                     });
                 }
             }
             // `onDisconnect`. The stores reset before `disconnect` returns, so the next frame
-            // shows them empty; the result only reports a failed step.
+            // shows them empty; the result reports the steps that failed, and stays until the
+            // next unpair or a live connection.
             UiAction::Unpair => {
                 shell.vm.settings.unpair_error = None;
                 let unpair = self.controller.disconnect();
+                let faults = self.faults.clone();
                 self.track(shell, Kind::Unpair, async move {
-                    match unpair.await {
-                        Ok(outcome) => outcome.map_err(|error| error.to_string()),
-                        Err(error) => Err(error.to_string()),
+                    match faults.watch(Kind::Unpair.what(), unpair).await {
+                        Some(outcome) => outcome.map_err(|error| error.to_string()),
+                        None => Err(INTERNAL_ERROR.to_owned()),
                     }
                 });
             }
         }
     }
 
-    /// Writes the settings file and updates the Settings banner.
-    fn save(&mut self, settings: &mut SettingsState) {
-        let Some(path) = &self.config_path else {
-            return;
-        };
-        self.save_error = self.config.save(path).err().map(|error| error.to_string());
-        settings.config_error = match (&self.load_error, &self.save_error) {
-            (Some(load), Some(save)) => Some(format!("{load}\n{save}")),
-            (Some(error), None) | (None, Some(error)) => Some(error.clone()),
-            (None, None) => None,
-        };
+    /// Hands the settings to the background writer.
+    fn save(&self) {
+        self.writer.save(&self.config);
+    }
+}
+
+/// The Settings banner for the settings file: why it could not be loaded at launch, until a
+/// save succeeds, and why the last save failed. After a save moved an unreadable file aside,
+/// the banner says where it went.
+fn config_banner(problem: Option<&LoadProblem>, report: &SaveReport) -> Option<String> {
+    let load = match problem {
+        None => None,
+        Some(LoadProblem::NoDirectory) => Some(NO_CONFIG_DIR.to_owned()),
+        Some(LoadProblem::Unreadable(banner)) if !report.saved => Some(banner.clone()),
+        Some(LoadProblem::Unreadable(_)) => report.moved_aside.as_ref().map(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            format!("the unreadable settings file was kept as {name}; settings are saved again")
+        }),
+    };
+    match (load, &report.error) {
+        (Some(load), Some(save)) => Some(format!("{load}\n{save}")),
+        (Some(text), None) => Some(text),
+        (None, Some(save)) => Some(save.clone()),
+        (None, None) => None,
     }
 }
 
@@ -559,7 +642,48 @@ mod tests {
         assert_eq!(
             banner,
             "the settings file is not valid (defaults are in use): expected a string. \
-             Saving a setting keeps that file as config.toml.bad."
+             Saving a setting moves that file aside instead of overwriting it."
+        );
+    }
+
+    #[test]
+    fn the_config_banner_follows_the_saves() {
+        let unreadable = LoadProblem::Unreadable("the settings file is not valid".to_owned());
+        let before = SaveReport::default();
+        assert_eq!(
+            config_banner(Some(&unreadable), &before).as_deref(),
+            Some("the settings file is not valid")
+        );
+
+        let moved = SaveReport {
+            written: 1,
+            saved: true,
+            moved_aside: Some(PathBuf::from("/x/config.toml.bad.1")),
+            ..SaveReport::default()
+        };
+        assert_eq!(
+            config_banner(Some(&unreadable), &moved).as_deref(),
+            Some(
+                "the unreadable settings file was kept as config.toml.bad.1; settings are saved again"
+            )
+        );
+
+        let failed = SaveReport {
+            written: 2,
+            error: Some("could not save the settings: x".to_owned()),
+            ..moved.clone()
+        };
+        assert_eq!(
+            config_banner(Some(&unreadable), &failed).as_deref(),
+            Some(
+                "the unreadable settings file was kept as config.toml.bad.1; settings are saved \
+                 again\ncould not save the settings: x"
+            )
+        );
+        assert_eq!(config_banner(None, &moved), None);
+        assert_eq!(
+            config_banner(Some(&LoadProblem::NoDirectory), &before).as_deref(),
+            Some(NO_CONFIG_DIR)
         );
     }
 }

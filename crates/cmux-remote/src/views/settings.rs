@@ -78,8 +78,12 @@ pub fn show(ui: &mut Ui, vm: &mut ViewModel, bottom_inset: f32, actions: &mut Ve
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 18.0;
                     ui.label(theme::display("settings", 28.0).color(theme::INK));
-                    // Linux: the settings file could not be read or saved.
-                    if let Some(error) = &vm.settings.config_error {
+                    // Linux: a background task panicked, or the settings file could not be
+                    // read or saved.
+                    for error in [&vm.internal_error, &vm.settings.config_error]
+                        .into_iter()
+                        .flatten()
+                    {
                         super::workspaces::error_banner(ui, error);
                     }
                     guide(ui);

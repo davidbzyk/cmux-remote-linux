@@ -110,6 +110,12 @@ impl Wired {
         self.dir.0.join("config.toml")
     }
 
+    /// The settings on disk, once the writer has caught up.
+    fn saved(&mut self) -> AppConfig {
+        self.wait_until("the settings writer", |w| w.app().settings_written());
+        AppConfig::load(&self.config_path()).unwrap()
+    }
+
     fn connection(&self) -> ConnectionState {
         self.app().shell().vm.workspaces.connection.clone()
     }
@@ -190,6 +196,17 @@ impl Wired {
     fn open_workspaces(&mut self) {
         self.click("Workspaces");
         self.wait_until("Workspaces", |w| w.app().shell().tab() == Tab::Workspaces);
+    }
+
+    fn type_host(&mut self, host: &str) {
+        self.harness.get_by_label("Host").click();
+        self.harness.run_steps(1);
+        self.harness.get_by_label("Host").type_text(host);
+        self.harness.run_steps(1);
+    }
+
+    fn unpair_line(&self) -> Option<String> {
+        self.app().shell().vm.settings.unpair_error.clone()
     }
 }
 
@@ -352,17 +369,52 @@ fn save_and_reconnect_persists_and_reconnects() {
         w.connection() == ConnectionState::Error(OFFLINE.to_owned())
     });
     wired.open_settings();
-    wired.harness.get_by_label("Host").click();
-    wired.harness.run_steps(1);
-    wired.harness.get_by_label("Host").type_text(HOST);
-    wired.harness.run_steps(1);
+    wired.type_host(HOST);
     wired.click_scrolled("[ SAVE AND RECONNECT ]");
 
-    let saved = AppConfig::load(&wired.config_path()).unwrap();
-    assert_eq!(saved.host, HOST);
+    assert_eq!(wired.saved().host, HOST);
     assert_eq!(wired.app().controller().options().host, HOST);
     wired.wait_for_demo_workspaces();
     assert_eq!(wired.relay.requests(), ["POST /v1/devices/me/register"]);
+}
+
+#[test]
+fn a_typed_host_reaches_disk_before_reconnect() {
+    let mut wired = Wired::start(Setup::default());
+    wired.open_settings();
+    wired.type_host("my-mac");
+    assert_eq!(wired.saved().host, "my-mac");
+    assert!(wired.relay.requests().is_empty(), "nothing dialed yet");
+}
+
+#[test]
+fn try_demo_mode_writes_the_flag() {
+    let mut wired = Wired::start(Setup::default());
+    wired.open_settings();
+    wired.click_scrolled("[ TRY DEMO MODE ]");
+    assert!(wired.saved().demo_mode);
+    wired.wait_for_demo_workspaces();
+}
+
+#[test]
+fn a_failed_save_shows_the_banner_and_reconnect_still_dials() {
+    let mut wired = Wired::start(Setup::default());
+    std::fs::create_dir_all(wired.dir.0.join("config.toml.tmp")).unwrap();
+    wired.open_settings();
+    wired.type_host(HOST);
+    wired.wait_until("the save banner", |w| {
+        w.app().settings_written() && w.has_label_containing("could not save the settings")
+    });
+    wired.click_scrolled("[ SAVE AND RECONNECT ]");
+    wired.wait_for_demo_workspaces();
+    assert!(
+        wired
+            .relay
+            .requests()
+            .contains(&"POST /v1/devices/me/register".to_owned())
+    );
+    wired.open_settings();
+    assert!(wired.has_label_containing("could not save the settings"));
 }
 
 #[test]
@@ -372,7 +424,7 @@ fn settings_are_stored_as_they_change() {
     wired.open_settings();
     wired.click_scrolled("Increment port");
     wired.click_scrolled("Local desktop notifications");
-    let saved = AppConfig::load(&wired.config_path()).unwrap();
+    let saved = wired.saved();
     assert_eq!(saved.port, 4400);
     assert!(!saved.local_notifications_enabled);
     assert!(
@@ -386,7 +438,7 @@ fn settings_are_stored_as_they_change() {
 }
 
 #[test]
-fn a_bad_config_shows_a_banner_and_stays_until_a_save_moves_it_aside() {
+fn a_bad_config_shows_a_banner_until_a_save_moves_it_aside() {
     let bad = "port = \"not a number\"\n";
     let mut wired = Wired::start(Setup {
         config: Some(bad),
@@ -397,12 +449,16 @@ fn a_bad_config_shows_a_banner_and_stays_until_a_save_moves_it_aside() {
     assert_eq!(std::fs::read_to_string(wired.config_path()).unwrap(), bad);
 
     wired.click_scrolled("Local desktop notifications");
+    assert!(!wired.saved().local_notifications_enabled);
     let kept = wired.dir.0.join("config.toml.bad");
     assert_eq!(std::fs::read_to_string(kept).unwrap(), bad);
-    let saved = AppConfig::load(&wired.config_path()).unwrap();
-    assert!(!saved.local_notifications_enabled);
-    // The banner stays for the run: the user still has a file to look at.
-    assert!(wired.has_label_containing("the settings file is not valid"));
+    // The banner now says where the file went, and no longer that defaults are in use.
+    wired.wait_until("the reworded banner", |w| {
+        w.has_label(
+            "the unreadable settings file was kept as config.toml.bad; settings are saved again",
+        )
+    });
+    assert!(!wired.has_label_containing("defaults are in use"));
 }
 
 #[test]
@@ -444,6 +500,36 @@ fn a_failed_unpair_step_is_shown() {
     // The local pairing is gone and the UI reset anyway.
     assert!(wired.relay.credentials().keys().is_empty());
     assert!(wired.app().shell().vm.workspaces.workspaces.is_empty());
+}
+
+#[test]
+fn a_failed_unpair_survives_leaving_settings_until_a_live_connection() {
+    let relay = FakeRelay::new();
+    relay.refuse_revoke();
+    let revoke = relay.hold_revoke();
+    let mut wired = Wired::start(Setup {
+        relay: Some(relay),
+        ..configured_relay()
+    });
+    wired.wait_for_demo_workspaces();
+    wired.open_settings();
+    wired.click_scrolled("[ UNPAIR THIS DEVICE ]");
+    wired.wait_until("the held revoke", |_| revoke.started());
+
+    // The result lands while Settings has been left and reopened: it is kept.
+    wired.open_workspaces();
+    wired.open_settings();
+    revoke.release();
+    wired.wait_until("the unpair error", |w| w.unpair_line().is_some());
+    wired.open_workspaces();
+    wired.open_settings();
+    assert!(wired.has_label_containing("unpair: revoking the pairing on the Mac failed"));
+
+    // Pairing again and connecting clears it.
+    wired.click_scrolled("[ SAVE AND RECONNECT ]");
+    wired.wait_until("the line to clear", |w| {
+        w.connection() == ConnectionState::Connected && w.unpair_line().is_none()
+    });
 }
 
 #[test]
