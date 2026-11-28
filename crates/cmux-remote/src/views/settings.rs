@@ -1,6 +1,8 @@
 //! Settings, ported from `ios/CmuxRemote/Settings/SettingsView.swift`.
 //!
-//! Copy that names iOS reads "desktop" here; see `docs/specs/0003-app-shell.md`.
+//! The English text is the app's runtime text: the value in `Localizable.xcstrings` where a
+//! key exists, else the Swift literal. Sentences that name iOS, the iPhone, or App Review
+//! are adapted for Linux; `docs/porting-map.md` lists each one next to the Swift original.
 
 use eframe::egui::{self, Frame, Margin, Ui};
 
@@ -9,17 +11,20 @@ use crate::theme::{self, Weight};
 use crate::view_model::{ConnectionState, MIN_PORT, TestNotificationStatus, UiAction, ViewModel};
 use crate::widgets::{self, ButtonColors, FieldStyle};
 
-/// Demo mode description. The App Review sentence of the iOS copy is dropped.
+/// Demo mode description. Swift adds "This is also the App Review evaluation path."
 pub const DEMO_DESCRIPTION: &str = "Explore the app without a Mac or Tailscale. Demo workspaces, terminals, and notifications are preloaded.";
-/// Notifications toggle description.
+/// The notifications toggle label. Swift: `LOCAL IOS NOTIFICATIONS`.
+pub const NOTIFICATIONS_LABEL: &str = "LOCAL DESKTOP NOTIFICATIONS";
+/// Notifications toggle description. Swift says "iOS banners".
 pub const NOTIFICATIONS_DESCRIPTION: &str = "Only events that require your input appear as desktop banners. Inbox history and badges remain available.";
-/// Test notification description.
+/// Test notification description. Swift says "An iOS banner".
 pub const TEST_DESCRIPTION: &str = "Local injection appears in Inbox immediately without waiting for cmux. A desktop banner is requested only when the setting above is enabled. The round-trip status separately verifies the relay → cmux → events.stream path.";
 
 /// The connection tutorial: title and detail of each step.
 pub const GUIDE_STEPS: [(&str, &str); 5] = [
     (
         "Start cmux and Tailscale on your Mac.",
+        // Swift: "Your iPhone and Mac must be on the same tailnet."
         "This computer and your Mac must be on the same tailnet.",
     ),
     (
@@ -28,7 +33,7 @@ pub const GUIDE_STEPS: [(&str, &str); 5] = [
     ),
     (
         "Make the listen address in relay.json reachable.",
-        "This computer needs the relay bound to 0.0.0.0:4399 or your Tailscale IP.",
+        "A physical device requires binding to 0.0.0.0:4399 or your Tailscale IP.",
     ),
     (
         "Enter the host and port under Mac Connection.",
@@ -45,7 +50,9 @@ pub fn connection_label(state: &ConnectionState) -> String {
     match state {
         ConnectionState::Connected => "connected".to_owned(),
         ConnectionState::Connecting => "connecting…".to_owned(),
-        ConnectionState::Recovering => "waiting for relay; retrying automatically".to_owned(),
+        // `connection.state.recovering`: the English catalog value wins over the Swift
+        // `defaultValue`, which starts in lower case.
+        ConnectionState::Recovering => "Waiting for relay; retrying automatically".to_owned(),
         ConnectionState::Error(message) => format!("error: {message}"),
         ConnectionState::Disconnected => "disconnected".to_owned(),
     }
@@ -147,8 +154,10 @@ fn demo_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiAction>) {
             (Icon::PlayRectangle, "[ TRY DEMO MODE ]", theme::ACCENT_BLUE)
         };
         if widgets::action_button(ui, icon, label, ButtonColors::filled(fill), true).clicked() {
+            // `demoMode.toggle(); onReconnect()`.
             vm.settings.demo_mode = !on;
             actions.push(UiAction::SetDemoMode(!on));
+            actions.push(UiAction::Reconnect);
         }
     });
 }
@@ -157,24 +166,31 @@ fn connection_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiActio
     widgets::section(ui, "mac connection", |ui| {
         ui.spacing_mut().item_spacing.y = 14.0;
         ui.label(theme::display("HOST", 10.0).color(theme::MUTED));
-        widgets::text_field(
+        let host = widgets::text_field(
             ui,
             &mut vm.settings.host,
-            &FieldStyle {
-                hint: "100.x.x.x or mac.tailnet.ts.net".to_owned(),
-                size: 13.0,
-                height: 36.0,
-                corner: theme::KEYCAP_RADIUS,
-                padding_x: 12,
-                label: "Host".to_owned(),
-            },
+            &FieldStyle::cmux(
+                "100.x.x.x or mac.tailnet.ts.net",
+                13.0,
+                36.0,
+                theme::KEYCAP_RADIUS,
+                12,
+                "Host",
+            ),
             None,
         );
+        // `@AppStorage` stores every edit.
+        if host.changed() {
+            actions.push(UiAction::SetHost(vm.settings.host.clone()));
+        }
         ui.label(theme::display("PORT", 10.0).color(theme::MUTED));
         ui.horizontal(|ui| {
+            ui.set_min_height(widgets::STEPPER_SIZE.y);
             ui.label(theme::display(vm.settings.port.to_string(), 14.0).color(theme::ACCENT_BLUE));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::stepper(ui, &mut vm.settings.port, MIN_PORT..=u16::MAX, "port");
+                if widgets::stepper(ui, &mut vm.settings.port, MIN_PORT..=u16::MAX, "port") {
+                    actions.push(UiAction::SetPort(vm.settings.port));
+                }
             });
         });
         ui.horizontal(|ui| {
@@ -195,10 +211,8 @@ fn connection_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiActio
         )
         .clicked()
         {
-            actions.push(UiAction::SaveAndReconnect {
-                host: vm.settings.host.clone(),
-                port: vm.settings.port,
-            });
+            // `onReconnect`: host and port are already stored.
+            actions.push(UiAction::Reconnect);
         }
     });
 }
@@ -206,18 +220,19 @@ fn connection_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiActio
 fn notifications_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiAction>) {
     widgets::section(ui, "notifications", |ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
-        ui.horizontal_top(|ui| {
-            let toggle_width = 51.0 + 12.0;
-            ui.allocate_ui(egui::vec2(ui.available_width() - toggle_width, 0.0), |ui| {
+        // `Toggle` centers the switch on its two-line label.
+        let text_width = ui.available_width() - widgets::SWITCH_SIZE.x - 12.0;
+        ui.horizontal(|ui| {
+            ui.allocate_ui(egui::vec2(text_width, 0.0), |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(theme::display("DESKTOP NOTIFICATIONS", 11.0).color(theme::INK));
+                    ui.label(theme::display(NOTIFICATIONS_LABEL, 11.0).color(theme::INK));
                     wrapped(ui, NOTIFICATIONS_DESCRIPTION, 11.0, theme::MUTED);
                 });
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut on = vm.settings.local_notifications_enabled;
-                if widgets::toggle(ui, &mut on, "Desktop notifications").changed() {
+                if widgets::toggle(ui, &mut on, "Local desktop notifications").changed() {
                     vm.settings.local_notifications_enabled = on;
                     actions.push(UiAction::SetLocalNotificationsEnabled(on));
                 }
@@ -289,14 +304,21 @@ mod tests {
         );
         assert_eq!(
             connection_label(&ConnectionState::Recovering),
-            "waiting for relay; retrying automatically"
+            "Waiting for relay; retrying automatically"
+        );
+        assert_eq!(
+            connection_label(&ConnectionState::Disconnected),
+            "disconnected"
         );
     }
 
     #[test]
-    fn copy_does_not_mention_ios() {
+    fn only_the_listed_sentences_differ_from_swift() {
+        // The Linux copy must not name iOS, the iPhone, or App Review; everything else is
+        // the Swift text (see the porting map).
         let mut all = vec![
             DEMO_DESCRIPTION,
+            NOTIFICATIONS_LABEL,
             NOTIFICATIONS_DESCRIPTION,
             TEST_DESCRIPTION,
         ];
@@ -305,7 +327,17 @@ mod tests {
             all.push(detail);
         }
         for text in all {
-            assert!(!text.contains("iOS") && !text.contains("iPhone"), "{text}");
+            let lower = text.to_lowercase();
+            assert!(
+                !lower.contains("ios")
+                    && !lower.contains("iphone")
+                    && !lower.contains("app review"),
+                "{text}"
+            );
         }
+        assert_eq!(
+            GUIDE_STEPS[2].1,
+            "A physical device requires binding to 0.0.0.0:4399 or your Tailscale IP."
+        );
     }
 }

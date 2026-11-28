@@ -6,7 +6,7 @@ use cmux_remote::cli::{self, Command, Options};
 use cmux_remote::view_model::{Tab, UiAction};
 use cmux_remote::views::splash;
 use cmux_remote::{sample, theme};
-use eframe::egui::{Key, Modifiers, accesskit::Role};
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, accesskit::Role, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -23,6 +23,8 @@ fn skip_splash() -> Options {
 fn harness_with(app: CmuxApp, width: f32) -> Harness<'static, CmuxApp> {
     Harness::builder()
         .with_size([width, 860.0])
+        // Two simulated seconds: sheet presentations take about 0.6 s each way.
+        .with_max_steps(8)
         .with_context_setup(theme::install)
         .build_eframe(move |_| app)
 }
@@ -90,6 +92,19 @@ fn the_splash_runs_then_hands_over_to_workspaces() {
 }
 
 #[test]
+fn the_list_refreshes_under_the_splash() {
+    // ContentView builds the list under the splash, so its `.task` refresh runs at launch.
+    let app = CmuxApp::new(sample::demo(), &Options::default(), ActionMode::Queue);
+    let mut harness = harness_with(app, WIDE);
+    harness.step();
+    assert!(harness.state().splash_visible());
+    assert_eq!(
+        harness.state_mut().drain_actions(),
+        [UiAction::RefreshWorkspaces]
+    );
+}
+
+#[test]
 fn tabs_switch_screens() {
     let mut harness = local(WIDE);
     assert_eq!(harness.state().tab(), Tab::Workspaces);
@@ -135,6 +150,40 @@ fn the_active_tab_can_be_picked_from_the_bar() {
     harness.run();
     assert_eq!(harness.state().tab(), Tab::Active);
     harness.get_by_label("no workspace");
+}
+
+#[test]
+fn picking_active_from_the_bar_slides_the_bar_away() {
+    let mut harness = local(WIDE);
+    harness.get_by_label("Active").click();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().tab(), Tab::Active);
+    // Mid-transition the bar is still on screen, and no longer takes clicks.
+    harness.get_by_label("Settings").click();
+    harness.step();
+    assert_eq!(harness.state().tab(), Tab::Active);
+    harness.run();
+    assert!(harness.query_by_label("Settings").is_none());
+}
+
+#[test]
+fn reopening_settings_clears_the_test_status() {
+    let mut harness = local(WIDE);
+    harness.get_by_label("Settings").click();
+    harness.run();
+    click_scrolled(&mut harness, "[ SEND TEST NOTIFICATION ]");
+    harness.get_by_label("local: sent, arriving in Inbox shortly");
+    let first = harness.state().settings_appearance();
+
+    harness.get_by_label("Inbox").click();
+    harness.run();
+    harness.get_by_label("Settings").click();
+    harness.run();
+    // `@State` starts over when the view appears again.
+    assert!(harness.query_by_label_contains("local:").is_none());
+    assert!(harness.query_by_label_contains("round-trip:").is_none());
+    assert_eq!(harness.state().settings_appearance(), first + 1);
 }
 
 #[test]
@@ -213,6 +262,44 @@ fn creating_a_workspace_emits_a_trimmed_name() {
 }
 
 #[test]
+fn the_new_workspace_field_is_empty_when_reopened_after_create() {
+    // Swift clears the name only once `store.create` returns (WorkspaceListView.swift:94),
+    // so reopening the alert during a slow create shows the old name and then wipes what
+    // is typed. The port clears it on Create.
+    let mut harness = queued(WIDE);
+    harness.get_by_label("New workspace").click();
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::TextInput, "New Workspace")
+        .type_text("scratch");
+    harness.run();
+    harness.get_by_label("Create").click();
+    harness.run();
+    harness.get_by_label("New workspace").click();
+    harness.run();
+    let field = harness.get_by_role_and_label(Role::TextInput, "New Workspace");
+    assert_eq!(field.value().unwrap_or_default(), "");
+}
+
+#[test]
+fn cancelling_new_workspace_keeps_the_typed_name() {
+    // `Button("Cancel", role: .cancel) {}` leaves `newName` alone.
+    let mut harness = queued(WIDE);
+    harness.get_by_label("New workspace").click();
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::TextInput, "New Workspace")
+        .type_text("scratch");
+    harness.run();
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    harness.get_by_label("New workspace").click();
+    harness.run();
+    let field = harness.get_by_role_and_label(Role::TextInput, "New Workspace");
+    assert_eq!(field.value().as_deref(), Some("scratch"));
+}
+
+#[test]
 fn a_blank_name_creates_nothing() {
     let mut harness = queued(WIDE);
     harness.get_by_label("New workspace").click();
@@ -234,6 +321,84 @@ fn escape_cancels_a_dialog() {
     harness.key_press(Key::Escape);
     harness.run();
     assert!(harness.query_by_label("Create").is_none());
+    assert!(harness.state_mut().drain_actions().is_empty());
+}
+
+#[test]
+fn a_click_outside_an_alert_does_nothing() {
+    let mut harness = queued(WIDE);
+    harness.get_by_label("New workspace").click();
+    harness.run();
+    click_at(&mut harness, pos2(10.0, 10.0));
+    assert!(harness.query_by_label("Create").is_some());
+    assert!(harness.state_mut().drain_actions().is_empty());
+}
+
+#[test]
+fn enter_confirms_an_alert() {
+    let mut harness = queued(WIDE);
+    harness.get_by_label("New workspace").click();
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::TextInput, "New Workspace")
+        .type_text("scratch");
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(
+        harness.state_mut().drain_actions(),
+        [UiAction::CreateWorkspace {
+            name: "scratch".to_owned()
+        }]
+    );
+}
+
+#[test]
+fn a_click_outside_the_close_sheet_cancels_it() {
+    for width in [NARROW, WIDE] {
+        let mut harness = queued(width);
+        harness.get_by_label("Close workspace study-bot").click();
+        harness.run();
+        click_at(&mut harness, pos2(10.0, 10.0));
+        assert!(harness.query_by_label("Close study-bot").is_none());
+        assert!(harness.state_mut().drain_actions().is_empty());
+    }
+}
+
+#[test]
+fn the_close_sheet_has_cancel_only_in_a_compact_window() {
+    // An iPad shows a confirmation dialog as a popover without its Cancel button.
+    for (width, has_cancel) in [(NARROW, true), (699.0, true), (700.0, false), (WIDE, false)] {
+        let mut harness = queued(width);
+        harness.get_by_label("Close workspace study-bot").click();
+        harness.run();
+        harness.get_by_label("Close study-bot");
+        assert_eq!(
+            harness.query_by_label("Cancel").is_some(),
+            has_cancel,
+            "width {width}"
+        );
+    }
+}
+
+#[test]
+fn pulling_the_list_down_refreshes_once() {
+    let mut harness = queued(WIDE);
+    // Drag from empty header space well past the trigger, then let go.
+    drag(&mut harness, pos2(600.0, 30.0), pos2(600.0, 430.0));
+    assert_eq!(
+        harness.state_mut().drain_actions(),
+        [UiAction::RefreshWorkspaces]
+    );
+    // The list settles back once the refresh has finished.
+    harness.run();
+    harness.get_by_label("agent-lab");
+}
+
+#[test]
+fn a_short_pull_does_not_refresh() {
+    let mut harness = queued(WIDE);
+    drag(&mut harness, pos2(600.0, 30.0), pos2(600.0, 110.0));
     assert!(harness.state_mut().drain_actions().is_empty());
 }
 
@@ -330,6 +495,37 @@ fn the_drawer_picks_a_surface() {
 }
 
 #[test]
+fn the_drawer_opens_at_half_height_in_a_compact_window() {
+    let mut harness = queued(NARROW);
+    harness.get_by_label("study-bot").click();
+    harness.run();
+    harness.get_by_label("Surfaces").click();
+    harness.run();
+    assert!(harness.state().drawer_open());
+    // `.presentationDetents([.medium, .large])` opens at the medium detent.
+    let top = harness.get_by_label("lazygit").rect().top();
+    assert!(top > 430.0, "{top}");
+}
+
+#[test]
+fn a_click_outside_the_drawer_dismisses_it() {
+    let mut harness = queued(WIDE);
+    harness.get_by_label("study-bot").click();
+    harness.run();
+    harness.get_by_label("Surfaces").click();
+    harness.run();
+    click_at(&mut harness, pos2(10.0, 10.0));
+    harness.run();
+    assert!(!harness.state().drawer_open());
+    let actions = harness.state_mut().drain_actions();
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, UiAction::PickSurface { .. }))
+    );
+}
+
+#[test]
 fn settings_emit_their_actions() {
     let mut harness = queued(WIDE);
     harness.get_by_label("Settings").click();
@@ -340,20 +536,22 @@ fn settings_emit_their_actions() {
     harness.get_by_label("Host").type_text("my-mac");
     click_scrolled(&mut harness, "Increment port");
     click_scrolled(&mut harness, "[ SAVE AND RECONNECT ]");
-    click_scrolled(&mut harness, "Desktop notifications");
+    click_scrolled(&mut harness, "Local desktop notifications");
     click_scrolled(&mut harness, "[ EXIT DEMO MODE ]");
     harness.get_by_label("[ TRY DEMO MODE ]");
     click_scrolled(&mut harness, "[ UNPAIR THIS DEVICE ]");
 
+    // Host and port are stored as they change (`@AppStorage`); the button only reconnects.
+    // The demo button toggles demo mode and reconnects.
     assert_eq!(
         harness.state_mut().drain_actions(),
         [
-            UiAction::SaveAndReconnect {
-                host: "my-mac".to_owned(),
-                port: 4400,
-            },
+            UiAction::SetHost("my-mac".to_owned()),
+            UiAction::SetPort(4400),
+            UiAction::Reconnect,
             UiAction::SetLocalNotificationsEnabled(false),
             UiAction::SetDemoMode(false),
+            UiAction::Reconnect,
             UiAction::Unpair,
         ]
     );
@@ -377,6 +575,46 @@ fn click_scrolled(harness: &mut Harness<'_, CmuxApp>, label: &str) {
     harness.run();
 }
 
+/// Presses and releases the primary button at `pos`.
+fn click_at(harness: &mut Harness<'_, CmuxApp>, pos: Pos2) {
+    for pressed in [true, false] {
+        harness.event(Event::PointerMoved(pos));
+        harness.event(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+    }
+    harness.run();
+}
+
+/// Drags with the primary button from `from` to `to` over several frames, then releases.
+fn drag(harness: &mut Harness<'_, CmuxApp>, from: Pos2, to: Pos2) {
+    harness.event(Event::PointerMoved(from));
+    harness.event(Event::PointerButton {
+        pos: from,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    const STEPS: u8 = 8;
+    for i in 1..=STEPS {
+        let t = f32::from(i) / f32::from(STEPS);
+        harness.event(Event::PointerMoved(from + (to - from) * t));
+        harness.step();
+    }
+    harness.event(Event::PointerButton {
+        pos: to,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+}
+
 fn card_width(harness: &Harness<'_, CmuxApp>) -> f32 {
     harness.get_by_label("agent-lab").rect().width()
 }
@@ -385,31 +623,16 @@ fn card_width(harness: &Harness<'_, CmuxApp>) -> f32 {
 fn narrow_and_wide_windows_lay_out_the_list() {
     let narrow = local(NARROW);
     let wide = local(WIDE);
-    // The row button spans the card (window minus 18 pt each side) minus the card's 14 pt
-    // trailing padding and the two 34 pt icon buttons with their 10 pt gaps.
-    let trailing = 14.0 + 2.0 * (34.0 + 10.0);
-    assert!((card_width(&narrow) - (NARROW - 36.0 - trailing)).abs() < 1.0);
-    assert!((card_width(&wide) - (WIDE - 36.0 - trailing)).abs() < 1.0);
+    // The row button spans the card (window minus 18 pt each side) inside its 14 pt
+    // padding, less the two 34 pt icon buttons with their 10 pt gaps.
+    let taken = 2.0 * 14.0 + 2.0 * (34.0 + 10.0);
+    assert!((card_width(&narrow) - (NARROW - 36.0 - taken)).abs() < 1.0);
+    assert!((card_width(&wide) - (WIDE - 36.0 - taken)).abs() < 1.0);
     // The tab bar spans the window minus its 20 pt margins in both.
     for (harness, width) in [(&narrow, NARROW), (&wide, WIDE)] {
         let left = harness.get_by_label("Workspaces").rect().left();
         let right = harness.get_by_label("Settings").rect().right();
         assert!((left - 26.0).abs() < 1.0, "{left}");
         assert!((right - (width - 26.0)).abs() < 1.0, "{right}");
-    }
-}
-
-#[test]
-fn the_size_class_follows_the_window_width() {
-    for (width, text) in [
-        (NARROW, "compact window: phone stack"),
-        (699.0, "compact window: phone stack"),
-        (700.0, "regular window: command deck"),
-        (WIDE, "regular window: command deck"),
-    ] {
-        let mut harness = local(width);
-        harness.get_by_label("Active").click();
-        harness.run();
-        harness.get_by_label(text);
     }
 }

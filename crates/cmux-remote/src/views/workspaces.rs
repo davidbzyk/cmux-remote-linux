@@ -5,6 +5,7 @@ use eframe::egui::{
     WidgetInfo, vec2,
 };
 
+use crate::anim::Spring;
 use crate::icons::Icon;
 use crate::theme::{self, Weight};
 use crate::view_model::{ConnectionState, UiAction, ViewModel, WorkspaceRow};
@@ -26,6 +27,76 @@ pub struct WorkspacesUi {
     pub rename_name: String,
     /// The workspace waiting for close confirmation.
     pub pending_close: Option<WorkspaceRow>,
+    /// Pull to refresh.
+    pub pull: Pull,
+}
+
+/// How far the list must be pulled before it refreshes. UIKit does not publish its
+/// threshold; this is an estimate.
+pub const PULL_TRIGGER: f32 = 80.0;
+/// How far the list stays pulled down while the refresh runs.
+pub const PULL_REST: f32 = 60.0;
+/// The list settling back after a pull, like a scroll view's bounce.
+const PULL_SPRING: Spring = Spring {
+    response: 0.4,
+    damping_fraction: 1.0,
+};
+
+/// Pull to refresh (`.refreshable { await store.refresh() }`): drag the list down past its
+/// top with the mouse or a touch screen.
+#[derive(Debug, Clone, Default)]
+pub struct Pull {
+    /// Pointer y where the pull began, while the button is held.
+    anchor: Option<f32>,
+    /// How far the pointer has moved past the anchor.
+    distance: f32,
+    /// When this pull asked for a refresh.
+    refresh_started: Option<f64>,
+    /// The offset when the list was let go or the refresh ended, and when.
+    release: Option<(f32, f64)>,
+    /// Whether the last frame held the list at the rest height for a running refresh.
+    holding: bool,
+}
+
+impl Pull {
+    /// Notes whether this pull's refresh is still running. When that changes after the list
+    /// was let go, the list moves on from where it is.
+    fn sync(&mut self, refreshing: bool, viewport_height: f32, now: f64) {
+        if self.anchor.is_none() {
+            if refreshing != self.holding {
+                let from = self.offset(viewport_height, self.holding, now);
+                self.release = Some((from, now));
+            }
+            if !refreshing {
+                self.refresh_started = None;
+            }
+        }
+        self.holding = refreshing;
+    }
+
+    /// The list's visible offset: rubber-banded while dragging, then easing to the rest
+    /// height while the refresh runs, or back to zero.
+    fn offset(&self, viewport_height: f32, refreshing: bool, now: f64) -> f32 {
+        if self.anchor.is_some() {
+            return rubber_band(self.distance, viewport_height);
+        }
+        let target = if refreshing { PULL_REST } else { 0.0 };
+        match self.release {
+            None => target,
+            Some((from, at)) => {
+                // Spring progress, narrowed for layout.
+                #[allow(clippy::cast_possible_truncation)]
+                let p = PULL_SPRING.value(now - at) as f32;
+                from + (target - from) * p
+            }
+        }
+    }
+}
+
+/// `UIScrollView`'s rubber band: `(1 - 1 / (x * 0.55 / d + 1)) * d`.
+pub fn rubber_band(distance: f32, dimension: f32) -> f32 {
+    let d = dimension.max(1.0);
+    (1.0 - 1.0 / (distance.max(0.0) * 0.55 / d + 1.0)) * d
 }
 
 impl WorkspacesUi {
@@ -67,9 +138,16 @@ pub fn show(
     bottom_inset: f32,
     actions: &mut Vec<UiAction>,
 ) {
-    egui::ScrollArea::vertical()
+    let now = ui.input(|i| i.time);
+    let viewport_height = ui.available_height();
+    let refreshing = state.pull.refresh_started.is_some() && vm.workspaces.refreshing;
+    state.pull.sync(refreshing, viewport_height, now);
+    let pull_offset = state.pull.offset(viewport_height, refreshing, now);
+
+    let output = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.add_space(pull_offset);
             Frame::new()
                 .inner_margin(Margin {
                     left: 18,
@@ -92,7 +170,74 @@ pub fn show(
                     }
                 });
         });
+
+    let viewport = output.inner_rect;
+    track_pull(
+        ui,
+        state,
+        viewport,
+        output.state.clamped_offset().y,
+        now,
+        actions,
+    );
+    if pull_offset > 0.5 {
+        let spinning_for = state.pull.refresh_started.map(|t| now - t);
+        let center = egui::pos2(
+            viewport.center().x,
+            viewport.top() + pull_offset.min(PULL_REST) / 2.0,
+        );
+        widgets::refresh_spinner(
+            &ui.painter_at(viewport),
+            center,
+            pull_offset / PULL_TRIGGER,
+            spinning_for,
+        );
+        ui.ctx().request_repaint();
+    }
     dialogs_ui(ui, vm, state, actions);
+}
+
+/// Follows a drag past the top of the list and asks for a refresh once it is pulled far
+/// enough. Like `UIRefreshControl`, the refresh starts during the drag.
+fn track_pull(
+    ui: &Ui,
+    state: &mut WorkspacesUi,
+    viewport: Rect,
+    scroll_offset: f32,
+    now: f64,
+    actions: &mut Vec<UiAction>,
+) {
+    let (down, origin, pos) = ui.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+        )
+    });
+    let dialog_open = state.dialog_open();
+    let pull = &mut state.pull;
+    let pressed_in_list = down && origin.is_some_and(|o| viewport.contains(o));
+    if pressed_in_list && !dialog_open {
+        if let Some(pos) = pos {
+            if pull.anchor.is_none() && scroll_offset <= 0.5 {
+                pull.anchor = Some(pos.y);
+                pull.release = None;
+            }
+            if let Some(anchor) = pull.anchor {
+                pull.distance = (pos.y - anchor).max(0.0);
+                let shown = rubber_band(pull.distance, viewport.height());
+                if pull.refresh_started.is_none() && shown >= PULL_TRIGGER {
+                    pull.refresh_started = Some(now);
+                    actions.push(UiAction::RefreshWorkspaces);
+                }
+            }
+        }
+    } else if pull.anchor.is_some() {
+        let shown = rubber_band(pull.distance, viewport.height());
+        pull.anchor = None;
+        pull.distance = 0.0;
+        pull.release = Some((shown, now));
+    }
 }
 
 fn clamp_i8(v: f32) -> i8 {
@@ -134,14 +279,14 @@ fn search_bar(ui: &mut Ui, state: &mut WorkspacesUi) {
     widgets::text_field(
         ui,
         &mut state.search_text,
-        &FieldStyle {
-            hint: "filter…".to_owned(),
-            size: 14.0,
-            height: 44.0,
-            corner: theme::ROW_RADIUS,
-            padding_x: 14,
-            label: "Filter workspaces".to_owned(),
-        },
+        &FieldStyle::cmux(
+            "filter…",
+            14.0,
+            44.0,
+            theme::ROW_RADIUS,
+            14,
+            "Filter workspaces",
+        ),
         Some(("/", theme::ACCENT_GREEN)),
     );
 }
@@ -229,9 +374,11 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
         Vec2::splat(BUTTON),
     );
     let rename_rect = close_rect.translate(vec2(-(BUTTON + GAP), 0.0));
+    // The row button covers the card's content, not its padding (`.contentShape` sits
+    // inside `.padding`).
     let main = Rect::from_min_max(
-        egui::pos2(rect.left(), rect.top()),
-        egui::pos2(rename_rect.left() - GAP, rect.bottom()),
+        inner.min,
+        egui::pos2(rename_rect.left() - GAP, inner.bottom()),
     );
 
     let mut event = None;
@@ -283,8 +430,9 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
         accent,
     );
 
-    // Trailing marks inside the row button: the arrow, then the badge, 14 pt apart.
-    let mut trailing = main.right() - 0.0;
+    // Inside the row button: `HStack(spacing: 14) { index; name; Spacer(); badge; arrow }`.
+    let mut trailing = main.right();
+    let mut trailing_items = 0;
     if card.is_selected {
         let arrow = ui.fonts_mut(|f| {
             f.layout_no_wrap(
@@ -299,9 +447,12 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
             arrow,
             theme::ACCENT_GREEN,
         );
-        trailing -= 14.0;
+        trailing_items += 1;
     }
     if card.unread_count > 0 {
+        if trailing_items > 0 {
+            trailing -= ROW_SPACING;
+        }
         let size = widgets::badge_size(ui, card.unread_count);
         let badge = Rect::from_min_size(
             egui::pos2(trailing - size.x, inner.center().y - size.y / 2.0),
@@ -314,21 +465,19 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
             card.unread_count,
             format!("{} unread notifications", card.unread_count),
         );
-        trailing -= size.x + 14.0;
+        trailing -= size.x;
+        trailing_items += 1;
     }
+    // The spacer keeps its default minimum length, with the row spacing on each side.
+    let name_right = if trailing_items > 0 {
+        trailing - ROW_SPACING - SPACER_MIN - ROW_SPACING
+    } else {
+        trailing - ROW_SPACING - SPACER_MIN
+    };
 
     // Name and surface count.
-    let text_left = index_rect.right() + 14.0;
-    let text_width = (trailing - text_left).max(0.0);
-    let name_galley = ui.fonts_mut(|f| {
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            workspace.name.clone(),
-            theme::mono_font(15.0, Weight::Medium),
-            theme::INK,
-        );
-        job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
-        f.layout_job(job)
-    });
+    let text_left = index_rect.right() + ROW_SPACING;
+    let name_galley = name_galley(ui, &workspace.name, (name_right - text_left).max(0.0));
     let count_galley = ui.fonts_mut(|f| {
         f.layout_no_wrap(
             card.surface_count.to_string(),
@@ -387,6 +536,40 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
     event
 }
 
+/// Spacing of the row button's `HStack`.
+const ROW_SPACING: f32 = 14.0;
+/// The minimum length of a `Spacer()` with no `minLength`: the default spacing, 8 pt.
+const SPACER_MIN: f32 = 8.0;
+/// The name's `.minimumScaleFactor(0.82)`.
+const NAME_MIN_SCALE: f32 = 0.82;
+
+/// The workspace name: 15 pt Geist Mono Medium on one line. Like SwiftUI's
+/// `.minimumScaleFactor(0.82)`, a name too wide for `max_width` first shrinks, down to 82%,
+/// and is then cut with `…`.
+fn name_galley(ui: &Ui, name: &str, max_width: f32) -> std::sync::Arc<egui::Galley> {
+    let natural = ui.fonts_mut(|f| {
+        f.layout_no_wrap(
+            name.to_owned(),
+            theme::mono_font(15.0, Weight::Medium),
+            theme::INK,
+        )
+    });
+    let width = natural.size().x;
+    if width <= max_width {
+        return natural;
+    }
+    let scale = (max_width / width).max(NAME_MIN_SCALE);
+    ui.fonts_mut(|f| {
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            name.to_owned(),
+            theme::mono_font(15.0 * scale, Weight::Medium),
+            theme::INK,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_width);
+        f.layout_job(job)
+    })
+}
+
 fn error_banner(ui: &mut Ui, error: &str) {
     Frame::new()
         .fill(theme::SURFACE)
@@ -417,7 +600,7 @@ fn empty_state(ui: &mut Ui) {
         ui.label(theme::display("[ no workspaces ]", 13.0).color(theme::MUTED));
         ui.label(
             theme::mono(
-                "press F5 to refresh; check relay connection",
+                "pull to refresh; check relay connection",
                 11.0,
                 Weight::Regular,
             )

@@ -54,6 +54,9 @@ pub struct WorkspacesState {
     pub surfaces_by_workspace_id: BTreeMap<String, Vec<SurfaceRow>>,
     /// `connection`.
     pub connection: ConnectionState,
+    /// A refresh started by [`UiAction::RefreshWorkspaces`] is running. While it is, a
+    /// pull-to-refresh spinner stays up (`.refreshable` awaits `store.refresh()`).
+    pub refreshing: bool,
 }
 
 impl WorkspacesState {
@@ -128,8 +131,8 @@ impl TestNotificationStatus {
 /// Settings values (`@AppStorage` on iOS) and the test-notification results.
 ///
 /// The view edits `host` and `port` in place, as the Swift `TextField` and `Stepper` bind to
-/// user defaults. The caller persists them when it handles [`UiAction::SaveAndReconnect`],
-/// and writes them itself only when it loads the saved config.
+/// user defaults, and emits [`UiAction::SetHost`] and [`UiAction::SetPort`] on every change so
+/// the caller can persist them at once, as `@AppStorage` does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsState {
     /// `cmux.host`: a Tailscale IP or MagicDNS name.
@@ -156,6 +159,41 @@ impl Default for SettingsState {
             local_test_status: TestNotificationStatus::Idle,
             round_trip_status: TestNotificationStatus::Idle,
         }
+    }
+}
+
+/// What `onTriggerTestNotification` reported (`TestNotificationResult` in Swift).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TestNotificationResult {
+    /// A local banner was requested: local notifications are enabled.
+    pub local_banner_requested: bool,
+    /// The round trip through the relay started: there is a live RPC client.
+    pub round_trip_started: bool,
+}
+
+impl SettingsState {
+    /// The first half of `SettingsView.triggerTestNotification()`: sets both lines from what
+    /// the trigger reported. Call [`Self::finish_round_trip`] when a started round trip ends.
+    pub fn begin_test_notification(&mut self, result: TestNotificationResult) {
+        self.local_test_status = if result.local_banner_requested {
+            TestNotificationStatus::Sent
+        } else {
+            TestNotificationStatus::Failed("local notifications disabled; Inbox only".to_owned())
+        };
+        self.round_trip_status = if result.round_trip_started {
+            TestNotificationStatus::Sending
+        } else {
+            TestNotificationStatus::Failed("relay disconnected".to_owned())
+        };
+    }
+
+    /// The round trip's task finished: `Ok` when cmux accepted it, or the error text
+    /// (`String(describing: error)`).
+    pub fn finish_round_trip(&mut self, outcome: Result<(), String>) {
+        self.round_trip_status = match outcome {
+            Ok(()) => TestNotificationStatus::Sent,
+            Err(message) => TestNotificationStatus::Failed(message),
+        };
     }
 }
 
@@ -243,20 +281,21 @@ pub enum UiAction {
         /// The surface.
         surface_id: String,
     },
-    /// TRY or EXIT DEMO MODE: store the flag, then reconnect (`demoMode.toggle();
-    /// onReconnect()`).
+    /// TRY or EXIT DEMO MODE stores the flag (`demoMode.toggle()`). The view emits
+    /// [`UiAction::Reconnect`] right after it, as the Swift button calls `onReconnect()`.
     SetDemoMode(bool),
-    /// SAVE AND RECONNECT: persist host and port, then reconnect (`onReconnect`).
-    SaveAndReconnect {
-        /// The host field.
-        host: String,
-        /// The port stepper.
-        port: u16,
-    },
+    /// The host field changed: persist it (`@AppStorage("cmux.host")`).
+    SetHost(String),
+    /// The port stepper changed: persist it (`@AppStorage("cmux.port")`).
+    SetPort(u16),
+    /// SAVE AND RECONNECT, or the demo toggle: `onReconnect()`, which tears the session down
+    /// and connects again with the stored host, port, and demo flag.
+    Reconnect,
     /// The notifications toggle (`cmux.localNotificationsEnabled`).
     SetLocalNotificationsEnabled(bool),
-    /// SEND TEST NOTIFICATION (`onTriggerTestNotification`). Report back through
-    /// `local_test_status` and `round_trip_status`.
+    /// SEND TEST NOTIFICATION (`onTriggerTestNotification`). Report the result with
+    /// [`SettingsState::begin_test_notification`], then the round trip's end with
+    /// [`SettingsState::finish_round_trip`].
     TriggerTestNotification,
     /// UNPAIR THIS DEVICE (`onDisconnect`).
     Unpair,
@@ -281,6 +320,37 @@ mod tests {
         );
         assert!(TestNotificationStatus::Sending.is_sending());
         assert!(!TestNotificationStatus::Sent.is_sending());
+    }
+
+    #[test]
+    fn test_notification_lines_follow_swift() {
+        let mut settings = SettingsState::default();
+        settings.begin_test_notification(TestNotificationResult {
+            local_banner_requested: true,
+            round_trip_started: true,
+        });
+        assert_eq!(settings.local_test_status, TestNotificationStatus::Sent);
+        assert_eq!(settings.round_trip_status, TestNotificationStatus::Sending);
+        settings.finish_round_trip(Err("timeout".to_owned()));
+        assert_eq!(
+            settings.round_trip_status.label().as_deref(),
+            Some("failed: timeout")
+        );
+        settings.finish_round_trip(Ok(()));
+        assert_eq!(settings.round_trip_status, TestNotificationStatus::Sent);
+
+        settings.begin_test_notification(TestNotificationResult {
+            local_banner_requested: false,
+            round_trip_started: false,
+        });
+        assert_eq!(
+            settings.local_test_status.label().as_deref(),
+            Some("failed: local notifications disabled; Inbox only")
+        );
+        assert_eq!(
+            settings.round_trip_status.label().as_deref(),
+            Some("failed: relay disconnected")
+        );
     }
 
     #[test]

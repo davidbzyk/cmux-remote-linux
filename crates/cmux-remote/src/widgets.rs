@@ -222,6 +222,22 @@ pub fn header_icon_button(ui: &mut Ui, icon: Icon, label: &str) -> Response {
     )
 }
 
+/// The square icon button in the ACTIVE header (`HeaderSquare`): 40 pt, sunken, hairline
+/// border, 16 pt bold glyph in ink.
+pub fn header_square(ui: &mut Ui, icon: Icon, label: &str) -> Response {
+    square_button(
+        ui,
+        icon,
+        label,
+        40.0,
+        16.0,
+        theme::SURFACE_SUNKEN,
+        theme::INK,
+        false,
+        true,
+    )
+}
+
 /// The square icon button on a workspace card (`WorkspaceCardIconButton`): 34 pt, sunken,
 /// muted, with a spinner instead of the icon while `loading`.
 pub fn card_icon_button(
@@ -354,8 +370,8 @@ pub fn status_dot(ui: &mut Ui, color: Color32) {
 pub struct FieldStyle {
     /// Placeholder text.
     pub hint: String,
-    /// Font size of the input, in Geist Mono.
-    pub size: f32,
+    /// Font of the input.
+    pub font: egui::FontId,
     /// Field height.
     pub height: f32,
     /// Corner radius.
@@ -364,10 +380,41 @@ pub struct FieldStyle {
     pub padding_x: i8,
     /// Accessible label.
     pub label: String,
+    /// Background.
+    pub fill: Color32,
+    /// Hairline border.
+    pub border: Color32,
+    /// Input text.
+    pub text: Color32,
 }
 
-/// A single-line input on a sunken surface with a hairline border. `leading` is an optional
-/// display-font prefix, such as the green `/` of the filter bar.
+impl FieldStyle {
+    /// A cmux field: Geist Mono on the sunken surface with a divider border and ink text.
+    pub fn cmux(
+        hint: &str,
+        size: f32,
+        height: f32,
+        corner: u8,
+        padding_x: i8,
+        label: &str,
+    ) -> Self {
+        Self {
+            hint: hint.to_owned(),
+            font: theme::mono_font(size, Weight::Regular),
+            height,
+            corner,
+            padding_x,
+            label: label.to_owned(),
+            fill: theme::SURFACE_SUNKEN,
+            border: theme::DIVIDER,
+            text: theme::INK,
+        }
+    }
+}
+
+/// A single-line input with a hairline border. `leading` is an optional display-font prefix,
+/// such as the green `/` of the filter bar. The placeholder takes the `placeholderText`
+/// color from the egui style.
 pub fn text_field(
     ui: &mut Ui,
     text: &mut String,
@@ -375,8 +422,8 @@ pub fn text_field(
     leading: Option<(&str, Color32)>,
 ) -> Response {
     Frame::new()
-        .fill(theme::SURFACE_SUNKEN)
-        .stroke(theme::hairline(theme::DIVIDER))
+        .fill(style.fill)
+        .stroke(theme::hairline(style.border))
         .corner_radius(theme::radius(style.corner))
         .inner_margin(Margin::symmetric(style.padding_x, 0))
         .show(ui, |ui| {
@@ -388,10 +435,9 @@ pub fn text_field(
                     ui.label(theme::display(prefix, 14.0).color(color));
                 }
                 let edit = TextEdit::singleline(text)
-                    // egui colors the hint with the theme's weak text color (MUTED_DIM).
-                    .hint_text(theme::mono(style.hint.clone(), style.size, Weight::Regular))
-                    .font(theme::mono_font(style.size, Weight::Regular))
-                    .text_color(theme::INK)
+                    .hint_text(RichText::new(style.hint.clone()).font(style.font.clone()))
+                    .font(style.font.clone())
+                    .text_color(style.text)
                     .frame(Frame::NONE)
                     .desired_width(f32::INFINITY);
                 let response = ui.add(edit);
@@ -405,10 +451,17 @@ pub fn text_field(
         .inner
 }
 
-/// An iOS-style switch, green when on.
+/// Size of a switch, measured from the iOS 26 switch in
+/// `docs/launch-assets/screenshots/app-store-ipad-13/03-ipad-settings.png`.
+pub const SWITCH_SIZE: Vec2 = vec2(63.0, 28.0);
+/// Size of the switch's pill-shaped knob, from the same screenshot.
+const SWITCH_KNOB: Vec2 = vec2(37.0, 24.0);
+/// How long the knob takes to slide.
+const SWITCH_SLIDE: f32 = 0.25;
+
+/// `Toggle` with `.tint(CmuxTheme.accentGreen)`: an iOS switch, green when on.
 pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
-    let size = vec2(51.0, 31.0);
-    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(SWITCH_SIZE, Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -417,38 +470,39 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let label = label.to_owned();
     response.widget_info(move || WidgetInfo::selected(Role::CheckBox, true, value, label.clone()));
     if ui.is_rect_visible(rect) {
-        let t = ui.ctx().animate_bool_responsive(response.id, *on);
-        let track = lerp_color(theme::MUTED_DIM, theme::ACCENT_GREEN, t);
+        let t = ui
+            .ctx()
+            .animate_bool_with_time(response.id, *on, SWITCH_SLIDE);
         let painter = ui.painter();
-        painter.rect_filled(rect, theme::radius(16), track);
-        let knob_radius = 13.5;
-        let x = egui::lerp((rect.left() + 15.5)..=(rect.right() - 15.5), t);
-        painter.circle_filled(
-            egui::pos2(x, rect.center().y + 1.0),
-            knob_radius,
-            theme::SOFT_SHADOW,
+        let capsule = theme::radius(u8::MAX);
+        painter.rect_filled(rect, capsule, theme::SYSTEM_FILL);
+        painter.rect_filled(rect, capsule, theme::ACCENT_GREEN.gamma_multiply(t));
+        let inset = (SWITCH_SIZE.y - SWITCH_KNOB.y) / 2.0;
+        let x = egui::lerp(
+            (rect.left() + inset)..=(rect.right() - inset - SWITCH_KNOB.x),
+            t,
         );
-        painter.circle_filled(
-            egui::pos2(x, rect.center().y),
-            knob_radius,
-            theme::TOGGLE_KNOB,
-        );
+        let knob = Rect::from_min_size(egui::pos2(x, rect.top() + inset), SWITCH_KNOB);
+        painter.rect_filled(knob, capsule, theme::TOGGLE_KNOB);
     }
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let mix = |x: u8, y: u8| {
-        let v = f32::from(x) + (f32::from(y) - f32::from(x)) * t.clamp(0.0, 1.0);
-        // The value stays within 0..=255 because t is clamped.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let v = v.round() as u8;
-        v
-    };
-    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+/// Size of a stepper, measured from the iOS 26 stepper in the same screenshot.
+pub const STEPPER_SIZE: Vec2 = vec2(94.0, 32.0);
+
+/// The color of a stepper's `−` and `+`: the dark appearance's label colors, whatever the
+/// desktop theme. Swift leaves them to the system appearance, which paints them black on the
+/// dark panels in the light appearance.
+pub fn stepper_glyph_color(enabled: bool) -> Color32 {
+    if enabled {
+        theme::SYSTEM_LABEL
+    } else {
+        theme::SYSTEM_TERTIARY_LABEL
+    }
 }
 
-/// An iOS-style stepper: `−` and `+` segments that move `value` by one within `range`.
+/// `Stepper(value:in:)`: `−` and `+` segments that move `value` by one within `range`.
 /// Returns true when the value changed.
 pub fn stepper(
     ui: &mut Ui,
@@ -456,29 +510,28 @@ pub fn stepper(
     range: std::ops::RangeInclusive<u16>,
     label: &str,
 ) -> bool {
-    let size = vec2(94.0, 32.0);
+    const GLYPH: f32 = 13.0;
+    const GLYPH_STROKE: f32 = 2.0;
+    const SEPARATOR_INSET: f32 = 5.0;
+    let size = STEPPER_SIZE;
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let half = vec2(size.x / 2.0, size.y);
     let minus_rect = Rect::from_min_size(rect.min, half);
     let plus_rect = Rect::from_min_size(rect.min + vec2(size.x / 2.0, 0.0), half);
     let painter = ui.painter().clone();
-    painter.rect_filled(
-        rect,
-        theme::radius(theme::ROW_RADIUS),
-        theme::SURFACE_RAISED,
-    );
+    painter.rect_filled(rect, theme::radius(u8::MAX), theme::SYSTEM_QUATERNARY_FILL);
     painter.line_segment(
         [
-            egui::pos2(rect.center().x, rect.top() + 8.0),
-            egui::pos2(rect.center().x, rect.bottom() - 8.0),
+            egui::pos2(rect.center().x, rect.top() + SEPARATOR_INSET),
+            egui::pos2(rect.center().x, rect.bottom() - SEPARATOR_INSET),
         ],
-        theme::hairline(theme::DIVIDER),
+        theme::hairline(theme::SYSTEM_SEPARATOR),
     );
 
     let mut changed = false;
-    for (segment, icon, can_move, delta) in [
-        (minus_rect, Icon::Minus, *value > *range.start(), -1_i32),
-        (plus_rect, Icon::Plus, *value < *range.end(), 1_i32),
+    for (segment, can_move, delta) in [
+        (minus_rect, *value > *range.start(), -1_i32),
+        (plus_rect, *value < *range.end(), 1_i32),
     ] {
         let name = if delta < 0 { "Decrement" } else { "Increment" };
         let sense = if can_move {
@@ -502,11 +555,74 @@ pub fn stepper(
                 changed = true;
             }
         }
-        let color = if can_move { theme::INK } else { theme::MUTED };
-        let icon_rect = Rect::from_center_size(segment.center(), Vec2::splat(14.0));
-        icons::paint(&painter, icon_rect, icon, color, theme::SURFACE_RAISED);
+        let stroke = Stroke::new(GLYPH_STROKE, stepper_glyph_color(can_move));
+        let c = segment.center();
+        painter.line_segment(
+            [c - vec2(GLYPH / 2.0, 0.0), c + vec2(GLYPH / 2.0, 0.0)],
+            stroke,
+        );
+        if delta > 0 {
+            painter.line_segment(
+                [c - vec2(0.0, GLYPH / 2.0), c + vec2(0.0, GLYPH / 2.0)],
+                stroke,
+            );
+        }
     }
     changed
+}
+
+/// Diameter of `UIActivityIndicatorView` in its medium style.
+pub const SPINNER_DIAMETER: f32 = 20.0;
+/// Spokes of the activity indicator.
+const SPINNER_SPOKES: usize = 8;
+
+/// The refresh control's spinner (`UIActivityIndicatorView`, medium).
+///
+/// While the user pulls, `progress` from 0 to 1 draws the spokes one by one. Once the refresh
+/// runs, `spinning_for` is the time since it started, and the spokes turn in eight steps a
+/// second with a fading tail.
+pub fn refresh_spinner(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    progress: f32,
+    spinning_for: Option<f64>,
+) {
+    let outer = SPINNER_DIAMETER / 2.0;
+    let inner = outer * 0.48;
+    let width = 2.2;
+    // The spoke count is a small constant, so these conversions are exact.
+    #[allow(clippy::cast_precision_loss)]
+    let spokes = SPINNER_SPOKES as f32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let shown = match spinning_for {
+        Some(_) => SPINNER_SPOKES,
+        None => ((progress.clamp(0.0, 1.0) * spokes).floor() as usize).min(SPINNER_SPOKES),
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let head = spinning_for.map_or(0, |t| {
+        ((t * spokes as f64).floor() as usize) % SPINNER_SPOKES
+    });
+    for i in 0..shown {
+        #[allow(clippy::cast_precision_loss)]
+        let angle = std::f32::consts::TAU * (i as f32) / spokes - std::f32::consts::FRAC_PI_2;
+        let dir = vec2(angle.cos(), angle.sin());
+        let alpha = match spinning_for {
+            // The head spoke is solid; the ones behind it fade.
+            Some(_) => {
+                let behind = (head + SPINNER_SPOKES - i) % SPINNER_SPOKES;
+                #[allow(clippy::cast_precision_loss)]
+                let behind = behind as f32;
+                1.0 - 0.7 * behind / (spokes - 1.0)
+            }
+            None => 1.0,
+        };
+        let color = theme::SYSTEM_GRAY.gamma_multiply(alpha);
+        let a = center + dir * inner;
+        let b = center + dir * outer;
+        painter.line_segment([a, b], Stroke::new(width, color));
+        painter.circle_filled(a, width / 2.0, color);
+        painter.circle_filled(b, width / 2.0, color);
+    }
 }
 
 /// `CmuxChip`: a keycap-style label with 10 by 6 pt padding and 6 pt corners.
@@ -532,6 +648,19 @@ pub fn chip(
     );
     painter.galley(rect.center() - galley.size() / 2.0, galley, foreground);
     response
+}
+
+/// Mixes two opaque colors; `t` is clamped to 0..=1. SwiftUI interpolates a color this way
+/// when an animation changes `foregroundStyle`.
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| {
+        let v = f32::from(x) + (f32::from(y) - f32::from(x)) * t.clamp(0.0, 1.0);
+        // The value stays within 0..=255 because t is clamped.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let v = v.round() as u8;
+        v
+    };
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
 /// Paints `text` in the display font centered on `pos`. Used for glyph-only marks such as
@@ -561,6 +690,71 @@ mod tests {
         assert_eq!(badge_text(99), "99");
         assert_eq!(badge_text(100), "99+");
         assert_eq!(badge_text(4_000), "99+");
+    }
+
+    #[test]
+    fn system_controls_are_readable_on_the_dark_surfaces() {
+        // The Swift bug the port fixes: the app never picks the dark appearance, so in the
+        // light appearance the stepper's glyphs are black and field placeholders are dark
+        // grey on the dark panels (SettingsView.swift:69 and :55).
+        let luminance = |c: Color32| {
+            let lin = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.040_45 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let contrast = |a: Color32, b: Color32| {
+            let (hi, lo) = (
+                luminance(a).max(luminance(b)),
+                luminance(a).min(luminance(b)),
+            );
+            (hi + 0.05) / (lo + 0.05)
+        };
+        // A translucent color as it lands on an opaque background.
+        let over = |c: Color32, bg: Color32| {
+            let [r, g, b, a] = c.to_srgba_unmultiplied();
+            let a = f32::from(a) / 255.0;
+            let mix = |x: u8, y: u8| {
+                // A blend of two bytes stays in 0..=255.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let v = (f32::from(x) * a + f32::from(y) * (1.0 - a)).round() as u8;
+                v
+            };
+            Color32::from_rgb(mix(r, bg.r()), mix(g, bg.g()), mix(b, bg.b()))
+        };
+
+        // Stepper glyphs on the stepper capsule over a panel. In the light appearance the
+        // capsule is #747480 at 8% and the glyphs are black: under the 3:1 that WCAG 1.4.11
+        // asks of controls.
+        let capsule = over(theme::SYSTEM_QUATERNARY_FILL, theme::SURFACE);
+        assert!(contrast(stepper_glyph_color(true), capsule) >= 4.5);
+        let light_capsule = over(
+            Color32::from_rgba_unmultiplied(0x74, 0x74, 0x80, 20),
+            theme::SURFACE,
+        );
+        assert!(
+            contrast(Color32::BLACK, light_capsule) < 3.0,
+            "light appearance"
+        );
+
+        // Placeholders on a sunken field, where egui paints them in the weak text color.
+        let placeholder = theme::visuals()
+            .weak_text_color
+            .map(|c| over(c, theme::SURFACE_SUNKEN));
+        let light = over(
+            Color32::from_rgba_unmultiplied(0x3C, 0x3C, 0x43, 77),
+            theme::SURFACE_SUNKEN,
+        );
+        assert!(placeholder.is_some_and(|p| contrast(p, theme::SURFACE_SUNKEN) > 2.0));
+        assert!(
+            contrast(light, theme::SURFACE_SUNKEN) < 1.3,
+            "light appearance"
+        );
     }
 
     #[test]

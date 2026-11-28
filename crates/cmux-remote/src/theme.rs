@@ -74,8 +74,45 @@ pub const DANGER_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(0xF7, 0
 pub const ERROR_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(0xF7, 0x76, 0x8E, 128);
 /// Knob of a toggle switch.
 pub const TOGGLE_KNOB: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-/// Dimmed backdrop behind dialogs and sheets.
-pub const BACKDROP: Color32 = Color32::from_black_alpha(140);
+/// The dimming UIKit puts behind alerts, action sheets, and sheets: black at about 40%.
+pub const BACKDROP: Color32 = Color32::from_black_alpha(102);
+
+// iOS system colors in the dark appearance, Apple's published values. The Swift app reaches
+// them through system controls: alerts, action sheets, sheets, Stepper, Toggle, and the
+// refresh control. The port always uses the dark appearance; `docs/porting-map.md` explains
+// why (a Swift bug).
+
+/// `UIColor.label`.
+pub const SYSTEM_LABEL: Color32 = Color32::WHITE;
+/// `UIColor.secondaryLabel`: #EBEBF5 at 60%.
+pub const SYSTEM_SECONDARY_LABEL: Color32 =
+    Color32::from_rgba_unmultiplied_const(0xEB, 0xEB, 0xF5, 153);
+/// `UIColor.tertiaryLabel`: #EBEBF5 at 30%. Disabled stepper segments.
+pub const SYSTEM_TERTIARY_LABEL: Color32 =
+    Color32::from_rgba_unmultiplied_const(0xEB, 0xEB, 0xF5, 77);
+/// `UIColor.placeholderText`: #EBEBF5 at 30%. Text field placeholders; the iPhone
+/// screenshot `docs/screenshots/workspaces-empty.png` measures #5C5F6E on the sunken fill.
+pub const SYSTEM_PLACEHOLDER: Color32 = Color32::from_rgba_unmultiplied_const(0xEB, 0xEB, 0xF5, 77);
+/// `UIColor.systemBlue`: alert and action sheet buttons. The app sets no accent color.
+pub const SYSTEM_BLUE: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
+/// `UIColor.systemRed`: destructive action sheet buttons.
+pub const SYSTEM_RED: Color32 = Color32::from_rgb(0xFF, 0x45, 0x3A);
+/// `UIColor.systemGray`: the refresh control's spinner.
+pub const SYSTEM_GRAY: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x93);
+/// `UIColor.separator`: #545458 at 65%.
+pub const SYSTEM_SEPARATOR: Color32 = Color32::from_rgba_unmultiplied_const(0x54, 0x54, 0x58, 166);
+/// `UIColor.systemFill`: #787880 at 36%. The off track of a switch.
+pub const SYSTEM_FILL: Color32 = Color32::from_rgba_unmultiplied_const(0x78, 0x78, 0x80, 92);
+/// `UIColor.quaternarySystemFill`: #767680 at 18%. The stepper background.
+pub const SYSTEM_QUATERNARY_FILL: Color32 =
+    Color32::from_rgba_unmultiplied_const(0x76, 0x76, 0x80, 46);
+/// Alert and action sheet background. iOS blurs what lies behind its alert material; egui
+/// has no backdrop blur, and a translucent fill lets the list show through, so this is an
+/// opaque stand-in: `UIColor.tertiarySystemBackground` in the dark appearance, #2C2C2E.
+/// Not measured from a capture.
+pub const SYSTEM_ALERT_FILL: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x2E);
+/// A text field inside an alert: `UIColor.systemGray6`, #1C1C1E.
+pub const SYSTEM_FIELD_FILL: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1E);
 
 /// Shadow color for cards: black at 45%.
 pub const SOFT_SHADOW: Color32 = Color32::from_black_alpha(115);
@@ -159,6 +196,24 @@ pub fn mono_font(size: f32, weight: Weight) -> FontId {
     FontId::new(size, FontFamily::Name(family.into()))
 }
 
+/// Weights of the system font stand-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemWeight {
+    /// SF Pro Regular.
+    Regular,
+    /// SF Pro Semibold.
+    Semibold,
+}
+
+/// The stand-in for SF Pro, the iOS system font in alerts, action sheets, and sheet titles.
+/// SF Pro may not be shipped outside Apple platforms, so Geist Mono takes its place.
+pub fn system_font(size: f32, weight: SystemWeight) -> FontId {
+    match weight {
+        SystemWeight::Regular => mono_font(size, Weight::Regular),
+        SystemWeight::Semibold => mono_font(size, Weight::Bold),
+    }
+}
+
 /// Display text: Departure Mono with 0.4 pt letter spacing (`cmuxDisplay`).
 pub fn display(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text)
@@ -193,7 +248,8 @@ fn apply_style(style: &mut egui::Style) {
     style.visuals = visuals();
 }
 
-fn visuals() -> Visuals {
+/// The egui visuals for the theme.
+pub fn visuals() -> Visuals {
     let mut v = Visuals::dark();
     v.override_text_color = Some(INK);
     v.panel_fill = CANVAS;
@@ -212,8 +268,8 @@ fn visuals() -> Visuals {
     v.selection.stroke = hairline(TERMINAL_TEXT);
     v.text_cursor.stroke = Stroke::new(2.0, ACCENT_GREEN);
     // egui paints text field placeholders in the weak text color, whatever color the hint
-    // itself carries. iOS placeholders are dim; MUTED_DIM is the nearest readable token.
-    v.weak_text_color = Some(MUTED_DIM);
+    // itself carries. iOS uses `placeholderText`.
+    v.weak_text_color = Some(SYSTEM_PLACEHOLDER);
 
     let widget = |fill: Color32, stroke: Color32, fg: Color32| egui::style::WidgetVisuals {
         bg_fill: fill,

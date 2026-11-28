@@ -36,8 +36,8 @@ pub enum Icon {
     CheckmarkSealFill,
     /// `chevron.left`.
     ChevronLeft,
-    /// `sidebar.right`: the workspace drawer.
-    SidebarRight,
+    /// `square.grid.2x2`: opens the surface drawer from ACTIVE.
+    SquareGrid2x2,
 }
 
 /// Paints `icon` centered in `rect`.
@@ -186,12 +186,10 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, cutout: 
                 stroke,
             ));
         }
-        Icon::SidebarRight => {
-            let body = Rect::from_min_max(at(0.06, 0.16), at(0.94, 0.84));
-            painter.rect_stroke(body, side * 0.12, thin, StrokeKind::Inside);
-            painter.line_segment([at(0.62, 0.16), at(0.62, 0.84)], thin);
-            for y in [0.32, 0.44, 0.56] {
-                painter.line_segment([at(0.72, y), at(0.84, y)], thin);
+        Icon::SquareGrid2x2 => {
+            for (x, y) in [(0.08, 0.08), (0.56, 0.08), (0.08, 0.56), (0.56, 0.56)] {
+                let cell = Rect::from_min_max(at(x, y), at(x + 0.36, y + 0.36));
+                painter.rect_stroke(cell, side * 0.08, thin, StrokeKind::Inside);
             }
         }
     }

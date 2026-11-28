@@ -5,6 +5,7 @@
 
 use eframe::egui::{self, Color32, Ui};
 
+use crate::anim;
 use crate::theme::{self, Weight};
 
 /// Delay between revealed lines, in seconds.
@@ -51,9 +52,15 @@ fn lines() -> Vec<Line> {
     ]
 }
 
-/// The meta line: `v<version>  linux`. iOS shows the bundle version and build number.
+/// The meta line, `v<version>  build <build>`, as on iOS. The version is the crate version
+/// (`CFBundleShortVersionString` on iOS). The build is `CMUX_REMOTE_BUILD` at compile time
+/// (`CFBundleVersion`), or `dev` for a local build that release tooling did not number.
 pub fn version_text() -> String {
-    format!("v{}  linux", env!("CARGO_PKG_VERSION"))
+    format!(
+        "v{}  build {}",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("CMUX_REMOTE_BUILD").unwrap_or("dev")
+    )
 }
 
 /// The number of lines in the boot log.
@@ -101,10 +108,11 @@ impl SplashState {
         let caret_on = (elapsed / CARET_INTERVAL).floor().rem_euclid(2.0) < 1.0;
         let dissolve_start = total_duration() - CROSSFADE_DELAY;
         let opacity = if elapsed >= dissolve_start {
-            // Narrowing to f32 for an opacity in 0..=1 is intended.
+            // `.animation(.easeOut(duration: 0.18), value: prepareDissolve)`. Narrowing to
+            // f32 for an opacity in 0..=1 is intended.
             #[allow(clippy::cast_possible_truncation)]
-            let t = ((elapsed - dissolve_start) / CROSSFADE_DELAY) as f32;
-            1.0 - t.clamp(0.0, 1.0)
+            let t = anim::ease_out((elapsed - dissolve_start) / CROSSFADE_DELAY) as f32;
+            1.0 - t
         } else {
             1.0
         };
@@ -203,8 +211,12 @@ mod tests {
     }
 
     #[test]
-    fn version_line_names_the_platform() {
-        assert!(version_text().starts_with('v'));
-        assert!(version_text().ends_with("  linux"));
+    fn version_line_follows_swift() {
+        let text = version_text();
+        let expected_build = option_env!("CMUX_REMOTE_BUILD").unwrap_or("dev");
+        assert_eq!(
+            text,
+            format!("v{}  build {expected_build}", env!("CARGO_PKG_VERSION"))
+        );
     }
 }

@@ -124,9 +124,13 @@ fn new_workspace_dialog() {
 #[test]
 #[ignore = "needs a wgpu adapter"]
 fn close_workspace_dialog() {
-    let mut harness = shell(REGULAR);
-    click(&mut harness, "Close workspace agent-lab");
-    harness.snapshot("dialog-close-workspace-regular");
+    let mut results = SnapshotResults::new();
+    for (name, size) in sizes() {
+        let mut harness = shell(size);
+        click(&mut harness, "Close workspace agent-lab");
+        results.add(harness.try_snapshot(format!("dialog-close-workspace-{name}")));
+    }
+    results.unwrap();
 }
 
 #[test]

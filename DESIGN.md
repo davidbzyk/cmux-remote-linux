@@ -7,8 +7,7 @@ app: the Tokyo Night command deck, where terminal content stays visually dominan
 controls read as compact keycaps layered above it.
 
 The iOS app's `ios/CmuxRemote/UI/CmuxTheme.swift` is the source of truth for the values
-below. The Rust names are the planned ones. The `theme` module arrives with the app shell
-(milestone M3).
+below. The `theme` module holds them (milestone M3).
 
 ## 2. Color
 
@@ -40,6 +39,28 @@ below. The Rust names are the planned ones. The `theme` module arrives with the 
 | Selection outline | `theme::TERMINAL_SELECTION_OUTLINE` | `#F1F2F8` at 92% | Non-color cue so selection reads on any ANSI background |
 | Soft shadow | `theme::SOFT_SHADOW` | `#000000` at 45% | Cards |
 | Hard shadow | `theme::HARD_SHADOW` | `#000000` at 70% | Floating overlays |
+
+### iOS system colors
+
+The system controls that iOS draws itself (alerts, the action sheet, the sheet title, the
+switch, the stepper, and text field placeholders) use the iOS dark appearance values, since
+the design is always dark.
+
+| Role | Rust token | Value | Usage |
+|---|---|---:|---|
+| Label | `theme::SYSTEM_LABEL` | `#FFFFFF` | Alert and sheet titles, stepper glyphs |
+| Secondary label | `theme::SYSTEM_SECONDARY_LABEL` | `#EBEBF5` at 60% | Action sheet title and message |
+| Tertiary label | `theme::SYSTEM_TERTIARY_LABEL` | `#EBEBF5` at 30% | Disabled stepper glyphs, the sheet grabber |
+| Placeholder | `theme::SYSTEM_PLACEHOLDER` | `#EBEBF5` at 30% | Text field placeholders |
+| Blue | `theme::SYSTEM_BLUE` | `#0A84FF` | Alert and Cancel buttons |
+| Red | `theme::SYSTEM_RED` | `#FF453A` | Destructive action sheet button |
+| Gray | `theme::SYSTEM_GRAY` | `#8E8E93` | Pull to refresh spinner |
+| Separator | `theme::SYSTEM_SEPARATOR` | `#545458` at 65% | Dialog hairlines, the stepper divider |
+| Fill | `theme::SYSTEM_FILL` | `#787880` at 36% | Switch track when off |
+| Quaternary fill | `theme::SYSTEM_QUATERNARY_FILL` | `#767680` at 18% | Stepper capsule, pressed dialog buttons |
+| Alert fill | `theme::SYSTEM_ALERT_FILL` | `#2C2C2E` | Alert and action sheet groups (opaque; egui has no blur) |
+| Alert field fill | `theme::SYSTEM_FIELD_FILL` | `#1C1C1E` | Text field inside an alert |
+| Backdrop | `theme::BACKDROP` | `#000000` at 40% | Dimming behind alerts, sheets, and the action sheet |
 
 The palette follows Tokyo Night Storm, with `CANVAS` and `TERMINAL` taken from the darker
 Night variant. The legacy aliases in the Swift file (`card`, `glass`, `selectedGlass`,

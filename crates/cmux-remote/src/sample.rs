@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::view_model::{
-    ConnectionState, InboxSummary, SettingsState, SurfaceRow, TestNotificationStatus, UiAction,
+    ConnectionState, InboxSummary, SettingsState, SurfaceRow, TestNotificationResult, UiAction,
     ViewModel, WorkspaceActivity, WorkspaceRow, WorkspacesState,
 };
 
@@ -101,6 +101,7 @@ pub fn demo() -> ViewModel {
             selected_id: None,
             surfaces_by_workspace_id: surfaces,
             connection: ConnectionState::Connected,
+            refreshing: false,
         },
         workspace_activity: WorkspaceActivity::default(),
         inbox: InboxSummary {
@@ -163,22 +164,20 @@ pub fn apply(vm: &mut ViewModel, action: &UiAction) {
             vm.workspace_activity.closing_workspace_id = None;
         }
         UiAction::SetDemoMode(on) => vm.settings.demo_mode = *on,
-        UiAction::SaveAndReconnect { .. } => {}
+        UiAction::SetHost(host) => vm.settings.host.clone_from(host),
+        UiAction::SetPort(port) => vm.settings.port = *port,
+        // There is no session to tear down; the sample stays as it is.
+        UiAction::Reconnect => {}
         UiAction::SetLocalNotificationsEnabled(on) => {
             vm.settings.local_notifications_enabled = *on;
         }
         UiAction::TriggerTestNotification => {
-            // `triggerTestNotification` with no RPC: the local line reflects the setting and
-            // the round trip fails because there is no relay.
-            vm.settings.local_test_status = if vm.settings.local_notifications_enabled {
-                TestNotificationStatus::Sent
-            } else {
-                TestNotificationStatus::Failed(
-                    "local notifications disabled; Inbox only".to_owned(),
-                )
-            };
-            vm.settings.round_trip_status =
-                TestNotificationStatus::Failed("relay disconnected".to_owned());
+            // `triggerTestNotification` with no RPC client: the banner follows the setting
+            // and the round trip cannot start.
+            vm.settings.begin_test_notification(TestNotificationResult {
+                local_banner_requested: vm.settings.local_notifications_enabled,
+                round_trip_started: false,
+            });
         }
         UiAction::Unpair => {
             vm.workspaces = WorkspacesState::default();
