@@ -960,9 +960,10 @@ fn is_live_event(event: &Event) -> bool {
     )
 }
 
-/// Typed or pasted LIVE text. Line breaks become Enter keys. Text with Hangul has already
-/// been composed by the desktop input method, so it is sent as it is; iOS holds it back
-/// only to compose it locally.
+/// Typed or pasted LIVE text. Line breaks become Enter keys. Text with Hangul is sent as it
+/// is: the desktop input method has already composed it. iOS keeps Hangul in the LIVE field
+/// and never sends it (`shouldUseLocalEditing`, `WorkspaceView.swift:1370-1386`); the porting
+/// map lists that as a Swift bug fixed.
 fn live_text(active: &mut ActiveState, text: &str) -> Vec<UiAction> {
     if LiveInputTranslator::contains_hangul(text) {
         active.live_text(text)

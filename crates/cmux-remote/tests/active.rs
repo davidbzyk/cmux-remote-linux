@@ -8,8 +8,8 @@ use cmux_remote::cli::Options;
 use cmux_remote::view_model::UiAction;
 use cmux_remote::{sample, theme};
 use eframe::egui::{
-    Color32, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, PointerButton,
-    Pos2, Rect, Shape, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
+    self, Color32, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand,
+    PointerButton, Pos2, Rect, Shape, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
 };
 use eframe::epaint::ColorMode;
 use egui_kittest::Harness;
@@ -568,6 +568,26 @@ fn live_keys_are_each_sent_once() {
         sent(&harness.state_mut().drain_actions()),
         ["ctrl+c", "alt+d"]
     );
+}
+
+/// A Swift bug fixed, for Dave to confirm: iOS keeps Hangul in the LIVE field and never
+/// sends it (`shouldUseLocalEditing`, `WorkspaceView.swift:1370-1386`). Here the desktop input
+/// method composes it, and LIVE sends what it commits.
+#[test]
+fn live_input_sends_committed_hangul() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+    let _ = harness.state_mut().drain_actions();
+
+    harness.input_mut().events.extend([
+        Event::Ime(egui::ImeEvent::Preedit {
+            text: "하".to_owned(),
+            active_range_chars: None,
+        }),
+        Event::Ime(egui::ImeEvent::Commit("한글".to_owned())),
+    ]);
+    harness.run();
+    assert_eq!(sent(&harness.state_mut().drain_actions()), ["text 한글"]);
 }
 
 /// Ctrl and Alt with a digit are sent; a key the relay has no name for is not, and the
