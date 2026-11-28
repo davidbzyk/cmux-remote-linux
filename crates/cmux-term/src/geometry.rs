@@ -9,7 +9,7 @@
 use crate::epoch::GridEpoch;
 use crate::reducer::SelectionPhase;
 use crate::render::RenderRun;
-use crate::selection::{Boundary, GridPosition, Selection, SelectionSnapshot};
+use crate::selection::{Boundary, GridPosition, Selection, SelectionSnapshot, to_i64};
 
 /// A point in canvas coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -304,9 +304,15 @@ impl OverlayGeometry {
             let lower = (row_index == range.start().row).then_some(range.start().column);
             let upper = (row_index == range.end().row).then_some(range.end().column);
             let mut spans = row.selected_spans(lower, upper);
+            // The canvas frame of the columns `start..end` on this row.
+            let frame = |start: i64, end: i64| {
+                layout
+                    .frame(start, end.saturating_sub(start), row_index)
+                    .offset_by(origin.x, origin.y)
+            };
             let Some(first) = spans.next() else {
                 if row_index > range.start().row && row_index < range.end().row {
-                    frames.push(layout.frame(0, 1, row_index).offset_by(origin.x, origin.y));
+                    frames.push(frame(0, 1));
                 }
                 continue;
             };
@@ -316,28 +322,12 @@ impl OverlayGeometry {
                 if span.columns.start == group_end {
                     group_end = span.columns.end;
                 } else {
-                    frames.push(
-                        layout
-                            .frame(
-                                group_start,
-                                group_end.saturating_sub(group_start),
-                                row_index,
-                            )
-                            .offset_by(origin.x, origin.y),
-                    );
+                    frames.push(frame(group_start, group_end));
                     group_start = span.columns.start;
                     group_end = span.columns.end;
                 }
             }
-            frames.push(
-                layout
-                    .frame(
-                        group_start,
-                        group_end.saturating_sub(group_start),
-                        row_index,
-                    )
-                    .offset_by(origin.x, origin.y),
-            );
+            frames.push(frame(group_start, group_end));
         }
         frames
     }
@@ -410,12 +400,12 @@ impl GesturePolicy {
     /// `visible` is shorter than 44 points, the frame is centered on `visible` instead. `None`
     /// when the drawn ring is fully outside `visible`.
     pub fn bounded_hit_frame(visible_center: Point, visible: Rect) -> Option<Rect> {
-        let side = Self::VISIBLE_HANDLE_DIAMETER;
+        let ring_side = Self::VISIBLE_HANDLE_DIAMETER;
         let ring = Rect::new(
-            visible_center.x - side / 2.0,
-            visible_center.y - side / 2.0,
-            side,
-            side,
+            visible_center.x - ring_side / 2.0,
+            visible_center.y - ring_side / 2.0,
+            ring_side,
+            ring_side,
         );
         if !ring.intersects(&visible) {
             return None;
@@ -569,8 +559,4 @@ pub(crate) fn swift_max(x: f64, y: f64) -> f64 {
 /// Swift's `min(_:_:)`: `y < x ? y : x`.
 pub(crate) fn swift_min(x: f64, y: f64) -> f64 {
     if y < x { y } else { x }
-}
-
-fn to_i64(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
 }

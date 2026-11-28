@@ -61,7 +61,7 @@ impl TerminalLayoutPolicy {
         if !columns.is_finite() || columns <= 0.0 {
             return 0;
         }
-        (columns.min(MAX_COLUMNS as f64)) as usize
+        columns.min(MAX_COLUMNS as f64) as usize
     }
 
     /// The columns the canvas spans: enough for the viewport, the grid, the cursor, and the

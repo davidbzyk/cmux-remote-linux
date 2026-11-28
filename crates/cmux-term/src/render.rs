@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::glyph::text_style_string;
 use crate::parser::{AnsiAttr, AnsiCell};
 use crate::redact::Redacted;
-use crate::selection::{ColumnSpan, SelectionRow};
+use crate::selection::{ColumnSpan, SelectionRow, to_i64};
 use crate::width::cell_columns;
 
 /// A run of cells that share attributes. `Debug` output leaves the text out.
@@ -185,9 +185,10 @@ fn authoritative_starts(
                 && source.scalar_count <= cells.len() - index
                 && source.column == projected_column
                 && maximum_columns.is_none_or(|maximum| {
-                    maximum
-                        .checked_sub(source.column)
-                        .is_some_and(|room| source.cell_width <= room)
+                    source
+                        .column
+                        .checked_add(source.cell_width)
+                        .is_some_and(|end| end <= maximum)
                 })
         });
         let Some(source) = accepted else {
@@ -196,13 +197,14 @@ fn authoritative_starts(
             continue;
         };
 
+        // Shrink wide cells or widen narrow ones until the span matches the producer. The fit
+        // runs on a copy, which is written back only when it succeeds.
         let range = index..index + source.scalar_count;
-        let fallback: Vec<usize> = widths[range.clone()].to_vec();
-        let viewer_width: usize = fallback.iter().sum();
-        // Shrink wide cells or widen narrow ones until the span matches the producer.
-        if source.cell_width < viewer_width {
+        let mut fitted = widths[range.clone()].to_vec();
+        let viewer_width: usize = fitted.iter().sum();
+        let fits = if source.cell_width < viewer_width {
             let mut excess = viewer_width - source.cell_width;
-            for width in &mut widths[range.clone()] {
+            for width in &mut fitted {
                 if excess == 0 {
                     break;
                 }
@@ -212,15 +214,10 @@ fn authoritative_starts(
                     excess -= reduction;
                 }
             }
-            if excess != 0 {
-                widths[range.clone()].copy_from_slice(&fallback);
-                projected_column += widths[index];
-                index += 1;
-                continue;
-            }
+            excess == 0
         } else if source.cell_width > viewer_width {
             let mut shortfall = source.cell_width - viewer_width;
-            for width in &mut widths[range.clone()] {
+            for width in &mut fitted {
                 if shortfall == 0 {
                     break;
                 }
@@ -230,21 +227,20 @@ fn authoritative_starts(
                     shortfall -= addition;
                 }
             }
-            if shortfall != 0 {
-                widths[range.clone()].copy_from_slice(&fallback);
-                projected_column += widths[index];
-                index += 1;
-                continue;
-            }
+            shortfall == 0
+        } else {
+            true
+        };
+        if !fits {
+            projected_column += widths[index];
+            index += 1;
+            continue;
         }
 
+        widths[range].copy_from_slice(&fitted);
         starts[index] = Some(source.column);
         projected_column = source.column.saturating_add(source.cell_width);
         index += source.scalar_count;
     }
     starts
-}
-
-fn to_i64(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
 }

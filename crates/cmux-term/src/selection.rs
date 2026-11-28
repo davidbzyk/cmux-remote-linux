@@ -349,3 +349,9 @@ impl Selection {
         Some((selection, active))
     }
 }
+
+/// Converts a row or column index to the `i64` the selection model uses. Values past
+/// `i64::MAX` saturate.
+pub(crate) fn to_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}

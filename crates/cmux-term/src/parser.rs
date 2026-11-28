@@ -114,7 +114,8 @@ pub fn parse_limited(row: &str, base: AnsiAttr, max_cells: usize) -> Vec<AnsiCel
             args.clear();
             for c in scalars.by_ref() {
                 if ('\u{40}'..='\u{7E}').contains(&c) {
-                    match (c == 'z').then(|| span_geometry(&args)).flatten() {
+                    let geometry = if c == 'z' { span_geometry(&args) } else { None };
+                    match geometry {
                         Some(geometry) => {
                             pending = Some(Pending {
                                 start: output.len(),
