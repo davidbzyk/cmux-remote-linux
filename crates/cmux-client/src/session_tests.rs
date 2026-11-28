@@ -141,7 +141,7 @@ fn credentials() -> AuthCredentials {
 
 /// Answers each request the way a small relay would; `host.capabilities` is never answered,
 /// so the liveness probe times out.
-async fn play_relay(connection: Arc<FakeConnection>) {
+pub(crate) async fn play_relay(connection: Arc<FakeConnection>) {
     let mut sends = connection.sends();
     while let Some(text) = sends.recv().await {
         let Ok(request) = serde_json::from_str::<Value>(&text) else {
@@ -162,7 +162,7 @@ async fn play_relay(connection: Arc<FakeConnection>) {
     }
 }
 
-fn methods(connection: &FakeConnection) -> Vec<String> {
+pub(crate) fn methods(connection: &FakeConnection) -> Vec<String> {
     connection
         .sent()
         .iter()

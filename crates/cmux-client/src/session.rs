@@ -540,4 +540,4 @@ async fn liveness_loop(ws: WsClient, rpc: Weak<RpcClient>, interval: Duration, t
 
 #[cfg(test)]
 #[path = "session_tests.rs"]
-mod tests;
+pub(crate) mod tests;
