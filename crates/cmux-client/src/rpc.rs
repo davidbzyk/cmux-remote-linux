@@ -73,6 +73,20 @@ impl RpcCallError {
             _ => None,
         }
     }
+
+    /// A fixed name for the kind of failure, for logs: never a message, id or payload text.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            RpcCallError::Rpc { .. } => "rpc error",
+            RpcCallError::MissingResult { .. } => "missing result",
+            RpcCallError::Encoding => "encoding",
+            RpcCallError::Timeout => "timeout",
+            RpcCallError::Closed => "closed",
+            RpcCallError::Cancelled => "cancelled",
+            RpcCallError::MalformedResponse { .. } => "malformed response",
+            RpcCallError::Decode(_) => "unexpected result",
+        }
+    }
 }
 
 /// Anything that answers RPC calls: the live client, the offline stub, the demo and the
@@ -439,6 +453,19 @@ pub(crate) mod tests {
             rpc.pending_count(),
             0,
             "the late response finds nothing to answer"
+        );
+    }
+
+    #[test]
+    fn error_kinds_carry_no_message_text() {
+        assert_eq!(
+            RpcCallError::rpc("not_found", "no /secret").kind(),
+            "rpc error"
+        );
+        assert_eq!(RpcCallError::Timeout.kind(), "timeout");
+        assert_eq!(
+            RpcCallError::Decode("secret".into()).kind(),
+            "unexpected result"
         );
     }
 

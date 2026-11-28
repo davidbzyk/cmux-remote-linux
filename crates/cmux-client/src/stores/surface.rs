@@ -87,8 +87,9 @@ impl TerminalScreen {
     }
 }
 
-/// The input bar's status line: Swift's `TerminalInputStatus`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// The input bar's status line: Swift's `TerminalInputStatus`. `Debug` prints the length of
+/// a status text, never the text, since it can quote what was typed.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub enum InputStatus {
     /// Nothing sent yet.
     #[default]
@@ -99,6 +100,17 @@ pub enum InputStatus {
     Sent(String),
     /// The last send failed.
     Failed(String),
+}
+
+impl fmt::Debug for InputStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InputStatus::Idle => f.write_str("Idle"),
+            InputStatus::Sending => f.write_str("Sending"),
+            InputStatus::Sent(text) => write!(f, "Sent(<{} bytes>)", text.len()),
+            InputStatus::Failed(text) => write!(f, "Failed(<{} bytes>)", text.len()),
+        }
+    }
 }
 
 impl InputStatus {
@@ -477,7 +489,8 @@ impl SurfaceStore {
     }
 
     /// Reads the surface's text and replaces the screen with it, unless the selection
-    /// moved while the read was in flight. Errors are ignored.
+    /// moved while the read was in flight. A failed read leaves the screen as it is, as in
+    /// Swift; Linux also logs the error kind.
     async fn request_full(&self, surface_id: &str) {
         let request = self.read(|state| {
             let workspace_id = state.subscribed_workspace_id.clone()?;
@@ -497,7 +510,13 @@ impl SurfaceStore {
             decode_read_text(&unwrap_result(response)?)
         }
         .await;
-        let Ok(text) = text else { return };
+        let text = match text {
+            Ok(text) => text,
+            Err(error) => {
+                log::info!("surface.read_text resync failed: {}", error.kind());
+                return;
+            }
+        };
         let mut internal = lock(&self.inner.internal);
         let state = &internal.state;
         if state.subscribed.as_deref() != Some(surface_id)

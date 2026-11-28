@@ -1241,3 +1241,19 @@ fn evicting_an_old_duplicate_keeps_the_newer_copy_read_and_seen() {
         "the kept id raises no second banner"
     );
 }
+
+#[test]
+fn debug_output_never_contains_the_typed_text() {
+    let sent = InputStatus::Sent("Sent ls -la /secret".into());
+    let failed = InputStatus::Failed("relay said: no /secret".into());
+    assert_eq!(format!("{sent:?}"), "Sent(<19 bytes>)");
+    assert_eq!(format!("{failed:?}"), "Failed(<22 bytes>)");
+    assert_eq!(format!("{:?}", InputStatus::Sending), "Sending");
+    let mut state = SurfaceStore::new(
+        Arc::new(crate::dispatch::OfflineRpcDispatch::new()),
+        ChangeNotifier::none(),
+    )
+    .snapshot();
+    state.input_status = sent;
+    assert!(!format!("{state:?}").contains("secret"));
+}

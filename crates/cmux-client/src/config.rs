@@ -34,10 +34,20 @@ impl Default for AppConfig {
     }
 }
 
-/// Saving the settings failed.
+/// Reading or saving the settings failed. The texts name the problem, for a banner.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("could not save the settings: {0}")]
-pub struct ConfigError(pub String);
+pub enum ConfigError {
+    /// The file exists but could not be read.
+    #[error("could not read the settings file: {0}")]
+    Read(String),
+    /// The file is not valid settings TOML. Defaults are used, and the next save moves the
+    /// file to `config.toml.bad` instead of overwriting it.
+    #[error("the settings file is not valid (defaults are in use): {0}")]
+    Parse(String),
+    /// Writing failed.
+    #[error("could not save the settings: {0}")]
+    Save(String),
+}
 
 impl AppConfig {
     /// `$XDG_CONFIG_HOME/cmux-remote/config.toml`, or `~/.config/cmux-remote/config.toml`.
@@ -49,28 +59,42 @@ impl AppConfig {
         Some(base.join("cmux-remote").join("config.toml"))
     }
 
-    /// Reads the settings. A missing or unreadable file gives the defaults, as a fresh
-    /// `UserDefaults` does.
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default()
+    /// Reads the settings. A missing file gives the defaults, as a fresh `UserDefaults` does.
+    ///
+    /// # Errors
+    ///
+    /// A file that exists but cannot be read or parsed is an error, so the UI can say so
+    /// while it runs on [`AppConfig::default`]; the file is left as it is.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                toml::from_str(&text).map_err(|e| ConfigError::Parse(e.message().to_owned()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(ConfigError::Read(e.kind().to_string())),
+        }
     }
 
-    /// Writes the settings, replacing the file in one step.
+    /// Writes the settings, replacing the file in one step. An existing file that cannot be
+    /// loaded is first renamed to `config.toml.bad`, so a save never destroys settings the
+    /// user may want to fix by hand.
     ///
     /// # Errors
     ///
     /// Fails when the directory or file cannot be written.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let text = toml::to_string(self).map_err(|e| ConfigError(e.to_string()))?;
+        let failed = |e: std::io::Error| ConfigError::Save(e.kind().to_string());
+        let text = toml::to_string(self).map_err(|e| ConfigError::Save(e.to_string()))?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| ConfigError(e.kind().to_string()))?;
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        if path.exists() && Self::load(path).is_err() {
+            std::fs::rename(path, path.with_extension("toml.bad")).map_err(failed)?;
+            log::warn!("settings: moved an unreadable config.toml aside to config.toml.bad");
         }
         let temporary = path.with_extension("toml.tmp");
-        std::fs::write(&temporary, text).map_err(|e| ConfigError(e.kind().to_string()))?;
-        std::fs::rename(&temporary, path).map_err(|e| ConfigError(e.kind().to_string()))
+        std::fs::write(&temporary, text).map_err(failed)?;
+        std::fs::rename(&temporary, path).map_err(failed)
     }
 }
 
@@ -203,11 +227,16 @@ mod tests {
         assert!(resolve(&demo_saved, &[("CMUX_REAL_RELAY", "1")], &[]).demo);
     }
 
-    #[test]
-    fn settings_round_trip_and_bad_files_give_defaults() {
+    fn temp_config() -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("cmux-config-{}", uuid::Uuid::new_v4()));
         let path = dir.join("nested").join("config.toml");
-        assert_eq!(AppConfig::load(&path), AppConfig::default());
+        (dir, path)
+    }
+
+    #[test]
+    fn a_missing_file_gives_the_defaults_and_settings_round_trip() {
+        let (dir, path) = temp_config();
+        assert_eq!(AppConfig::load(&path), Ok(AppConfig::default()));
 
         let config = AppConfig {
             host: "my-mac.example.ts.net".into(),
@@ -216,12 +245,50 @@ mod tests {
             local_notifications_enabled: false,
         };
         config.save(&path).unwrap();
-        assert_eq!(AppConfig::load(&path), config);
+        assert_eq!(AppConfig::load(&path), Ok(config));
 
-        std::fs::write(&path, "port = \"not a number\"").unwrap();
-        assert_eq!(AppConfig::load(&path), AppConfig::default());
         std::fs::write(&path, "host = \"my-mac\"").unwrap();
-        assert_eq!(AppConfig::load(&path), saved("my-mac", 0));
+        assert_eq!(AppConfig::load(&path), Ok(saved("my-mac", 0)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_file_is_an_error_and_is_moved_aside_before_the_next_save() {
+        let (dir, path) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bad_text = "port = \"not a number\"";
+        std::fs::write(&path, bad_text).unwrap();
+
+        let error = AppConfig::load(&path).unwrap_err();
+        assert!(matches!(error, ConfigError::Parse(_)), "{error:?}");
+        assert!(error.to_string().contains("not valid"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            bad_text,
+            "load never writes"
+        );
+
+        AppConfig::default().save(&path).unwrap();
+        let bad = path.with_extension("toml.bad");
+        assert_eq!(
+            std::fs::read_to_string(&bad).unwrap(),
+            bad_text,
+            "kept for the user"
+        );
+        assert_eq!(AppConfig::load(&path), Ok(AppConfig::default()));
+
+        // A good file is simply replaced, and an older `.bad` copy is left alone.
+        saved("my-mac", 4400).save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), bad_text);
+        assert_eq!(AppConfig::load(&path), Ok(saved("my-mac", 4400)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_file_is_a_read_error() {
+        let (dir, path) = temp_config();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(matches!(AppConfig::load(&path), Err(ConfigError::Read(_))));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
