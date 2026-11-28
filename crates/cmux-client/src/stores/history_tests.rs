@@ -307,13 +307,15 @@ async fn resubscribing_forgets_the_relay_support() {
     assert_eq!(store.history_support(), HistorySupport::Unknown);
 }
 
-/// A disconnect forgets the support too.
+/// A read still out at a disconnect returns, but its answer about the old socket's relay is
+/// not recorded, because the generation it started in has ended.
 #[tokio::test]
-async fn a_reset_forgets_the_relay_support() {
+async fn a_read_still_out_at_a_reset_records_no_support() {
     let rpc = supporting_relay(&["a"]);
     let store = store_with(&rpc);
-    store.read_history("W", "S").await.unwrap();
+    let read = store.read_history("W", "S");
     store.reset();
+    assert_eq!(read.await.map(|h| h.rows), Ok(vec!["a".to_owned()]));
     assert_eq!(store.history_support(), HistorySupport::Unknown);
 }
 
