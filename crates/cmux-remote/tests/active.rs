@@ -1190,3 +1190,30 @@ fn back_returns_to_the_workspaces() {
     tap(&mut harness, "WorkspaceBackButton");
     assert!(!has_id(&harness, "TerminalAccessoryPanel"));
 }
+
+/// Linux: a background task panicked. ACTIVE shows the banner too, under the header row,
+/// and the terminal starts below it.
+#[test]
+fn the_internal_error_banner_shows_on_active() {
+    let message = "internal error: a surface subscribe stopped unexpectedly. Restart cmux-remote.";
+    for size in [COMPACT, REGULAR] {
+        let mut harness = open_queued("agent-lab", size);
+        assert!(!has_id(&harness, "InternalErrorBanner"));
+        let terminal_top = rect(&harness, "TerminalViewport").top();
+        harness.state_mut().vm.internal_error = Some(message.to_owned());
+        settle(&mut harness);
+        let banner = by_id(&harness, "InternalErrorBanner");
+        // AccessKit carries a label's text as its value.
+        assert_eq!(banner.accesskit_node().value().as_deref(), Some(message));
+        let banner = rect(&harness, "InternalErrorBanner");
+        let terminal = rect(&harness, "TerminalViewport");
+        assert!(
+            terminal.top() > terminal_top,
+            "the header grew for the banner"
+        );
+        assert!(
+            banner.bottom() <= terminal.top(),
+            "{banner:?} over {terminal:?}"
+        );
+    }
+}

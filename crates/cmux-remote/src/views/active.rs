@@ -221,14 +221,45 @@ fn error_galleys(ui: &Ui, message: &str, width: f32) -> (Arc<Galley>, Arc<Galley
 /// The header's height, its top padding included (what `readHeight` measures).
 fn header_height(ui: &Ui, vm: &ViewModel, width: f32) -> f32 {
     let mut height = HEADER_TOP + ARTIFACT_SIDE;
+    let error_height = |error: &str| {
+        let (marker, text) = error_galleys(ui, error, width - 2.0 * HEADER_SIDE);
+        HEADER_STACK_SPACING + marker.size().y.max(text.size().y)
+    };
     if shows_chips(vm) {
         height += HEADER_STACK_SPACING + CHIP_HEIGHT;
         if let Some(error) = &vm.active.view.surface_action_error {
-            let (marker, text) = error_galleys(ui, error, width - 2.0 * HEADER_SIDE);
-            height += HEADER_STACK_SPACING + marker.size().y.max(text.size().y);
+            height += error_height(error);
         }
     }
+    if let Some(error) = &vm.internal_error {
+        height += error_height(error);
+    }
     height
+}
+
+/// One red error line in the header, from `left` to `right` at `top`, with an iOS-style
+/// identifier and the message as its label. Returns its bottom.
+fn error_line(
+    ui: &mut Ui,
+    message: &str,
+    (left, right): (f32, f32),
+    top: f32,
+    identifier: &'static str,
+) -> f32 {
+    let (marker, text) = error_galleys(ui, message, right - left);
+    let height = marker.size().y.max(text.size().y);
+    let rect = Rect::from_min_max(pos2(left, top), pos2(right, top + height));
+    let marker_width = marker.size().x;
+    ui.painter().galley(rect.min, marker, theme::ACCENT_RED);
+    ui.painter().galley(
+        rect.min + vec2(marker_width + 6.0, 0.0),
+        text,
+        theme::ACCENT_RED,
+    );
+    let response = ui.interact(rect, Id::unique(identifier), Sense::hover());
+    widgets::accessibility_identifier(&response, identifier);
+    widgets::describe(&response, Role::Label, message, true);
+    rect.bottom()
 }
 
 /// `terminalHeader`.
@@ -282,15 +313,39 @@ fn header(
     }
     artifact_placeholder(ui, artifact);
 
-    let Some((workspace_id, _)) = current_workspace(vm) else {
-        return event;
-    };
-    let workspace_id = workspace_id.to_owned();
-    let chips_top = row_top + ARTIFACT_SIDE + HEADER_STACK_SPACING;
-    let chips = Rect::from_min_max(pos2(left, chips_top), pos2(right, chips_top + CHIP_HEIGHT));
-    match chip_row(ui, vm, &workspace_id, chips) {
+    let mut bottom = row_top + ARTIFACT_SIDE;
+    if let Some((workspace_id, _)) = current_workspace(vm) {
+        let workspace_id = workspace_id.to_owned();
+        let chips_top = bottom + HEADER_STACK_SPACING;
+        let chips = Rect::from_min_max(pos2(left, chips_top), pos2(right, chips_top + CHIP_HEIGHT));
+        bottom = surface_rows(ui, vm, state, &workspace_id, chips, actions);
+    }
+    // Linux: a background task panicked.
+    if let Some(error) = vm.internal_error.clone() {
+        error_line(
+            ui,
+            &error,
+            (left, right),
+            bottom + HEADER_STACK_SPACING,
+            "InternalErrorBanner",
+        );
+    }
+    event
+}
+
+/// The chip row in `chips`, and the surface error under it. Returns the bottom of the last
+/// one drawn.
+fn surface_rows(
+    ui: &mut Ui,
+    vm: &mut ViewModel,
+    state: &mut ActiveUi,
+    workspace_id: &str,
+    chips: Rect,
+    actions: &mut Vec<UiAction>,
+) -> f32 {
+    match chip_row(ui, vm, workspace_id, chips) {
         Some(ChipEvent::Select(surface_id)) => {
-            let follow_ups = vm.active.select_surface(&workspace_id, &surface_id);
+            let follow_ups = vm.active.select_surface(workspace_id, &surface_id);
             actions.extend(follow_ups);
         }
         Some(ChipEvent::Close(surface)) => {
@@ -300,29 +355,22 @@ fn header(
             });
         }
         Some(ChipEvent::New) => {
-            let follow_ups = vm.active.create_surface(&workspace_id);
+            let follow_ups = vm.active.create_surface(workspace_id);
             actions.extend(follow_ups);
         }
         None => {}
     }
 
-    if let Some(error) = &vm.active.view.surface_action_error {
-        let (marker, text) = error_galleys(ui, error, right - left);
-        let top = chips.bottom() + HEADER_STACK_SPACING;
-        let height = marker.size().y.max(text.size().y);
-        let rect = Rect::from_min_max(pos2(left, top), pos2(right, top + height));
-        let marker_width = marker.size().x;
-        ui.painter().galley(rect.min, marker, theme::ACCENT_RED);
-        ui.painter().galley(
-            rect.min + vec2(marker_width + 6.0, 0.0),
-            text,
-            theme::ACCENT_RED,
-        );
-        let response = ui.interact(rect, Id::unique("SurfaceActionError"), Sense::hover());
-        widgets::accessibility_identifier(&response, "SurfaceActionError");
-        widgets::describe(&response, Role::Label, error, true);
+    match vm.active.view.surface_action_error.clone() {
+        Some(error) => error_line(
+            ui,
+            &error,
+            (chips.left(), chips.right()),
+            chips.bottom() + HEADER_STACK_SPACING,
+            "SurfaceActionError",
+        ),
+        None => chips.bottom(),
     }
-    event
 }
 
 /// What was clicked in the workspace pill.
