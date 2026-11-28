@@ -21,6 +21,27 @@ pub const NO_ACTIVE_SURFACE: &str = "Select a workspace surface before sending i
 /// The error a close of the only surface gets.
 pub const LAST_SURFACE: &str = "Cannot close the last surface.";
 
+/// How the command deck is laid out (`WorkspaceAccessoryLayout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceAccessoryLayout {
+    /// The composer, the controls, the feedback, and two rows of keys, stacked.
+    Stacked,
+    /// One row with the composer and the controls, and one row with all fourteen keys.
+    PadLandscape,
+}
+
+impl WorkspaceAccessoryLayout {
+    /// The deck for a `width` by `height` container. Only an iPad (here, the regular size
+    /// class) at least 700 pt wide and wider than tall gets the landscape deck.
+    pub fn resolve(width: f32, height: f32, is_pad: bool) -> Self {
+        if is_pad && width >= 700.0 && width > height {
+            Self::PadLandscape
+        } else {
+            Self::Stacked
+        }
+    }
+}
+
 /// The Mac's battery (`HostBatteryState`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostBatteryState {
@@ -968,6 +989,34 @@ mod tests {
         active.appear(ws);
         active.surface.begin_subscribe("WS-A", "A1");
         active
+    }
+
+    // MARK: accessory layout
+
+    #[test]
+    fn the_compact_deck_is_only_for_a_landscape_ipad() {
+        // CommandComposerTests.testWorkspaceAccessoryLayoutUsesCompactDeckOnlyOnLandscapeIPad.
+        use WorkspaceAccessoryLayout::{PadLandscape, Stacked};
+        assert_eq!(
+            WorkspaceAccessoryLayout::resolve(1194.0, 834.0, true),
+            PadLandscape
+        );
+        assert_eq!(
+            WorkspaceAccessoryLayout::resolve(834.0, 1194.0, true),
+            Stacked
+        );
+        assert_eq!(
+            WorkspaceAccessoryLayout::resolve(852.0, 393.0, false),
+            Stacked
+        );
+        assert_eq!(
+            WorkspaceAccessoryLayout::resolve(699.0, 600.0, true),
+            Stacked
+        );
+        assert_eq!(
+            WorkspaceAccessoryLayout::resolve(700.0, 699.0, true),
+            PadLandscape
+        );
     }
 
     // MARK: battery
