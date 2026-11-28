@@ -2,10 +2,11 @@
 //!
 //! Demo mode fills the app with fixed workspaces, terminal screens and notifications so it
 //! can be used with no Mac. Only the workspace, surface, battery, screen and notification
-//! parts are ported here, with Swift's `host.capabilities` answer; the file-feature fixtures
-//! arrive with M6, and until then their methods get the same benign `ok` every other unknown
-//! method gets. Linux addition: the demo lists the relay fork's `terminal.history.v1` and
-//! answers `surface.read_history` with [`history`].
+//! parts are ported here; the file-feature fixtures arrive with M6, and until then their
+//! methods get the same benign `ok` every other unknown method gets. Linux addition:
+//! `host.capabilities` lists only the relay fork's `terminal.history.v1` (Swift's upload and
+//! artifact capabilities wait for M6's fixtures), and `surface.read_history` answers with
+//! [`history`].
 
 mod screens;
 
@@ -13,9 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use cmux_proto::history::TerminalHistoryResult;
 use cmux_proto::inbox::workspace_thread_id;
-use cmux_proto::remote::{
-    CAPABILITY_CHUNK_UPLOAD_V2, CAPABILITY_TERMINAL_ARTIFACTS_V1, CAPABILITY_TERMINAL_HISTORY_V1,
-};
+use cmux_proto::remote::CAPABILITY_TERMINAL_HISTORY_V1;
 use cmux_proto::{CursorPos, NotificationRecord, RpcError, RpcResponse, ScreenFull};
 use serde_json::{Value, json};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
@@ -523,12 +522,9 @@ impl DemoRpcDispatch {
                 }
                 ok(json!({}))
             }
-            // Swift's `fileFeatureResponse(.hostCapabilities)`, plus the relay fork's history.
-            "host.capabilities" => ok(json!({"capabilities": [
-                CAPABILITY_CHUNK_UPLOAD_V2,
-                CAPABILITY_TERMINAL_ARTIFACTS_V1,
-                CAPABILITY_TERMINAL_HISTORY_V1,
-            ]})),
+            // Only history until M6 ports Swift's file fixtures, which
+            // `fileFeatureResponse(.hostCapabilities)` also lists.
+            "host.capabilities" => ok(json!({"capabilities": [CAPABILITY_TERMINAL_HISTORY_V1]})),
             "surface.read_history" => match param(params, "surface_id").and_then(history) {
                 Some(result) => serde_json::to_value(result)
                     .map_or_else(|_| failure("internal_error", "encoding"), ok),

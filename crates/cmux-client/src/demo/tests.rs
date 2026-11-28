@@ -212,10 +212,11 @@ async fn demo_mutations_follow_swift() {
     assert_eq!(unknown_text.result, Some(json!({"text": ""})));
 }
 
-/// Swift's demo lists the upload and artifact capabilities; the Linux demo adds the relay
-/// fork's `terminal.history.v1`, so demo mode shows the history view.
+/// The Linux demo lists only the relay fork's `terminal.history.v1`, so demo mode shows the
+/// history view. Swift's demo also lists the upload and artifact capabilities; those wait for
+/// the file fixtures (M6), since listing them now would send demo paths to empty replies.
 #[tokio::test]
-async fn demo_capabilities_follow_swift_and_add_history() {
+async fn demo_capabilities_list_only_history() {
     let rpc = DemoRpcDispatch::new();
     let result = rpc
         .call("host.capabilities", json!({}))
@@ -223,10 +224,7 @@ async fn demo_capabilities_follow_swift_and_add_history() {
         .unwrap()
         .result
         .unwrap();
-    assert_eq!(
-        result,
-        json!({"capabilities": ["file.upload.v2", "terminal.artifact.v1", "terminal.history.v1"]})
-    );
+    assert_eq!(result, json!({"capabilities": ["terminal.history.v1"]}));
 }
 
 /// A demo surface's history is its scrollback, then its screen, read through the store.
