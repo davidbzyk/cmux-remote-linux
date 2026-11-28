@@ -211,3 +211,43 @@ async fn demo_mutations_follow_swift() {
         .unwrap();
     assert_eq!(unknown_text.result, Some(json!({"text": ""})));
 }
+
+/// Swift's demo lists the upload and artifact capabilities; the Linux demo adds the relay
+/// fork's `terminal.history.v1`, so demo mode shows the history view.
+#[tokio::test]
+async fn demo_capabilities_follow_swift_and_add_history() {
+    let rpc = DemoRpcDispatch::new();
+    let result = rpc
+        .call("host.capabilities", json!({}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"capabilities": ["file.upload.v2", "terminal.artifact.v1", "terminal.history.v1"]})
+    );
+}
+
+/// A demo surface's history is its scrollback, then its screen, read through the store.
+#[tokio::test]
+async fn demo_history_is_scrollback_then_the_screen() {
+    let store = SurfaceStore::new(Arc::new(DemoRpcDispatch::new()), ChangeNotifier::none());
+    let history = store.read_history("WS-DEMO-1", "SF-DEMO-1A").await.unwrap();
+    let screen = screen_full("SF-DEMO-1A").unwrap();
+    let scrollback = history.rows.len() - screen.rows.len();
+    assert!(scrollback > 0);
+    assert_eq!(history.rows[scrollback..], screen.rows[..]);
+    assert_eq!(
+        history.scrollback_rows,
+        Some(i64::try_from(scrollback).unwrap())
+    );
+    assert_eq!(history.cols, screen.cols);
+    assert!(!history.truncated);
+
+    let missing = store.read_history("WS-DEMO-1", "SF-NOPE").await;
+    assert_eq!(
+        missing,
+        Err(crate::stores::HistoryError::Failed("not_found".to_owned()))
+    );
+}

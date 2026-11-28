@@ -450,7 +450,7 @@ fn required_params(method: &str) -> Option<&'static [&'static str]> {
         "surface.subscribe" | "surface.unsubscribe" | "surface.read_text" | "surface.focus" => {
             &["surface_id"]
         }
-        "surface.close" => &["workspace_id", "surface_id"],
+        "surface.close" | "surface.read_history" => &["workspace_id", "surface_id"],
         "surface.send_text" => &["surface_id", "text"],
         "surface.send_key" => &["surface_id", "key"],
         "notification.create" => &["title"],
@@ -638,6 +638,28 @@ mod tests {
         )
         .await;
         assert_eq!(fine["ok"], json!(true));
+    }
+
+    /// The relay fork's `surface.read_history` needs both ids, as its request decoder does.
+    #[tokio::test]
+    async fn the_history_read_needs_both_ids() {
+        let relay = FakeRelay::new();
+        let reply = |params: Value| {
+            let relay = relay.clone();
+            async move {
+                let text = relay.inner.reply("7", "surface.read_history", params).await;
+                serde_json::from_str::<Value>(&text).unwrap()
+            }
+        };
+        let missing = reply(json!({"surface_id": "SF-DEMO-1A"})).await;
+        assert_eq!(missing["error"]["code"], json!("invalid_params"));
+        let fine = reply(json!({"workspace_id": "WS-DEMO-1", "surface_id": "SF-DEMO-1A"})).await;
+        assert_eq!(fine["ok"], json!(true));
+        assert!(
+            fine["result"]["rows"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

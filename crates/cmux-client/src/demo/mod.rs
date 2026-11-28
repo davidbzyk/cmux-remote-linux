@@ -2,15 +2,21 @@
 //!
 //! Demo mode fills the app with fixed workspaces, terminal screens and notifications so it
 //! can be used with no Mac. Only the workspace, surface, battery, screen and notification
-//! parts are ported here; the file-feature fixtures arrive with M6, and until then their
-//! methods get the same benign `ok` every other unknown method gets.
+//! parts are ported here, with Swift's `host.capabilities` answer; the file-feature fixtures
+//! arrive with M6, and until then their methods get the same benign `ok` every other unknown
+//! method gets. Linux addition: the demo lists the relay fork's `terminal.history.v1` and
+//! answers `surface.read_history` with [`history`].
 
 mod screens;
 
 use std::sync::{Arc, Mutex};
 
+use cmux_proto::history::TerminalHistoryResult;
 use cmux_proto::inbox::workspace_thread_id;
-use cmux_proto::{CursorPos, NotificationRecord, RpcResponse, ScreenFull};
+use cmux_proto::remote::{
+    CAPABILITY_CHUNK_UPLOAD_V2, CAPABILITY_TERMINAL_ARTIFACTS_V1, CAPABILITY_TERMINAL_HISTORY_V1,
+};
+use cmux_proto::{CursorPos, NotificationRecord, RpcError, RpcResponse, ScreenFull};
 use serde_json::{Value, json};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
@@ -153,6 +159,26 @@ pub fn screen_full(surface_id: &str) -> Option<ScreenFull> {
         cols,
         rows_count,
         cursor: CursorPos::new(0, rows_count - 1),
+    })
+}
+
+/// How many scrollback rows a demo surface's history has above its screen.
+const DEMO_SCROLLBACK_ROWS: usize = 40;
+
+/// A demo surface's `surface.read_history` result: numbered scrollback rows, then its screen,
+/// as wide as its `screen.full`. Linux addition for the history view.
+pub fn history(surface_id: &str) -> Option<TerminalHistoryResult> {
+    let screen = screen_full(surface_id)?;
+    let mut rows: Vec<String> = (1..=DEMO_SCROLLBACK_ROWS)
+        .map(|n| format!("\u{1b}[90m{n:>3}\u{1b}[0m  earlier output"))
+        .collect();
+    rows.extend(screen.rows);
+    Some(TerminalHistoryResult {
+        surface_id: surface_id.to_owned(),
+        rows,
+        cols: screen.cols,
+        scrollback_rows: Some(i64::try_from(DEMO_SCROLLBACK_ROWS).unwrap_or(i64::MAX)),
+        truncated: false,
     })
 }
 
@@ -365,6 +391,19 @@ fn ok(result: Value) -> RpcResponse {
     }
 }
 
+fn failure(code: &str, message: &str) -> RpcResponse {
+    RpcResponse {
+        id: "demo".into(),
+        ok: Some(false),
+        result: None,
+        error: Some(RpcError {
+            code: code.into(),
+            message: message.into(),
+            data: None,
+        }),
+    }
+}
+
 fn param<'v>(params: &'v Value, key: &str) -> Option<&'v str> {
     params.get(key).and_then(Value::as_str)
 }
@@ -484,6 +523,17 @@ impl DemoRpcDispatch {
                 }
                 ok(json!({}))
             }
+            // Swift's `fileFeatureResponse(.hostCapabilities)`, plus the relay fork's history.
+            "host.capabilities" => ok(json!({"capabilities": [
+                CAPABILITY_CHUNK_UPLOAD_V2,
+                CAPABILITY_TERMINAL_ARTIFACTS_V1,
+                CAPABILITY_TERMINAL_HISTORY_V1,
+            ]})),
+            "surface.read_history" => match param(params, "surface_id").and_then(history) {
+                Some(result) => serde_json::to_value(result)
+                    .map_or_else(|_| failure("internal_error", "encoding"), ok),
+                None => failure("not_found", "Surface not found"),
+            },
             "host.battery" => ok(json!({
                 "available": true,
                 "percent": 88,
