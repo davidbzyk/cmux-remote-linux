@@ -18,6 +18,11 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A random UUID in Swift's `uuidString` form: upper case.
+pub(crate) fn random_uuid_upper() -> String {
+    uuid::Uuid::new_v4().to_string().to_uppercase()
+}
+
 /// Called after every store mutation, so the UI can schedule a repaint.
 #[derive(Clone)]
 pub struct ChangeNotifier(Option<Arc<dyn Fn() + Send + Sync>>);
@@ -44,14 +49,6 @@ impl ChangeNotifier {
 impl Default for ChangeNotifier {
     fn default() -> Self {
         Self::none()
-    }
-}
-
-impl std::fmt::Debug for CancelToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CancelToken")
-            .field("cancelled", &self.is_cancelled())
-            .finish()
     }
 }
 
@@ -103,6 +100,14 @@ impl CancelToken {
             }
             notified.await;
         }
+    }
+}
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
     }
 }
 

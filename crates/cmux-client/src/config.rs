@@ -152,11 +152,12 @@ impl AppOptions {
             .and_then(|value| value.parse::<i64>().ok())
             .and_then(|value| u16::try_from(value).ok())
             .filter(|port| *port > 0);
-        let port = env_port.unwrap_or(if config.port == 0 {
+        let saved_port = if config.port == 0 {
             DEFAULT_PORT
         } else {
             config.port
-        });
+        };
+        let port = env_port.unwrap_or(saved_port);
         let real_relay = env_is_one("CMUX_REAL_RELAY") || has_arg("--cmux-real-relay");
         let fake_relay =
             !real_relay && (env_is_one("CMUX_FAKE_RELAY") || has_arg("--cmux-fake-relay"));

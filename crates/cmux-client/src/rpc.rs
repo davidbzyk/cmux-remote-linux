@@ -12,7 +12,7 @@ use cmux_proto::{PushFrame, RemoteCall, RpcRequest, RpcResponse, WireDecode};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::util::{BoxFuture, lock};
+use crate::util::{BoxFuture, lock, random_uuid_upper};
 
 /// The default deadline for one call.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -147,14 +147,11 @@ pub trait RpcTransport: Send + Sync {
     /// Sends one text frame, or queues it until the socket is open.
     fn send(&self, text: String) -> BoxFuture<'_, ()>;
     /// Sends a request, tagged with its id so it can be withdrawn while still queued.
-    fn send_request<'a>(&'a self, id: &'a str, text: String) -> BoxFuture<'a, ()> {
-        let _ = id;
+    fn send_request<'a>(&'a self, _id: &'a str, text: String) -> BoxFuture<'a, ()> {
         self.send(text)
     }
     /// Drops a request that has not gone out yet. Called whenever a call ends.
-    fn withdraw(&self, id: &str) {
-        let _ = id;
-    }
+    fn withdraw(&self, _id: &str) {}
     /// Closes the socket for good.
     fn close(&self) -> BoxFuture<'_, ()>;
 }
@@ -298,7 +295,7 @@ impl RpcClient {
         if self.is_closed() {
             return Err(RpcCallError::Closed);
         }
-        let id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let id = random_uuid_upper();
         let request = RpcRequest::new(id.clone(), method, params);
         let text = serde_json::to_string(&request).map_err(|_| RpcCallError::Encoding)?;
         let (sender, receiver) = oneshot::channel();

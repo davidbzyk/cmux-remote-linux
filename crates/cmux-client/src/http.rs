@@ -193,14 +193,18 @@ async fn send_once(request: HttpRequest, limit: Duration) -> Result<HttpResponse
     parse_response(&raw, true)
 }
 
+/// Whether `value` can sit in a request or header line: no control bytes and no spaces.
+pub(crate) fn is_header_token(value: &str) -> bool {
+    !value.bytes().any(|b| b.is_ascii_control() || b == b' ')
+}
+
 /// Serializes the request head. Refuses control bytes so a hostile value cannot inject a
 /// header line.
 pub(crate) fn encode_request(request: &HttpRequest) -> Result<String, HttpError> {
-    let clean = |value: &str| !value.bytes().any(|b| b.is_ascii_control() || b == b' ');
-    if !clean(&request.host) {
+    if !is_header_token(&request.host) {
         return Err(HttpError::InvalidRequest("host"));
     }
-    if !request.path.starts_with('/') || !clean(&request.path) {
+    if !request.path.starts_with('/') || !is_header_token(&request.path) {
         return Err(HttpError::InvalidRequest("path"));
     }
     let mut head = format!(

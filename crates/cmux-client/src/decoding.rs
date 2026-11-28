@@ -10,6 +10,7 @@
 //! `isCharging` both reach the `isCharging` property. [`swift_key`] ports that renaming, and
 //! every decoder here looks keys up in the renamed map, as Swift does.
 
+use cmux_proto::inbox::workspace_thread_id;
 use cmux_proto::lenient::{append_string_leaves, int_value, string_value};
 use cmux_proto::{CursorPos, NotificationRecord, Screen, Surface, Workspace};
 use serde_json::{Map, Value};
@@ -224,7 +225,7 @@ impl WorkspacePayload {
             .unwrap_or(&self.id)
     }
 
-    fn string_leaves(&self) -> Vec<String> {
+    fn string_leaves(&self) -> Vec<&str> {
         let mut leaves = Vec::new();
         for value in self.raw.values() {
             append_string_leaves(value, &mut leaves);
@@ -232,10 +233,10 @@ impl WorkspacePayload {
         leaves
     }
 
-    fn source_text(&self) -> Vec<String> {
+    fn source_text(&self) -> Vec<&str> {
         SOURCE_KEYS
             .iter()
-            .filter_map(|key| string_value(&self.raw, key).map(str::to_owned))
+            .filter_map(|key| string_value(&self.raw, key))
             .chain(self.string_leaves())
             .collect()
     }
@@ -244,11 +245,12 @@ impl WorkspacePayload {
         let sources = self.source_text();
         NEEDS_INPUT_BODY_KEYS
             .iter()
-            .filter_map(|key| string_value(&self.raw, key).map(str::to_owned))
+            .filter_map(|key| string_value(&self.raw, key))
             .chain(self.string_leaves())
             .find(|value| {
                 contains_needs_input_phrase(&normalized(value)) && has_known_source(value, &sources)
             })
+            .map(str::to_owned)
     }
 
     fn needs_input_source_name(&self) -> &'static str {
@@ -292,7 +294,7 @@ impl WorkspacePayload {
             subtitle: Some(self.display_name().to_owned()),
             body,
             ts,
-            thread_id: format!("workspace-{}", self.id),
+            thread_id: workspace_thread_id(&self.id),
         })
     }
 
@@ -338,7 +340,7 @@ fn contains_needs_input_phrase(normalized: &str) -> bool {
     NEEDS_INPUT_PHRASES.iter().any(|p| normalized.contains(p))
 }
 
-fn has_known_source(value: &str, sources: &[String]) -> bool {
+fn has_known_source(value: &str, sources: &[&str]) -> bool {
     let mut text = String::from(value);
     for source in sources {
         text.push(' ');

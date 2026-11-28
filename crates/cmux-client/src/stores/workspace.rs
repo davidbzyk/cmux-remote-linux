@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use cmux_proto::{NotificationRecord, Surface, Workspace};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::decoding::{
     WorkspacePayload, decode_surface_list, decode_surface_mutation, decode_workspace_list,
@@ -114,6 +114,12 @@ impl WorkspaceStore {
         let result = f(&mut lock(&self.inner.internal).state);
         self.inner.notifier.notify();
         result
+    }
+
+    /// Calls `method` and fails when the response carries an error object.
+    async fn call_ok(&self, method: &str, params: Value) -> Result<(), RpcCallError> {
+        require_ok(self.inner.rpc.call(method, params).await?)?;
+        Ok(())
     }
 
     /// Sets the needs-input callback, Swift's `onWorkspaceAlert`. Without one, refreshes
@@ -226,12 +232,8 @@ impl WorkspaceStore {
     ///
     /// Returns the call's error; the list is not refreshed then.
     pub async fn create(&self, name: &str) -> Result<(), RpcCallError> {
-        require_ok(
-            self.inner
-                .rpc
-                .call("workspace.create", json!({"title": name}))
-                .await?,
-        )?;
+        self.call_ok("workspace.create", json!({"title": name}))
+            .await?;
         self.refresh().await;
         Ok(())
     }
@@ -242,15 +244,11 @@ impl WorkspaceStore {
     ///
     /// Returns the call's error.
     pub async fn rename(&self, workspace_id: &str, title: &str) -> Result<(), RpcCallError> {
-        require_ok(
-            self.inner
-                .rpc
-                .call(
-                    "workspace.rename",
-                    json!({"workspace_id": workspace_id, "title": title}),
-                )
-                .await?,
-        )?;
+        self.call_ok(
+            "workspace.rename",
+            json!({"workspace_id": workspace_id, "title": title}),
+        )
+        .await?;
         self.refresh().await;
         Ok(())
     }
@@ -261,12 +259,8 @@ impl WorkspaceStore {
     ///
     /// Returns the call's error.
     pub async fn close(&self, workspace_id: &str) -> Result<(), RpcCallError> {
-        require_ok(
-            self.inner
-                .rpc
-                .call("workspace.close", json!({"workspace_id": workspace_id}))
-                .await?,
-        )?;
+        self.call_ok("workspace.close", json!({"workspace_id": workspace_id}))
+            .await?;
         self.update(|state| {
             state.surfaces_by_workspace_id.remove(workspace_id);
             if state.selected_id.as_deref() == Some(workspace_id) {
@@ -301,7 +295,7 @@ impl WorkspaceStore {
                 .find(|s| s.id == surface_id)
                 .cloned()
                 .unwrap_or_else(|| Surface {
-                    id: surface_id.clone(),
+                    id: surface_id,
                     title: "terminal".to_owned(),
                     index: i64::try_from(surfaces.len()).unwrap_or(i64::MAX),
                 })
@@ -318,15 +312,11 @@ impl WorkspaceStore {
         workspace_id: &str,
         surface_id: &str,
     ) -> Result<(), RpcCallError> {
-        require_ok(
-            self.inner
-                .rpc
-                .call(
-                    "surface.close",
-                    json!({"workspace_id": workspace_id, "surface_id": surface_id}),
-                )
-                .await?,
-        )?;
+        self.call_ok(
+            "surface.close",
+            json!({"workspace_id": workspace_id, "surface_id": surface_id}),
+        )
+        .await?;
         self.refresh_surfaces(workspace_id).await;
         Ok(())
     }

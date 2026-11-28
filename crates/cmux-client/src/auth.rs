@@ -10,7 +10,7 @@ use crate::credentials::{
     CredentialError, CredentialStore, KEY_BEARER, KEY_DEVICE_ID, KEY_RELAY_HOST,
 };
 use crate::endpoint::is_allowed_relay_host;
-use crate::http::{HttpClient, HttpError, HttpRequest, HttpResponse, Method};
+use crate::http::{HttpClient, HttpError, HttpRequest, HttpResponse, Method, is_header_token};
 use crate::util::BoxFuture;
 
 /// `Retry-After` value used when a 503 carries none, or a non-finite one.
@@ -32,9 +32,9 @@ impl BearerToken {
         format!("Bearer {}", self.0)
     }
 
-    /// Whether the token can sit in a header line: no control bytes and no spaces.
+    /// Whether the token can sit in a header line.
     pub(crate) fn is_header_safe(&self) -> bool {
-        !self.0.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        is_header_token(&self.0)
     }
 }
 
@@ -372,16 +372,13 @@ fn classified_error(response: &HttpResponse) -> AuthError {
     match response.status {
         403 => AuthError::RegistrationDenied,
         503 => {
-            let retry_after = response
+            let seconds = response
                 .header("Retry-After")
                 .and_then(|value| value.parse::<f64>().ok())
-                .map_or_else(
-                    || Duration::from_secs_f64(DEFAULT_RETRY_AFTER_SECS),
-                    bounded_retry_after,
-                );
+                .unwrap_or(DEFAULT_RETRY_AFTER_SECS);
             AuthError::RelayUnavailable {
                 status: 503,
-                retry_after: Some(retry_after),
+                retry_after: Some(bounded_retry_after(seconds)),
             }
         }
         status @ 500..=599 => AuthError::RelayUnavailable {

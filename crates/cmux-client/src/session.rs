@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use cmux_proto::{EventCategory, HelloFrame, PROTOCOL_VERSION, PushFrame, WS_SUBPROTOCOL};
+use cmux_proto::{EventCategory, HelloFrame, PROTOCOL_VERSION, PushFrame, WS_PATH, WS_SUBPROTOCOL};
 use serde_json::json;
 
 use crate::auth::{AuthCredentials, AuthError, CredentialPreparer};
@@ -326,7 +326,7 @@ impl Inner {
         callbacks: Arc<SessionCallbacks>,
     ) {
         let config = &self.config;
-        let url = format!("ws://{}:{}/v1/ws", config.host, config.port);
+        let url = format!("ws://{}:{}{}", config.host, config.port, WS_PATH);
         let headers = vec![
             (
                 "Sec-WebSocket-Protocol".to_owned(),

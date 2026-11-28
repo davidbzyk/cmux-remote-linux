@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use cmux_proto::{NotificationRecord, PushFrame, inbox, tally};
+use cmux_proto::{EventFrame, NotificationRecord, PushFrame, inbox, tally};
 
-use crate::util::{ChangeNotifier, lock};
+use crate::util::{ChangeNotifier, lock, random_uuid_upper};
 
 /// The most records the inbox keeps; older ones are evicted.
 pub const NOTIFICATION_LIMIT: usize = 200;
@@ -30,7 +30,7 @@ impl NotificationDeliveryPolicy {
     }
 
     /// The policy for an event: user input required when the event asks for input.
-    pub fn for_event(event: &cmux_proto::EventFrame) -> Self {
+    pub fn for_event(event: &EventFrame) -> Self {
         if inbox::requires_user_input(event) {
             NotificationDeliveryPolicy::UserInputRequired
         } else {
@@ -200,9 +200,7 @@ impl NotificationStore {
         let PushFrame::Event(event) = frame else {
             return;
         };
-        let record = inbox::record_from_event(event, super::now_unix(), || {
-            uuid::Uuid::new_v4().to_string().to_uppercase()
-        });
+        let record = inbox::record_from_event(event, super::now_unix(), random_uuid_upper);
         if let Some(record) = record {
             self.append(record, NotificationDeliveryPolicy::for_event(event));
         }

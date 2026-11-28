@@ -9,12 +9,13 @@ mod screens;
 
 use std::sync::{Arc, Mutex};
 
+use cmux_proto::inbox::workspace_thread_id;
 use cmux_proto::{CursorPos, NotificationRecord, RpcResponse, ScreenFull};
 use serde_json::{Value, json};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::rpc::{RpcCallError, RpcDispatch};
-use crate::util::{BoxFuture, lock};
+use crate::util::{BoxFuture, lock, random_uuid_upper};
 
 /// One demo terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +178,7 @@ fn notifications_at(now: i64) -> Vec<NotificationRecord> {
             subtitle: Some(subtitle.to_owned()),
             body: body.to_owned(),
             ts: now - age,
-            thread_id: format!("workspace-{workspace}"),
+            thread_id: workspace_thread_id(workspace),
         }
     };
     vec![
@@ -369,12 +370,7 @@ fn param<'v>(params: &'v Value, key: &str) -> Option<&'v str> {
 }
 
 fn short_id() -> String {
-    uuid::Uuid::new_v4()
-        .to_string()
-        .to_uppercase()
-        .chars()
-        .take(8)
-        .collect()
+    random_uuid_upper().chars().take(8).collect()
 }
 
 fn index_value(index: usize) -> Value {

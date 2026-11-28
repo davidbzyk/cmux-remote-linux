@@ -11,6 +11,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use cmux_proto::inbox::workspace_thread_id;
 use cmux_proto::{NotificationRecord, PushFrame};
 use serde_json::json;
 use tokio::runtime::Handle;
@@ -33,7 +34,7 @@ use crate::stores::{
     ConnectionState, HostStatusStore, NewNotificationHandler, NotificationDeliveryPolicy,
     NotificationStore, SurfaceStore, WorkspaceStore,
 };
-use crate::util::{ChangeNotifier, lock};
+use crate::util::{ChangeNotifier, lock, random_uuid_upper};
 use crate::ws::{
     CLOSE_PAIRING_REMOVED, CLOSE_PREFLIGHT_FAILED, CLOSE_REGISTRATION_DENIED, TungsteniteFactory,
     WsConnectionFactory,
@@ -435,10 +436,7 @@ impl AppController {
             )
         };
         let record = NotificationRecord {
-            id: format!(
-                "local-test-{}",
-                uuid::Uuid::new_v4().to_string().to_uppercase()
-            ),
+            id: format!("local-test-{}", random_uuid_upper()),
             workspace_id: workspace_id.clone(),
             surface_id: None,
             title: "cmux test notification".to_owned(),
@@ -447,7 +445,7 @@ impl AppController {
                    in the background."
                 .to_owned(),
             ts: crate::stores::now_unix(),
-            thread_id: format!("workspace-{workspace_id}"),
+            thread_id: workspace_thread_id(&workspace_id),
         };
         let notifications = &self.inner.notifications;
         notifications.set_local_notifications_enabled(enabled);

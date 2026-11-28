@@ -252,6 +252,16 @@ impl SurfaceStore {
         self.read(|state| state.subscribed.as_deref() == Some(surface_id))
     }
 
+    /// The selected workspace and surface, when both are set.
+    fn selection(&self) -> Option<(String, String)> {
+        self.read(|state| {
+            Some((
+                state.subscribed_workspace_id.clone()?,
+                state.subscribed.clone()?,
+            ))
+        })
+    }
+
     /// Sets the selection without calling the relay, as the Swift tests do by assigning
     /// `subscribed` and `subscribedWorkspaceId`.
     #[cfg(test)]
@@ -295,13 +305,7 @@ impl SurfaceStore {
 
     /// Subscribes the current selection again, after a reconnect.
     pub async fn resubscribe(&self) {
-        let selection = self.read(|state| {
-            Some((
-                state.subscribed_workspace_id.clone()?,
-                state.subscribed.clone()?,
-            ))
-        });
-        let Some((workspace_id, surface_id)) = selection else {
+        let Some((workspace_id, surface_id)) = self.selection() else {
             return;
         };
         if !self.request_subscription(&workspace_id, &surface_id).await {
@@ -318,8 +322,12 @@ impl SurfaceStore {
             "fps": 15,
             "lines": DEFAULT_SUBSCRIPTION_LINES,
         });
-        let result =
-            async { require_ok(self.inner.rpc.call("surface.subscribe", params).await?) }.await;
+        let result = self
+            .inner
+            .rpc
+            .call("surface.subscribe", params)
+            .await
+            .and_then(require_ok);
         self.update(|internal| {
             let state = &mut internal.state;
             if state.subscribed.as_deref() != Some(surface_id) {
@@ -345,13 +353,7 @@ impl SurfaceStore {
     /// Pins cmux's pane focus to the surface on screen, so key input lands there and not
     /// wherever the desktop window last focused. Errors are ignored.
     pub async fn focus_current_surface(&self) {
-        let selection = self.read(|state| {
-            Some((
-                state.subscribed_workspace_id.clone()?,
-                state.subscribed.clone()?,
-            ))
-        });
-        let Some((workspace_id, surface_id)) = selection else {
+        let Some((workspace_id, surface_id)) = self.selection() else {
             return;
         };
         let _ = self
@@ -505,11 +507,13 @@ impl SurfaceStore {
             "surface_id": surface_id,
             "lines": lines,
         });
-        let text = async {
-            let response = self.inner.rpc.call("surface.read_text", params).await?;
-            decode_read_text(&unwrap_result(response)?)
-        }
-        .await;
+        let text = self
+            .inner
+            .rpc
+            .call("surface.read_text", params)
+            .await
+            .and_then(unwrap_result)
+            .and_then(|result| decode_read_text(&result));
         let text = match text {
             Ok(text) => text,
             Err(error) => {

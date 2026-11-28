@@ -39,9 +39,9 @@ pub fn int_value(value: Option<&Value>) -> Option<i64> {
 ///
 /// Object members are visited in the map's order. Swift visits dictionary values in an
 /// unspecified order, so callers must not depend on the order of the leaves.
-pub fn append_string_leaves(value: &Value, out: &mut Vec<String>) {
+pub fn append_string_leaves<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
     match value {
-        Value::String(s) if !s.is_empty() => out.push(s.clone()),
+        Value::String(s) if !s.is_empty() => out.push(s),
         Value::Array(items) => items.iter().for_each(|v| append_string_leaves(v, out)),
         Value::Object(map) => map.values().for_each(|v| append_string_leaves(v, out)),
         _ => {}
@@ -79,8 +79,9 @@ mod tests {
 
     #[test]
     fn string_leaves_walk_nested_values() {
+        let value = json!({"a": ["x", "", {"b": "y"}], "c": 1});
         let mut out = Vec::new();
-        append_string_leaves(&json!({"a": ["x", "", {"b": "y"}], "c": 1}), &mut out);
+        append_string_leaves(&value, &mut out);
         out.sort();
         assert_eq!(out, ["x", "y"]);
     }

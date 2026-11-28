@@ -7,7 +7,7 @@
 //! split across two backends; a pairing left in the file by an earlier fallback moves into
 //! the keyring when it answers again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -156,7 +156,8 @@ impl FileStore {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-        let io = |what: &str, e: std::io::Error| CredentialError(format!("{what}: {}", e.kind()));
+        let io_error =
+            |what: &str, e: std::io::Error| CredentialError(format!("{what}: {}", e.kind()));
         let dir = self
             .path
             .parent()
@@ -165,12 +166,12 @@ impl FileStore {
             .recursive(true)
             .mode(0o700)
             .create(dir)
-            .map_err(|e| io("creating credential directory", e))?;
+            .map_err(|e| io_error("creating credential directory", e))?;
         if items.is_empty() {
             return match std::fs::remove_file(&self.path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(io("removing credential file", e)),
+                Err(e) => Err(io_error("removing credential file", e)),
             };
         }
         let bytes = serde_json::to_vec(items)
@@ -184,14 +185,14 @@ impl FileStore {
                 .create_new(true)
                 .mode(0o600)
                 .open(&temp)
-                .map_err(|e| io("creating credential file", e))?;
+                .map_err(|e| io_error("creating credential file", e))?;
             file.write_all(&bytes)
-                .map_err(|e| io("writing credential file", e))?;
+                .map_err(|e| io_error("writing credential file", e))?;
             file.sync_all()
-                .map_err(|e| io("syncing credential file", e))?;
+                .map_err(|e| io_error("syncing credential file", e))?;
             std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| io("setting credential file mode", e))?;
-            std::fs::rename(&temp, &self.path).map_err(|e| io("replacing credential file", e))
+                .map_err(|e| io_error("setting credential file mode", e))?;
+            std::fs::rename(&temp, &self.path).map_err(|e| io_error("replacing credential file", e))
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temp);
@@ -325,11 +326,8 @@ impl SecretServiceStore {
         })
     }
 
-    fn attributes<'a>(
-        &'a self,
-        key: Option<&'a str>,
-    ) -> std::collections::HashMap<&'a str, &'a str> {
-        let mut attributes = std::collections::HashMap::from([
+    fn attributes<'a>(&'a self, key: Option<&'a str>) -> HashMap<&'a str, &'a str> {
+        let mut attributes = HashMap::from([
             ("application", CREDENTIAL_SERVICE),
             ("service", self.service.as_str()),
         ]);

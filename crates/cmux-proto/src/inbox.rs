@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::lenient::{int_value, string_value};
+use crate::lenient::{append_string_leaves, int_value, string_value};
 use crate::models::{EventCategory, NotificationRecord};
 use crate::wire::EventFrame;
 
@@ -139,7 +139,7 @@ pub fn record_from_event(
     .map(str::to_owned);
     let ts = int_value(payload.get("ts")).unwrap_or(now);
     let thread_id = first_string(payload, &["thread_id", "threadId"])
-        .map_or_else(|| format!("workspace-{workspace_id}"), str::to_owned);
+        .map_or_else(|| workspace_thread_id(&workspace_id), str::to_owned);
 
     Some(NotificationRecord {
         id,
@@ -151,6 +151,11 @@ pub fn record_from_event(
         ts,
         thread_id,
     })
+}
+
+/// The thread that groups every notification of one workspace.
+pub fn workspace_thread_id(workspace_id: &str) -> String {
+    format!("workspace-{workspace_id}")
 }
 
 /// Classification state for one event, with the search text computed once.
@@ -241,16 +246,7 @@ fn normalize(text: &str) -> String {
     text.to_lowercase().replace(['_', '-'], " ")
 }
 
-fn append_string_leaves<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
-    match value {
-        Value::String(s) if !s.is_empty() => out.push(s),
-        Value::Array(items) => items.iter().for_each(|v| append_string_leaves(v, out)),
-        Value::Object(map) => map.values().for_each(|v| append_string_leaves(v, out)),
-        _ => {}
-    }
-}
-
-/// The value for `key` when it is a non-empty string.
+/// The first of `keys` whose value is a non-empty string.
 fn first_string<'v>(payload: &'v Map<String, Value>, keys: &[&str]) -> Option<&'v str> {
     keys.iter().find_map(|key| string_value(payload, key))
 }
