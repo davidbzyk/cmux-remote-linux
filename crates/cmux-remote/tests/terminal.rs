@@ -139,3 +139,34 @@ fn ordinary_runs_stay_one_galley() {
         .collect();
     assert_eq!(galleys, ["hello world"]);
 }
+
+/// The cursor blocks painted, by their left edges.
+fn cursors(harness: &Harness<'_, Canvas>) -> Vec<f32> {
+    harness
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Rect(rect) if rect.fill == theme::TERMINAL_CURSOR => Some(rect.rect.left()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The canvas spans at most `MAX_COLUMNS` columns, whatever the frame claims (porting-map
+/// row 6), so a cursor past them is not drawn and the canvas stops at the cap.
+#[test]
+fn the_canvas_is_capped_at_max_columns() {
+    let mut inside = harness(surface(80, &["hello"], CursorPos::new(5, 0)));
+    inside.run();
+    assert_eq!(cursors(&inside).len(), 1, "a cursor inside is drawn");
+
+    let past = i64::try_from(cmux_term::MAX_COLUMNS).unwrap_or(i64::MAX) + 10;
+    let mut harness = harness(surface(80, &["hello"], CursorPos::new(past, 0)));
+    harness.run();
+    assert_eq!(cursors(&harness), Vec::<f32>::new());
+    let cell = cell_width(&harness);
+    #[allow(clippy::cast_precision_loss)]
+    let widest = cmux_term::MAX_COLUMNS as f32 * cell + 40.0;
+    assert!(canvas_rect(&harness).width() <= widest + 0.5);
+}

@@ -258,11 +258,12 @@ pub fn show(
     let grid = &surface.grid;
     let viewport_columns =
         TerminalLayoutPolicy::viewport_columns(f64::from(viewport.width()), metrics.cell_width);
-    let cursor_column = usize::try_from(grid.cursor.x.saturating_add(1)).unwrap_or(0);
-    let content_columns = viewport_columns
-        .max(grid.cols())
-        .max(cursor_column)
-        .max(grid.max_rendered_columns());
+    let content_columns = TerminalLayoutPolicy::content_columns(
+        viewport_columns,
+        grid.cols(),
+        grid.cursor.x,
+        grid.max_rendered_columns(),
+    );
     let content_width = TerminalLayoutPolicy::content_width(
         f64::from(viewport.width()),
         content_columns,
