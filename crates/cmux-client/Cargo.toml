@@ -22,6 +22,7 @@ secret-service.workspace = true
 toml.workspace = true
 unicode-segmentation.workspace = true
 unicode-properties.workspace = true
+log.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

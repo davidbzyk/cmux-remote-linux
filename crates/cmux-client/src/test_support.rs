@@ -1,6 +1,7 @@
 //! Fakes shared by the unit tests: the Rust ports of the Swift test-support types.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -103,6 +104,14 @@ impl SleepGate {
                 return;
             }
         }
+    }
+}
+
+/// Awaits `future`, failing the test instead of hanging when it takes more than 30 s.
+pub(crate) async fn within<F: Future>(what: &str, future: F) -> F::Output {
+    match tokio::time::timeout(Duration::from_secs(30), future).await {
+        Ok(output) => output,
+        Err(_) => panic!("timed out: {what}"),
     }
 }
 

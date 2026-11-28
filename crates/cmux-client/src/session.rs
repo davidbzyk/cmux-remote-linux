@@ -406,14 +406,7 @@ impl Inner {
             }
         });
         let weak_rpc = Arc::downgrade(&rpc);
-        ws.set_on_text({
-            let weak_rpc = weak_rpc.clone();
-            move |text| {
-                if let Some(rpc) = weak_rpc.upgrade() {
-                    rpc.handle_incoming(&text);
-                }
-            }
-        });
+        crate::ws::route_incoming(&ws, &rpc);
         ws.set_on_close({
             let weak_rpc = weak_rpc.clone();
             let callbacks = callbacks.clone();

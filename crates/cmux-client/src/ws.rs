@@ -3,9 +3,16 @@
 //!
 //! Every connection attempt gets a new generation, and every callback carries the
 //! generation it was created for, so a late open or close from a replaced socket can never
-//! touch the current one. Sends queue until the current socket has opened and the open hook
-//! (which sends the hello) has finished; then the queue flushes in order. The queue survives
-//! automatic reconnects but not [`WsClient::connect`] on a live client or [`WsClient::close`].
+//! touch the current one. Sends queue until the current socket has opened; then the queue
+//! flushes in order once the open hook (which sends the hello) has finished. Sends made
+//! during the open hook go out at once, ahead of older queued texts, as in Swift. The queue
+//! survives automatic reconnects but not [`WsClient::connect`] on a live client or
+//! [`WsClient::close`].
+//!
+//! Linux fixes on top of Swift: a queued request carries its RPC id, so a call that times
+//! out, is dropped or fails is withdrawn and never runs after a reconnect
+//! ([`WsClient::withdraw`]); the queue holds at most [`MAX_QUEUED_SENDS`] texts; the reason a
+//! socket closed is kept ([`WsClient::last_close_reason`]).
 //!
 //! The Swift actor runs one method at a time between awaits. Here the state sits behind a
 //! `std` mutex that is never held across an await, and every step after an await re-checks
@@ -26,7 +33,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::auth::AuthError;
 use crate::retrier::SleepFn;
-use crate::rpc::RpcTransport;
+use crate::rpc::{RpcClient, RpcTransport};
 use crate::util::{BoxFuture, CancelToken, lock};
 
 /// Close code reported when the preflight finds the pairing removed.
@@ -50,6 +57,14 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The longest reconnect delay.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// The most texts the client queues while the socket is closed. A safety guard: Swift's
+/// queue is unbounded. Each queued request is withdrawn when its call ends, so the queue only
+/// fills when more than this many calls start within one 10 s deadline.
+pub const MAX_QUEUED_SENDS: usize = 256;
+
+/// How long [`TungsteniteConnection::cancel`] waits for its close frame to go out.
+const CLOSE_FRAME_WAIT: Duration = Duration::from_secs(1);
 
 /// Why a connection operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -117,6 +132,12 @@ struct Callbacks {
     on_close: Option<Arc<dyn Fn(i32) + Send + Sync>>,
 }
 
+/// A text waiting for the socket, tagged with its RPC id when it is a request.
+struct Queued {
+    id: Option<String>,
+    text: String,
+}
+
 #[derive(Clone)]
 struct Current {
     id: u64,
@@ -132,9 +153,10 @@ struct WsState {
     close_notification_generation: Option<u64>,
     receive_task: Option<JoinHandle<()>>,
     reconnect_task: Option<CancelToken>,
-    pending: VecDeque<String>,
+    pending: VecDeque<Queued>,
     backoff: Duration,
     should_reconnect: bool,
+    last_close_reason: Option<WsError>,
 }
 
 impl WsState {
@@ -209,6 +231,7 @@ impl WsClient {
                     pending: VecDeque::new(),
                     backoff: Duration::from_secs(1),
                     should_reconnect: true,
+                    last_close_reason: None,
                 }),
             }),
         }
@@ -244,7 +267,32 @@ impl WsClient {
 
     /// Sends `text` now if the socket is open and flushed, otherwise queues it.
     pub async fn send(&self, text: String) {
-        let (current, generation) = {
+        self.send_queued(Queued { id: None, text }).await;
+    }
+
+    /// [`send`](Self::send) for an RPC request: while queued, the text can be withdrawn by
+    /// its id. Linux addition.
+    pub async fn send_request(&self, id: &str, text: String) {
+        let id = Some(id.to_owned());
+        self.send_queued(Queued { id, text }).await;
+    }
+
+    /// Drops a request that is still queued, so a call that already failed never runs after
+    /// a reconnect. Does nothing once the text has gone out. Linux fix for a Swift bug.
+    pub fn withdraw(&self, id: &str) {
+        lock(&self.inner.state)
+            .pending
+            .retain(|queued| queued.id.as_deref() != Some(id));
+    }
+
+    /// Why the last socket closed: the error its receive ended with. Linux addition, for a
+    /// Settings or banner detail; it never holds payload text.
+    pub fn last_close_reason(&self) -> Option<WsError> {
+        lock(&self.inner.state).last_close_reason.clone()
+    }
+
+    async fn send_queued(&self, queued: Queued) {
+        let (current, generation, text) = {
             let mut state = lock(&self.inner.state);
             if !state.should_reconnect {
                 return;
@@ -252,9 +300,13 @@ impl WsClient {
             let ready = state.open_generation == Some(state.generation)
                 && state.flushing_generation != Some(state.generation);
             match state.task.clone() {
-                Some(current) if ready => (current, state.generation),
+                Some(current) if ready => (current, state.generation, queued.text),
                 _ => {
-                    state.pending.push_back(text);
+                    if state.pending.len() >= MAX_QUEUED_SENDS {
+                        log::warn!("send queue full ({MAX_QUEUED_SENDS}); dropping a text");
+                    } else {
+                        state.pending.push_back(queued);
+                    }
                     return;
                 }
             }
@@ -457,7 +509,8 @@ impl WsClient {
                 };
                 (current, text)
             };
-            if current.connection.send(text.clone()).await.is_err() {
+            if let Err(error) = current.connection.send(text.text.clone()).await {
+                log::info!("flushing the send queue failed: {error}");
                 {
                     let mut state = lock(&self.inner.state);
                     if !state.is_current(generation) || state.task_id() != Some(current.id) {
@@ -635,7 +688,13 @@ async fn receive_loop(weak: Weak<WsInner>, current: Current, generation: u64) {
                     }
                 }
             }
-            Err(_) => break current.connection.close_code().await,
+            Err(error) => {
+                log::info!("relay socket closed: {error}");
+                if let Some(inner) = weak.upgrade() {
+                    lock(&inner.state).last_close_reason = Some(error);
+                }
+                break current.connection.close_code().await;
+            }
         }
     };
     // Handled on a separate task: closing joins this one.
@@ -648,9 +707,29 @@ async fn receive_loop(weak: Weak<WsInner>, current: Current, generation: u64) {
     });
 }
 
+/// Routes the socket's inbound frames to `rpc`, holding it weakly so the pair can be dropped:
+/// the wiring [`crate::session::LiveRelaySession`] uses, public for tools such as the live
+/// smoke example.
+pub fn route_incoming(ws: &WsClient, rpc: &Arc<RpcClient>) {
+    let weak = Arc::downgrade(rpc);
+    ws.set_on_text(move |text| {
+        if let Some(rpc) = weak.upgrade() {
+            rpc.handle_incoming(&text);
+        }
+    });
+}
+
 impl RpcTransport for WsClient {
     fn send(&self, text: String) -> BoxFuture<'_, ()> {
         Box::pin(WsClient::send(self, text))
+    }
+
+    fn send_request<'a>(&'a self, id: &'a str, text: String) -> BoxFuture<'a, ()> {
+        Box::pin(WsClient::send_request(self, id, text))
+    }
+
+    fn withdraw(&self, id: &str) {
+        WsClient::withdraw(self, id);
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
@@ -719,13 +798,28 @@ impl fmt::Debug for TungsteniteConnection {
     }
 }
 
-fn handshake_error(error: &tungstenite::Error) -> WsError {
+/// Where a tungstenite error happened, for its label.
+#[derive(Clone, Copy)]
+enum Phase {
+    Handshake,
+    Stream,
+}
+
+/// A [`WsError::Transport`] that names the cause without any payload text.
+fn transport_error(error: &tungstenite::Error, phase: Phase) -> WsError {
     let reason = match error {
         tungstenite::Error::Http(response) => format!("HTTP {}", response.status().as_u16()),
         tungstenite::Error::Io(e) => e.kind().to_string(),
         tungstenite::Error::Protocol(e) => format!("protocol: {e}"),
         tungstenite::Error::Url(_) => "invalid URL".to_owned(),
-        _ => "handshake failed".to_owned(),
+        tungstenite::Error::Capacity(_) => "message too large".to_owned(),
+        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
+            "connection closed".to_owned()
+        }
+        _ => match phase {
+            Phase::Handshake => "handshake failed".to_owned(),
+            Phase::Stream => "stream failed".to_owned(),
+        },
     };
     WsError::Transport(reason)
 }
@@ -736,7 +830,7 @@ impl TungsteniteConnection {
             .url
             .as_str()
             .into_client_request()
-            .map_err(|e| handshake_error(&e))?;
+            .map_err(|e| transport_error(&e, Phase::Handshake))?;
         let headers = request.headers_mut();
         for (name, value) in &self.headers {
             let name = tungstenite::http::HeaderName::from_bytes(name.as_bytes())
@@ -783,7 +877,7 @@ impl WsConnection for TungsteniteConnection {
                     result = handshake => match result {
                         Ok(Ok((stream, _response))) => stream,
                         Ok(Err(error)) => {
-                            let _ = incoming.send(Err(handshake_error(&error)));
+                            let _ = incoming.send(Err(transport_error(&error, Phase::Handshake)));
                             return;
                         }
                         Err(_) => {
@@ -819,7 +913,7 @@ impl WsConnection for TungsteniteConnection {
                         }
                         Some(Ok(_)) => {}
                         Some(Err(error)) => {
-                            let _ = incoming.send(Err(handshake_error(&error)));
+                            let _ = incoming.send(Err(transport_error(&error, Phase::Stream)));
                             return;
                         }
                         None => {
@@ -834,14 +928,23 @@ impl WsConnection for TungsteniteConnection {
 
     fn send(&self, text: String) -> BoxFuture<'_, Result<(), WsError>> {
         Box::pin(async move {
+            // Race both the lock and the write against the cancel token, so a send stuck on
+            // a full socket can never hold up `cancel` (and with it `close` and
+            // `force_reconnect`).
+            let mut writer = tokio::select! {
+                writer = self.writer.lock() => writer,
+                () = self.cancel.cancelled() => return Err(WsError::Cancelled),
+            };
             if self.cancel.is_cancelled() {
                 return Err(WsError::Cancelled);
             }
-            let mut writer = self.writer.lock().await;
             let sink = writer.as_mut().ok_or(WsError::NotConnected)?;
-            sink.send(tungstenite::Message::Text(text.into()))
-                .await
-                .map_err(|e| handshake_error(&e))
+            tokio::select! {
+                result = sink.send(tungstenite::Message::Text(text.into())) => {
+                    result.map_err(|e| transport_error(&e, Phase::Stream))
+                }
+                () = self.cancel.cancelled() => Err(WsError::Cancelled),
+            }
         })
     }
 
@@ -878,7 +981,7 @@ impl WsConnection for TungsteniteConnection {
                         reason: "".into(),
                     },
                 )));
-                let _ = tokio::time::timeout(Duration::from_secs(1), close).await;
+                let _ = tokio::time::timeout(CLOSE_FRAME_WAIT, close).await;
             }
         })
     }

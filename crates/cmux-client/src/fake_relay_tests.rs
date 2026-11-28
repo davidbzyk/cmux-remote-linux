@@ -8,6 +8,7 @@
 //! - the first frame must be the hello, within 100 ms, or the relay closes;
 //! - after the hello, every frame must be a JSON-RPC envelope (`id`, `method`, `params`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,12 +24,14 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 use crate::auth::AuthCredentials;
 use crate::retrier::RelayCredentialRetrier;
+use crate::retrier::SleepFn;
+use crate::session::hello_text;
 use crate::session::{LiveRelaySession, SessionCallbacks, SessionConfig, SessionStores};
 use crate::stores::{ConnectionState, NotificationStore};
-use crate::test_support::{ScriptedPreparer, eventually};
+use crate::test_support::{ScriptedPreparer, eventually, within};
 use crate::ws::{
-    CLOSE_INVALID, CLOSE_NO_STATUS, CloseCallback, OpenCallback, TungsteniteFactory, WsConnection,
-    WsConnectionFactory, WsError,
+    CLOSE_INVALID, CLOSE_NO_STATUS, CloseCallback, OpenCallback, TungsteniteFactory, WsClient,
+    WsConnection, WsConnectionFactory, WsError,
 };
 use crate::{BoxFuture, ChangeNotifier};
 
@@ -48,6 +51,8 @@ enum Ending {
     CloseWithoutCode,
     /// Drop the TCP connection without a close frame.
     Drop,
+    /// Drop the first connection after its hello, then serve the later ones.
+    DropFirst,
 }
 
 struct FakeRelay {
@@ -61,8 +66,16 @@ impl FakeRelay {
         let port = listener.local_addr().unwrap().port();
         let log = Arc::new(Mutex::new(Vec::new()));
         let shared = log.clone();
+        let accepted = AtomicUsize::new(0);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let ending = match ending {
+                    Ending::DropFirst if accepted.fetch_add(1, Ordering::SeqCst) == 0 => {
+                        Ending::Drop
+                    }
+                    Ending::DropFirst => Ending::Serve,
+                    other => other,
+                };
                 tokio::spawn(serve(stream, ending, shared.clone()));
             }
         });
@@ -190,7 +203,7 @@ async fn serve(stream: TcpStream, ending: Ending, log: Arc<Mutex<Vec<String>>>) 
     }
 
     match ending {
-        Ending::Serve => {}
+        Ending::Serve | Ending::DropFirst => {}
         Ending::CloseWith(code) => {
             let frame = CloseFrame {
                 code: CloseCode::from(code),
@@ -249,7 +262,7 @@ async fn raw_connection(
     let connection = TungsteniteFactory
         .make_connection(url, headers, protocols, on_open, on_close)
         .await;
-    connection.resume().await;
+    within("resume", connection.resume()).await;
     connection
 }
 
@@ -262,7 +275,7 @@ fn protocols() -> Vec<String> {
 }
 
 async fn send_hello(connection: &Arc<dyn WsConnection>) {
-    let hello = crate::session::hello_text(DEVICE, "9.9.9").unwrap();
+    let hello = hello_text(DEVICE, "9.9.9").unwrap();
     // The handshake runs in the background; sends fail until it completes.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while connection.send(hello.clone()).await.is_err() {
@@ -305,7 +318,7 @@ async fn session_pairs_hellos_and_streams_a_screen_over_a_real_socket() {
             && stores.host_status.battery().percent == Some(88)
     })
     .await;
-    stores.surface.subscribe("w1", "s1").await;
+    within("subscribe", stores.surface.subscribe("w1", "s1")).await;
     eventually("the screen", || {
         stores.surface.read(|s| s.screen.rows.len()) == ROWS.len()
     })
@@ -313,7 +326,7 @@ async fn session_pairs_hellos_and_streams_a_screen_over_a_real_socket() {
     assert_eq!(stores.surface.read(|s| s.screen.rows[1].clone()), ROWS[1]);
     // Give a mismatch time to show up as a `surface.read_text`.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    session.close().await;
+    within("close", session.close()).await;
 
     assert_eq!(
         relay.log(),
@@ -338,14 +351,16 @@ async fn relay_refuses_an_upgrade_without_the_bearer_or_the_subprotocol() {
     let closes = Arc::new(Mutex::new(Vec::new()));
 
     let no_bearer = raw_connection(&relay.url(), &[], &protocols(), closes.clone()).await;
-    let error = no_bearer.receive_text().await.unwrap_err();
+    let error = within("receive", no_bearer.receive_text())
+        .await
+        .unwrap_err();
     assert!(
         matches!(&error, WsError::Transport(reason) if reason == "HTTP 401"),
         "{error:?}"
     );
 
     let no_protocol = raw_connection(&relay.url(), &bearer_header(), &[], closes.clone()).await;
-    assert!(no_protocol.receive_text().await.is_err());
+    assert!(within("receive", no_protocol.receive_text()).await.is_err());
 
     assert!(relay.logged("refused: bearer"));
     assert!(relay.logged("refused: subprotocol"));
@@ -361,7 +376,9 @@ async fn relay_closes_a_client_that_does_not_hello_within_100_ms() {
     let connection =
         raw_connection(&relay.url(), &bearer_header(), &protocols(), closes.clone()).await;
 
-    let error = connection.receive_text().await.unwrap_err();
+    let error = within("receive", connection.receive_text())
+        .await
+        .unwrap_err();
 
     assert!(matches!(error, WsError::Closed(_)), "{error:?}");
     assert!(relay.logged("closed: no hello"));
@@ -371,6 +388,8 @@ async fn relay_closes_a_client_that_does_not_hello_within_100_ms() {
 async fn close_codes_match_urlsession() {
     for (ending, expected, reported) in [
         (Ending::CloseWith(4401), 4401, true),
+        (Ending::CloseWith(4403), 4403, true),
+        (Ending::CloseWith(4500), 4500, true),
         (Ending::CloseWith(1000), 1000, true),
         (Ending::CloseWithoutCode, CLOSE_NO_STATUS, true),
         (Ending::Drop, CLOSE_INVALID, false),
@@ -381,7 +400,10 @@ async fn close_codes_match_urlsession() {
             raw_connection(&relay.url(), &bearer_header(), &protocols(), closes.clone()).await;
         send_hello(&connection).await;
 
-        assert!(connection.receive_text().await.is_err(), "{ending:?}");
+        assert!(
+            within("receive", connection.receive_text()).await.is_err(),
+            "{ending:?}"
+        );
 
         assert_eq!(connection.close_code().await, expected, "{ending:?}");
         if reported {
@@ -418,7 +440,146 @@ async fn inbound_frames_up_to_8_mib_are_accepted() {
     )
     .await;
 
-    let text = connection.receive_text().await.unwrap().unwrap();
+    let text = within("receive", connection.receive_text())
+        .await
+        .unwrap()
+        .unwrap();
 
     assert_eq!(text.len(), big.len(), "a 2 MiB frame passes the 8 MiB cap");
+}
+
+/// A server that completes the handshake and then sends one text frame of `size` bytes.
+async fn one_frame_server(size: usize) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = socket.send(Message::text("x".repeat(size))).await;
+        let _ = socket.next().await;
+    });
+    port
+}
+
+#[tokio::test]
+async fn a_frame_over_8_mib_is_refused_as_too_large() {
+    let port = one_frame_server(cmux_proto::MAX_INBOUND_MESSAGE_BYTES + 1).await;
+    let connection = raw_connection(
+        &format!("ws://127.0.0.1:{port}/v1/ws"),
+        &[],
+        &[],
+        Arc::default(),
+    )
+    .await;
+
+    let error = within("receive", connection.receive_text())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error, WsError::Transport("message too large".into()));
+}
+
+fn request(id: &str, method: &str) -> String {
+    json!({"id": id, "method": method, "params": {}}).to_string()
+}
+
+#[tokio::test]
+async fn a_mid_session_drop_reconnects_and_replays_queued_sends_once() {
+    let relay = FakeRelay::start(Ending::DropFirst).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let delay: SleepFn = {
+        let gate = gate.clone();
+        Arc::new(move |_| {
+            let gate = gate.clone();
+            Box::pin(async move { gate.notified().await })
+        })
+    };
+    let ws = WsClient::new(
+        relay.url(),
+        vec![
+            ("Authorization".into(), format!("Bearer {TOKEN}")),
+            ("Sec-WebSocket-Protocol".into(), WS_SUBPROTOCOL.into()),
+        ],
+        Arc::new(TungsteniteFactory),
+        delay,
+        Arc::new(|| Box::pin(async { Ok(()) })),
+    );
+    let hello = hello_text(DEVICE, "9.9.9").unwrap();
+    let opener = ws.clone();
+    ws.set_on_open(Arc::new(move || {
+        let ws = opener.clone();
+        let hello = hello.clone();
+        Box::pin(async move { ws.send(hello).await })
+    }));
+    let closes = Arc::new(Mutex::new(Vec::new()));
+    {
+        let closes = closes.clone();
+        ws.set_on_close(move |code| closes.lock().unwrap().push(code));
+    }
+
+    within("connect", ws.connect()).await;
+    eventually("the drop", || !closes.lock().unwrap().is_empty()).await;
+    ws.send(request("1", "probe.one")).await;
+    ws.send(request("2", "probe.two")).await;
+    assert_eq!(ws.pending_count(), 2);
+    gate.notify_one();
+    eventually("the replay", || relay.logged("probe.two")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    within("close", ws.close()).await;
+
+    assert_eq!(*closes.lock().unwrap(), [CLOSE_INVALID]);
+    assert_eq!(
+        relay.log(),
+        ["open", "hello", "open", "hello", "probe.one", "probe.two"],
+        "the hello opens the new socket and each queued text goes out once"
+    );
+}
+
+#[tokio::test]
+async fn cancel_is_not_held_up_by_a_send_stuck_on_a_full_socket() {
+    // A server that completes the handshake and never reads again.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(socket);
+    });
+    let connection = raw_connection(
+        &format!("ws://127.0.0.1:{port}/v1/ws"),
+        &[],
+        &[],
+        Arc::default(),
+    )
+    .await;
+    send_hello(&connection).await;
+    let sent = Arc::new(AtomicUsize::new(0));
+    let writer = tokio::spawn({
+        let connection = connection.clone();
+        let sent = sent.clone();
+        async move {
+            let chunk = "y".repeat(1024 * 1024);
+            while connection.send(chunk.clone()).await.is_ok() {
+                sent.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    // Wait until the writer stalls: the socket buffers are full and a send is in flight.
+    let mut last = usize::MAX;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = sent.load(Ordering::SeqCst);
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    assert!(!writer.is_finished(), "the writer is blocked in a send");
+
+    tokio::time::timeout(Duration::from_secs(5), connection.cancel())
+        .await
+        .expect("cancel returned while a send was stuck");
+
+    within("the writer", writer).await.unwrap();
 }

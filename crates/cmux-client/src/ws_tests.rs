@@ -4,6 +4,7 @@
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
+use crate::rpc::RpcDispatch as _;
 use crate::test_support::{SleepGate, eventually};
 
 /// `WSClientReceiveProbe`: counts receives in flight.
@@ -56,6 +57,7 @@ pub(crate) struct FakeConnection {
     cancel: CancelToken,
     resume_count: AtomicUsize,
     send_errors_remaining: AtomicUsize,
+    fail_text: Mutex<Option<String>>,
     sent: Mutex<Vec<String>>,
     sent_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
     incoming_tx: mpsc::UnboundedSender<String>,
@@ -73,6 +75,11 @@ impl FakeConnection {
 
     pub(crate) fn fail_next_send(&self) {
         self.send_errors_remaining.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Fails the first send of `text`.
+    pub(crate) fn fail_when_sending(&self, text: &str) {
+        *lock(&self.fail_text) = Some(text.to_owned());
     }
 
     pub(crate) fn resume_count(&self) -> usize {
@@ -110,7 +117,16 @@ impl WsConnection for FakeConnection {
     }
 
     fn send(&self, text: String) -> BoxFuture<'_, Result<(), WsError>> {
+        let fail_text = {
+            let mut target = lock(&self.fail_text);
+            let hit = target.as_deref() == Some(text.as_str());
+            if hit {
+                *target = None;
+            }
+            hit
+        };
         let fail = self.cancel.is_cancelled()
+            || fail_text
             || self
                 .send_errors_remaining
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -216,6 +232,7 @@ impl WsConnectionFactory for FakeFactory {
             cancel: CancelToken::new(),
             resume_count: AtomicUsize::new(0),
             send_errors_remaining: AtomicUsize::new(0),
+            fail_text: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
             sent_tx: Mutex::new(None),
             incoming_tx,
@@ -301,6 +318,12 @@ fn counting_hook(
             }
         })
     })
+}
+
+/// Lets every runnable task finish. Under paused time the clock only advances once the
+/// runtime is idle, so this returns after all spawned work has settled.
+async fn settle() {
+    tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
 async fn recv<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
@@ -597,7 +620,7 @@ async fn send_failure_and_transport_close_notify_once_and_reconnect_once() {
     client.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn current_close_triggers_exactly_one_reconnect_after_gate_release() {
     let factory = FakeFactory::new();
     let gate = SleepGate::new();
@@ -619,7 +642,7 @@ async fn current_close_triggers_exactly_one_reconnect_after_gate_release() {
     gate.release();
     assert_eq!(recv(&mut creations).await, 1);
     assert_eq!(factory.connection_count(), 2);
-    tokio::task::yield_now().await;
+    settle().await;
     assert_eq!(gate.try_next_wait(), None, "exactly one reconnect");
     client.close().await;
 }
@@ -834,7 +857,7 @@ async fn is_open_tracks_the_current_delegate_open() {
     client.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn force_reconnect_drops_the_socket_and_runs_the_close_path_once() {
     let factory = FakeFactory::new();
     let gate = SleepGate::new();
@@ -856,7 +879,7 @@ async fn force_reconnect_drops_the_socket_and_runs_the_close_path_once() {
     assert_eq!(*lock(&codes), vec![CLOSE_ABNORMAL]);
     gate.release();
     assert_eq!(recv(&mut creations).await, 1);
-    tokio::task::yield_now().await;
+    settle().await;
     assert_eq!(
         *lock(&codes),
         vec![CLOSE_ABNORMAL],
@@ -872,4 +895,120 @@ async fn force_reconnect_without_a_socket_does_nothing() {
     let client = make_client(&factory, None);
     client.force_reconnect().await;
     assert_eq!(factory.connection_count(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_flush_requeues_the_failed_text_and_replays_the_rest_once() {
+    let factory = FakeFactory::new();
+    let client = make_client(&factory, None);
+    let mut creations = factory.creations();
+    client.connect().await;
+    recv(&mut creations).await;
+    let first = factory.connection(0);
+    for text in ["a", "b", "c"] {
+        client.send(text.into()).await;
+    }
+    first.fail_when_sending("b");
+
+    first.emit_open().await;
+    assert_eq!(first.sent(), ["a"]);
+    assert_eq!(client.pending_count(), 2, "b goes back to the front");
+    first.emit_close(1006).await;
+    recv(&mut creations).await;
+    let second = factory.connection(1);
+    second.emit_open().await;
+
+    assert_eq!(second.sent(), ["b", "c"]);
+    assert_eq!(client.pending_count(), 0);
+    client.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_request_is_withdrawn_and_never_sent_after_the_reconnect() {
+    // Swift bug fixed: WSClient.swift queues the text and RPCClient.swift's timeout only
+    // fails the call, so a command that already failed ran on the Mac after the reconnect.
+    let factory = FakeFactory::new();
+    let client = make_client(&factory, None);
+    let rpc = RpcClient::new(Arc::new(client.clone()));
+    let mut creations = factory.creations();
+    client.connect().await;
+    recv(&mut creations).await;
+
+    let result = rpc
+        .call(
+            "surface.send_text",
+            serde_json::json!({"text": "rm -rf build"}),
+        )
+        .await;
+
+    assert_eq!(result, Err(crate::rpc::RpcCallError::Timeout));
+    assert_eq!(client.pending_count(), 0);
+    factory.connection(0).emit_close(1006).await;
+    recv(&mut creations).await;
+    let second = factory.connection(1);
+    second.emit_open().await;
+    settle().await;
+    assert!(second.sent().is_empty());
+    client.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_or_failed_request_is_withdrawn_from_the_queue() {
+    let factory = FakeFactory::new();
+    let client = make_client(&factory, None);
+    let rpc = Arc::new(RpcClient::new(Arc::new(client.clone())));
+    client.connect().await;
+
+    let call = tokio::spawn({
+        let rpc = rpc.clone();
+        async move { rpc.call("surface.send_key", serde_json::json!({})).await }
+    });
+    eventually("queued", || client.pending_count() == 1).await;
+    call.abort();
+    let _ = call.await;
+    assert_eq!(client.pending_count(), 0, "a dropped call is withdrawn");
+
+    let call = tokio::spawn({
+        let rpc = rpc.clone();
+        async move { rpc.call("surface.send_key", serde_json::json!({})).await }
+    });
+    eventually("queued", || client.pending_count() == 1).await;
+    rpc.fail_all_pending(&crate::rpc::RpcCallError::Closed);
+    assert_eq!(call.await.unwrap(), Err(crate::rpc::RpcCallError::Closed));
+    assert_eq!(client.pending_count(), 0, "a failed call is withdrawn");
+    client.close().await;
+}
+
+#[tokio::test]
+async fn the_queue_is_bounded() {
+    let factory = FakeFactory::new();
+    let client = make_client(&factory, None);
+    client.connect().await;
+    for index in 0..MAX_QUEUED_SENDS + 10 {
+        client.send(format!("text {index}")).await;
+    }
+    assert_eq!(client.pending_count(), MAX_QUEUED_SENDS);
+    factory.connection(0).emit_open().await;
+    let sent = factory.connection(0).sent();
+    assert_eq!(
+        sent.first().map(String::as_str),
+        Some("text 0"),
+        "the oldest are kept"
+    );
+    assert_eq!(sent.len(), MAX_QUEUED_SENDS);
+    client.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_close_reason_is_kept_for_the_ui() {
+    let factory = FakeFactory::new();
+    let client = make_client(&factory, None);
+    let mut creations = factory.creations();
+    client.connect().await;
+    recv(&mut creations).await;
+    assert_eq!(client.last_close_reason(), None);
+    factory.connection(0).cancel().await;
+    recv(&mut creations).await;
+    assert_eq!(client.last_close_reason(), Some(WsError::Cancelled));
+    client.close().await;
 }

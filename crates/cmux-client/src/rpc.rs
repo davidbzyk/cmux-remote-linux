@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -131,6 +132,15 @@ pub async fn call_remote<C: RemoteCall>(
 pub trait RpcTransport: Send + Sync {
     /// Sends one text frame, or queues it until the socket is open.
     fn send(&self, text: String) -> BoxFuture<'_, ()>;
+    /// Sends a request, tagged with its id so it can be withdrawn while still queued.
+    fn send_request<'a>(&'a self, id: &'a str, text: String) -> BoxFuture<'a, ()> {
+        let _ = id;
+        self.send(text)
+    }
+    /// Drops a request that has not gone out yet. Called whenever a call ends.
+    fn withdraw(&self, id: &str) {
+        let _ = id;
+    }
     /// Closes the socket for good.
     fn close(&self) -> BoxFuture<'_, ()>;
 }
@@ -156,6 +166,7 @@ pub struct RpcClient {
     pending: Mutex<Pending>,
     push_handler: Mutex<Option<PushHandler>>,
     timeout: Duration,
+    closed: AtomicBool,
 }
 
 impl fmt::Debug for RpcClient {
@@ -167,15 +178,18 @@ impl fmt::Debug for RpcClient {
     }
 }
 
-/// Removes the pending entry when a call ends for any reason, including being dropped.
+/// Removes the pending entry when a call ends for any reason, including being dropped, and
+/// withdraws the request if it is still queued behind a closed socket.
 struct PendingGuard<'a> {
     pending: &'a Mutex<Pending>,
+    transport: &'a dyn RpcTransport,
     id: String,
 }
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
         lock(self.pending).remove(&self.id);
+        self.transport.withdraw(&self.id);
     }
 }
 
@@ -192,6 +206,7 @@ impl RpcClient {
             pending: Mutex::new(HashMap::new()),
             push_handler: Mutex::new(None),
             timeout,
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -206,7 +221,7 @@ impl RpcClient {
     }
 
     /// Routes one inbound text message.
-    pub fn handle_incoming(&self, text: &str) {
+    pub(crate) fn handle_incoming(&self, text: &str) {
         match inbound::decode(text) {
             Inbound::Response(response) => {
                 if let Some(sender) = lock(&self.pending).remove(&response.id) {
@@ -232,7 +247,7 @@ impl RpcClient {
     }
 
     /// Fails one pending call.
-    pub fn fail_pending(&self, id: &str, error: RpcCallError) {
+    pub(crate) fn fail_pending(&self, id: &str, error: RpcCallError) {
         if let Some(sender) = lock(&self.pending).remove(id) {
             let _ = sender.send(Err(error));
         }
@@ -247,17 +262,28 @@ impl RpcClient {
     }
 
     /// Sends a raw text frame, used for the hello.
-    pub async fn send_raw(&self, text: String) {
+    pub(crate) async fn send_raw(&self, text: String) {
         self.transport.send(text).await;
     }
 
-    /// Fails pending calls with [`RpcCallError::Closed`] and closes the transport.
+    /// Fails pending calls with [`RpcCallError::Closed`] and closes the transport. Later calls
+    /// fail with [`RpcCallError::Closed`] at once instead of waiting out the deadline (Linux
+    /// addition).
     pub async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.fail_all_pending(&RpcCallError::Closed);
         self.transport.close().await;
     }
 
+    /// Whether [`close`](Self::close) has run.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     async fn call_inner(&self, method: &str, params: Value) -> Result<RpcResponse, RpcCallError> {
+        if self.is_closed() {
+            return Err(RpcCallError::Closed);
+        }
         let id = uuid::Uuid::new_v4().to_string().to_uppercase();
         let request = RpcRequest::new(id.clone(), method, params);
         let text = serde_json::to_string(&request).map_err(|_| RpcCallError::Encoding)?;
@@ -265,10 +291,11 @@ impl RpcClient {
         lock(&self.pending).insert(id.clone(), sender);
         let _guard = PendingGuard {
             pending: &self.pending,
-            id,
+            transport: self.transport.as_ref(),
+            id: id.clone(),
         };
         let exchange = async {
-            self.transport.send(text).await;
+            self.transport.send_request(&id, text).await;
             receiver.await.unwrap_or(Err(RpcCallError::Closed))
         };
         tokio::time::timeout(self.timeout, exchange)
@@ -387,6 +414,46 @@ pub(crate) mod tests {
         let result = rpc.call("workspace.list", json!({})).await;
         assert_eq!(result, Err(RpcCallError::Timeout));
         assert_eq!(rpc.pending_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_default_deadline_is_ten_seconds_and_a_late_response_is_ignored() {
+        assert_eq!(DEFAULT_RPC_TIMEOUT, Duration::from_secs(10));
+        let (transport, mut sent) = RecordingTransport::new();
+        let rpc = Arc::new(RpcClient::new(transport));
+        let started = tokio::time::Instant::now();
+        let call = tokio::spawn({
+            let rpc = rpc.clone();
+            async move { rpc.call("workspace.list", json!({})).await }
+        });
+        let request = request_of(&sent.recv().await.unwrap());
+
+        assert_eq!(call.await.unwrap(), Err(RpcCallError::Timeout));
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(10) && waited < Duration::from_secs(11),
+            "{waited:?}"
+        );
+        rpc.handle_incoming(&format!(r#"{{"id":"{}","result":{{}}}}"#, request.id));
+        assert_eq!(
+            rpc.pending_count(),
+            0,
+            "the late response finds nothing to answer"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn calls_after_close_fail_at_once() {
+        let (transport, _sent) = RecordingTransport::new();
+        let rpc = RpcClient::new(transport);
+        rpc.close().await;
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            rpc.call("workspace.list", json!({})).await,
+            Err(RpcCallError::Closed)
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(rpc.is_closed());
     }
 
     #[tokio::test]

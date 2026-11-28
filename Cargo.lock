@@ -169,6 +169,7 @@ version = "0.1.0"
 dependencies = [
  "cmux-proto",
  "futures-util",
+ "log",
  "secret-service",
  "serde",
  "serde_json",

@@ -25,7 +25,7 @@ use cmux_client::endpoint::is_allowed_relay_host;
 use cmux_client::http::{HttpClient, HttpRequest, Method, TcpHttpClient};
 use cmux_client::rpc::{Push, RpcClient, RpcDispatch, require_ok, unwrap_result};
 use cmux_client::session::hello_text;
-use cmux_client::ws::{TungsteniteFactory, WsClient};
+use cmux_client::ws::{TungsteniteFactory, WsClient, route_incoming};
 use cmux_proto::{PushFrame, WS_SUBPROTOCOL, hasher};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -116,31 +116,22 @@ async fn run() -> Result<()> {
     rpc.on_push(move |push| {
         let _ = push_tx.send(push);
     });
-    {
-        let weak = Arc::downgrade(&rpc);
-        ws.set_on_text(move |text| {
-            if let Some(rpc) = weak.upgrade() {
-                rpc.handle_incoming(&text);
-            }
-        });
-    }
+    route_incoming(&ws, &rpc);
     let closes = Arc::new(Mutex::new(Vec::new()));
     {
         let closes = closes.clone();
         ws.set_on_close(move |code| closes.lock().map(|mut c| c.push(code)).unwrap_or(()));
     }
     {
-        let rpc = Arc::downgrade(&rpc);
+        let opener = ws.clone();
         let hello = hello_text(&me.device_id, env!("CARGO_PKG_VERSION"))
             .ok_or_else(|| "hello encoding".to_owned())?;
         ws.set_on_open(Arc::new(move || {
-            let rpc = rpc.clone();
+            let ws = opener.clone();
             let hello = hello.clone();
             let open_tx = open_tx.clone();
             Box::pin(async move {
-                if let Some(rpc) = rpc.upgrade() {
-                    rpc.send_raw(hello).await;
-                }
+                ws.send(hello).await;
                 let _ = open_tx.send(());
             })
         }));
