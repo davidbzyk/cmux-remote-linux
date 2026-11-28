@@ -157,7 +157,7 @@ bottom insets equal to the overlays above and below it.
 
 - **Structure**: a canvas that draws the cell grid with Geist Mono on `TERMINAL_TEXT`.
   ANSI colors override per cell.
-- **States**: live, reconnecting, selection active.
+- **States**: live, reconnecting, selection active, history (a desktop addition).
 - **Behavior**: full width, with the selection colors above.
 
 ### Accessory panel
@@ -192,6 +192,19 @@ These have no iOS equivalent.
   the relay cannot name, such as F5, is not sent, and the status line says so.
 - **Enter submits** in CMD mode; Shift+Enter starts a new line.
 - **Ctrl+wheel and touchpad pinch zoom** change the terminal font size, 8 to 32 pt.
+- **Terminal history.** Scrolling up past the top of the live terminal shows its history in
+  the same viewport, under a HISTORY pill with a Back to live control. While a read is out on
+  a relay known to serve history, a LOADING HISTORY pill shows instead
+  (`docs/specs/0008-terminal-history.md`). The pill is 30 pt tall, centered 8 pt below the
+  viewport's top, with a 15 pt corner radius and the display font at 11 pt.
+
+| Role | Rust token | Value |
+|---|---|---:|
+| History pill fill | `theme::HISTORY_PILL_FILL` | Raised surface at 92% |
+| History pill border | `theme::HISTORY_PILL_BORDER` | Accent yellow at 45% |
+| History label | `theme::HISTORY_LABEL` | Accent yellow |
+| Back to live | `theme::HISTORY_ACTION` | Accent blue |
+
 - **Drag and drop attachments** (planned, M6). Dropping files on the window starts an
   upload. Only files the user drops or picks are sent.
 
