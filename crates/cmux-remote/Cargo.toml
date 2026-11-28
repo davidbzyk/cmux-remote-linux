@@ -9,6 +9,10 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[lib]
+name = "cmux_remote"
+path = "src/lib.rs"
+
 [[bin]]
 name = "cmux-remote"
 path = "src/main.rs"
@@ -17,6 +21,13 @@ path = "src/main.rs"
 cmux-proto.workspace = true
 cmux-term.workspace = true
 cmux-client.workspace = true
+eframe.workspace = true
+log.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true
+egui_system_font_provider.workspace = true
 
 [lints]
 workspace = true

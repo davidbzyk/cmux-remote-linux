@@ -1,0 +1,156 @@
+//! Rendered snapshots of each screen, compared with PNGs under `tests/snapshots/`.
+//!
+//! They need a wgpu adapter (a GPU or a software Vulkan driver such as lavapipe), which CI
+//! does not have, so they are ignored by default. Run them with
+//! `cargo test -p cmux-remote --test snapshots -- --ignored`, and regenerate the PNGs with
+//! `UPDATE_SNAPSHOTS=1` in front. Rendering is offscreen; no window opens.
+//!
+//! The comparison uses kittest's strict defaults, so a machine with a different GPU driver
+//! may need to regenerate the PNGs before comparing its own changes.
+
+use cmux_remote::app::{ActionMode, CmuxApp};
+use cmux_remote::cli::Options;
+use cmux_remote::views::splash;
+use cmux_remote::{sample, theme};
+use egui_kittest::kittest::Queryable;
+use egui_kittest::{Harness, SnapshotResults};
+
+/// An iPhone-sized compact window.
+const COMPACT: [f32; 2] = [430.0, 932.0];
+/// A desktop-sized regular window.
+const REGULAR: [f32; 2] = [1100.0, 760.0];
+
+fn harness(size: [f32; 2], skip_splash: bool) -> Harness<'static, CmuxApp> {
+    let options = Options {
+        demo: false,
+        skip_splash,
+    };
+    let app = CmuxApp::new(sample::demo(), &options, ActionMode::Local);
+    Harness::builder()
+        .with_size(size)
+        .with_pixels_per_point(2.0)
+        .with_render_cursor(false)
+        .with_context_setup(theme::install)
+        .build_eframe(move |_| app)
+}
+
+fn shell(size: [f32; 2]) -> Harness<'static, CmuxApp> {
+    let mut harness = harness(size, true);
+    harness.run();
+    harness
+}
+
+/// Clicks the node with `label`, then moves the pointer away so hover states and the
+/// cursor stay out of the picture.
+fn click(harness: &mut Harness<'static, CmuxApp>, label: &str) {
+    harness.get_by_label(label).click();
+    harness.run();
+    harness.remove_cursor();
+    harness.run();
+}
+
+fn sizes() -> [(&'static str, [f32; 2]); 2] {
+    [("compact", COMPACT), ("regular", REGULAR)]
+}
+
+#[test]
+#[ignore = "needs a wgpu adapter"]
+fn splash() {
+    let mut results = SnapshotResults::new();
+    for (name, size) in sizes() {
+        let mut harness = harness(size, false);
+        // Stop on the frame that reveals READY. At the harness's 4 fps that is at most
+        // 0.25 s after the last line (0.88 s), well before the cross-fade (1.30 s).
+        for _ in 0..splash::line_count() {
+            if harness.query_by_label_contains("READY").is_some() {
+                break;
+            }
+            harness.step();
+        }
+        assert!(harness.state().splash_visible());
+        results.add(harness.try_snapshot(format!("splash-{name}")));
+    }
+    results.unwrap();
+}
+
+#[test]
+#[ignore = "needs a wgpu adapter"]
+fn workspaces() {
+    let mut results = SnapshotResults::new();
+    for (name, size) in sizes() {
+        let mut harness = shell(size);
+        results.add(harness.try_snapshot(format!("workspaces-{name}")));
+    }
+    results.unwrap();
+}
+
+#[test]
+#[ignore = "needs a wgpu adapter"]
+fn workspaces_empty() {
+    let mut harness = shell(COMPACT);
+    harness.state_mut().vm.workspaces.workspaces.clear();
+    harness.state_mut().vm.inbox = Default::default();
+    harness.run();
+    harness.snapshot("workspaces-empty-compact");
+}
+
+#[test]
+#[ignore = "needs a wgpu adapter"]
+fn settings() {
+    let mut results = SnapshotResults::new();
+    for (name, size) in sizes() {
+        let mut harness = shell(size);
+        click(&mut harness, "Settings");
+        results.add(harness.try_snapshot(format!("settings-{name}")));
+        harness
+            .get_by_label("[ UNPAIR THIS DEVICE ]")
+            .scroll_to_me();
+        harness.run();
+        harness.remove_cursor();
+        harness.run();
+        results.add(harness.try_snapshot(format!("settings-bottom-{name}")));
+    }
+    results.unwrap();
+}
+
+#[test]
+#[ignore = "needs a wgpu adapter"]
+fn new_workspace_dialog() {
+    let mut harness = shell(COMPACT);
+    click(&mut harness, "New workspace");
+    harness.snapshot("dialog-new-workspace-compact");
+}
+
+#[test]
+#[ignore = "needs a wgpu adapter"]
+fn close_workspace_dialog() {
+    let mut results = SnapshotResults::new();
+    for (name, size) in sizes() {
+        let mut harness = shell(size);
+        click(&mut harness, "Close workspace agent-lab");
+        results.add(harness.try_snapshot(format!("dialog-close-workspace-{name}")));
+    }
+    results.unwrap();
+}
+
+#[test]
+#[ignore = "needs a wgpu adapter"]
+fn active_and_drawer() {
+    let mut results = SnapshotResults::new();
+    for (name, size) in sizes() {
+        let mut harness = shell(size);
+        click(&mut harness, "agent-lab");
+        results.add(harness.try_snapshot(format!("active-{name}")));
+        click(&mut harness, "Surfaces");
+        results.add(harness.try_snapshot(format!("drawer-{name}")));
+    }
+    results.unwrap();
+}
+
+#[test]
+#[ignore = "needs a wgpu adapter"]
+fn inbox() {
+    let mut harness = shell(COMPACT);
+    click(&mut harness, "Inbox");
+    harness.snapshot("inbox-compact");
+}

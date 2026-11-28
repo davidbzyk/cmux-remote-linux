@@ -9,7 +9,15 @@ version = 2
 unmaintained = "all"
 yanked = "deny"
 # Add an advisory id here only with a comment that says why and when to revisit.
-ignore = []
+ignore = [
+    # zvariant, zbus_names, and zvariant_derive were folded into zbus 6 and are no longer
+    # published on their own. They are "unmaintained" notices, not vulnerabilities. eframe's
+    # `accesskit` feature pulls them in through accesskit_unix (screen reader support over
+    # AT-SPI), which still uses zbus 5. Revisit when accesskit_unix moves to zbus 6.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; via accesskit_unix" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; via accesskit_unix" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; via accesskit_unix" },
+]
 
 [licenses]
 version = 2

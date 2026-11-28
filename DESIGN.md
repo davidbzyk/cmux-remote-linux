@@ -6,9 +6,9 @@ cmux Remote for Linux is a dense, calm terminal control surface. It keeps the lo
 app: the Tokyo Night command deck, where terminal content stays visually dominant and the
 controls read as compact keycaps layered above it.
 
-The iOS app's `ios/CmuxRemote/UI/CmuxTheme.swift` is the source of truth for the values
-below. The Rust names are the planned ones. The `theme` module arrives with the app shell
-(milestone M3).
+The iOS app's `ios/CmuxRemote/UI/CmuxTheme.swift` is the source of truth for the main color
+table below. Tokens that come from elsewhere (other Swift views, UIKit's system colors, or
+measurements) say where in their own tables. The `theme` module holds them all (milestone M3).
 
 ## 2. Color
 
@@ -38,13 +38,60 @@ below. The Rust names are the planned ones. The `theme` module arrives with the 
 | Accent purple | `theme::ACCENT_PURPLE` | `#9D7CD8` | Accent |
 | Selection fill | `theme::TERMINAL_SELECTION_FILL` | `#7AA2F7` at 38% | Terminal selection background |
 | Selection outline | `theme::TERMINAL_SELECTION_OUTLINE` | `#F1F2F8` at 92% | Non-color cue so selection reads on any ANSI background |
+| Selection control | `theme::TERMINAL_SELECTION_CONTROL` | Accent blue | Selection handles and controls |
 | Soft shadow | `theme::SOFT_SHADOW` | `#000000` at 45% | Cards |
 | Hard shadow | `theme::HARD_SHADOW` | `#000000` at 70% | Floating overlays |
+
+### Colors from other Swift files
+
+| Role | Rust token | Value | Source |
+|---|---|---:|---|
+| Danger border | `theme::DANGER_BORDER` | Accent red at 45% | `SettingsView.swift:177`, the UNPAIR THIS DEVICE border |
+| Error border | `theme::ERROR_BORDER` | Accent red at 50% | `WorkspaceListView.swift:64`, the action error banner |
+
+### iOS system colors
+
+The system controls that iOS draws itself (alerts, the action sheet, the sheet title, the
+switch, the stepper, and text field placeholders) use the iOS dark appearance values, since
+the design is always dark. None of these come from `CmuxTheme.swift`: they are UIKit's
+dark-appearance colors, which Apple does not publish as numbers. The values are the ones
+widely reproduced from UIKit (for example in Flutter's `CupertinoColors`), and none was
+measured from a capture unless the row says so.
+
+| Role | Rust token | Value | Usage |
+|---|---|---:|---|
+| Label | `theme::SYSTEM_LABEL` | `#FFFFFF` | Alert and sheet titles, stepper glyphs |
+| Secondary label | `theme::SYSTEM_SECONDARY_LABEL` | `#EBEBF5` at 60% | Action sheet title and message |
+| Tertiary label | `theme::SYSTEM_TERTIARY_LABEL` | `#EBEBF5` at 30% | Disabled stepper glyphs, the sheet grabber |
+| Placeholder | `theme::SYSTEM_PLACEHOLDER` | `#EBEBF5` at 30% | Text field placeholders |
+| Blue | `theme::SYSTEM_BLUE` | `#0A84FF` | Alert and Cancel buttons |
+| Red | `theme::SYSTEM_RED` | `#FF453A` | Destructive action sheet button |
+| Gray | `theme::SYSTEM_GRAY` | `#8E8E93` | Pull to refresh spinner |
+| Separator | `theme::SYSTEM_SEPARATOR` | `#545458` at 60% | Dialog hairlines, the stepper divider. Approximation of `UIColor.separator` (dark), not verified |
+| Fill | `theme::SYSTEM_FILL` | `#787880` at 36% | Switch track when off |
+| Quaternary fill | `theme::SYSTEM_QUATERNARY_FILL` | `#767680` at 18% | Stepper capsule, pressed dialog buttons |
+| Alert fill | `theme::SYSTEM_ALERT_FILL` | `#2C2C2E` | Alert and action sheet groups (opaque; egui has no blur) |
+| Alert field fill | `theme::SYSTEM_FIELD_FILL` | `#1C1C1E` | Text field inside an alert |
+| Backdrop | `theme::BACKDROP` | `#000000` at 40% | Dimming behind alerts, sheets, and the action sheet. UIKit's dimming view, approximate |
+| Switch knob | `theme::TOGGLE_KNOB` | `#FFFFFF` | The iOS switch knob |
 
 The palette follows Tokyo Night Storm, with `CANVAS` and `TERMINAL` taken from the darker
 Night variant. The legacy aliases in the Swift file (`card`, `glass`, `selectedGlass`,
 `terminalPanel`, `terminalChip`, `terminalMuted`, `terminalAccent`, `danger`) are not ported.
 Use the semantic names above.
+
+### Shape and type tokens
+
+| Token | Value | Source |
+|---|---:|---|
+| `theme::KEYCAP_RADIUS` | 6 | `CmuxTheme.swift:186`, keycaps and chips |
+| `theme::ROW_RADIUS` | 8 | `WorkspaceListView.swift:61`, `:187`, `:341`: the error banner, the filter bar, and the cards; also the tab highlight |
+| `theme::SECTION_RADIUS` | 10 | `SettingsView.swift:197`, Settings sections |
+| `theme::PANEL_RADIUS` | 12 | `CmuxTheme.swift:115`, the `cmuxHairline` default |
+| `theme::STEP_RADIUS` | 4 | `SettingsView.swift:357`, the tutorial step numbers |
+| `theme::BADGE_RADIUS` | 3 | `ContentView.swift:148` and `WorkspaceListView.swift:305`, unread badges |
+| `theme::DISPLAY_TRACKING` | 0.4 pt | `CmuxTheme.swift:98`, letter spacing of display text |
+| `theme::HAIRLINE_WIDTH` | 1 pt | `CmuxTheme.swift:119`, every `strokeBorder` |
 
 **Rule: no raw colors in view code.** If a view needs a color that has no token, add a
 semantic token to the theme module first, then use it.
