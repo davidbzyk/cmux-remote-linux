@@ -5,13 +5,16 @@
 //! the terminal itself arrive in M4.
 
 use eframe::egui::{
-    self, Align2, CursorIcon, Frame, Margin, Rect, Role, Sense, StrokeKind, Ui, WidgetInfo, vec2,
+    self, Align2, CursorIcon, Frame, Margin, Rect, Role, Sense, StrokeKind, Ui, vec2,
 };
 
 use crate::icons::Icon;
 use crate::theme::{self, Weight};
 use crate::view_model::ViewModel;
 use crate::widgets;
+
+/// The spacing of the header row and of the pill: `HStack(spacing: 8)`.
+const SPACING: f32 = 8.0;
 
 /// What the header asks the shell to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +51,13 @@ pub fn show(ui: &mut Ui, vm: &ViewModel) -> Option<ActiveEvent> {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = SPACING;
                 if widgets::header_square(ui, Icon::ChevronLeft, "Back").clicked() {
                     event = Some(ActiveEvent::Back);
                 }
-                let pill_width = ui.available_width() - 40.0 - 8.0;
+                // What is left after the back button, less the surfaces button and the
+                // spacing before it.
+                let pill_width = ui.available_width() - widgets::HEADER_SQUARE_SIDE - SPACING;
                 if workspace_pill(ui, vm, pill_width) {
                     event = Some(ActiveEvent::Back);
                 }
@@ -74,7 +79,7 @@ pub fn show(ui: &mut Ui, vm: &ViewModel) -> Option<ActiveEvent> {
 /// a `×` that also goes back. Returns true when the `×` was clicked.
 fn workspace_pill(ui: &mut Ui, vm: &ViewModel, width: f32) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(width.max(0.0), 40.0), Sense::hover());
-    let painter = ui.painter().clone();
+    let painter = ui.painter();
     painter.rect_filled(
         rect,
         theme::radius(theme::KEYCAP_RADIUS),
@@ -100,7 +105,7 @@ fn workspace_pill(ui: &mut Ui, vm: &ViewModel, width: f32) -> bool {
     let close_response = ui
         .interact(close_rect, ui.scope_id().with("pill-close"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    close_response.widget_info(|| WidgetInfo::labeled(Role::Label, true, "×"));
+    widgets::describe(&close_response, Role::Label, "×", true);
 
     let dot_color = if demo {
         theme::ACCENT_YELLOW
@@ -109,13 +114,10 @@ fn workspace_pill(ui: &mut Ui, vm: &ViewModel, width: f32) -> bool {
     };
     let dot =
         ui.fonts_mut(|f| f.layout_no_wrap("●".to_owned(), theme::display_font(11.0), dot_color));
+    let dot_size = dot.size();
     let mut x = inner.left();
-    painter.galley(
-        egui::pos2(x, y - dot.size().y / 2.0),
-        dot.clone(),
-        dot_color,
-    );
-    x += dot.size().x + 8.0;
+    painter.galley(egui::pos2(x, y - dot_size.y / 2.0), dot, dot_color);
+    x += dot_size.x + SPACING;
 
     // `DEMO`: display 9 on yellow, 5 by 2 pt padding, 3 pt corners.
     let badge = demo.then(|| {
@@ -123,27 +125,26 @@ fn workspace_pill(ui: &mut Ui, vm: &ViewModel, width: f32) -> bool {
             f.layout_no_wrap("DEMO".to_owned(), theme::display_font(9.0), theme::CANVAS)
         })
     });
-    let badge_width = badge.as_ref().map_or(0.0, |g| g.size().x + 10.0 + 8.0);
-    // `Spacer()` keeps its 8 pt minimum, with the 8 pt spacing on each side.
-    let name_max = (close_rect.left() - 8.0 - 8.0 - 8.0 - badge_width - x).max(0.0);
-    let name = current_name(vm).unwrap_or("no workspace").to_owned();
+    let badge_width = badge.as_ref().map_or(0.0, |g| g.size().x + 10.0 + SPACING);
+    // `Spacer()` keeps its minimum, with the spacing on each side.
+    let name_max =
+        (close_rect.left() - SPACING - widgets::SPACER_MIN - SPACING - badge_width - x).max(0.0);
+    let name = current_name(vm).unwrap_or("no workspace");
     let name_galley = ui.fonts_mut(|f| {
         let mut job = egui::text::LayoutJob::simple_singleline(
-            name.clone(),
+            name.to_owned(),
             theme::mono_font(13.0, Weight::Medium),
             theme::INK,
         );
         job.wrap = egui::text::TextWrapping::truncate_at_width(name_max);
         f.layout_job(job)
     });
-    let name_rect = Rect::from_min_size(
-        egui::pos2(x, y - name_galley.size().y / 2.0),
-        name_galley.size(),
-    );
-    painter.galley(name_rect.min, name_galley.clone(), theme::INK);
-    ui.interact(name_rect, ui.scope_id().with("pill-name"), Sense::hover())
-        .widget_info(move || WidgetInfo::labeled(Role::Label, true, name.clone()));
-    x += name_galley.size().x + 8.0;
+    let name_size = name_galley.size();
+    let name_rect = Rect::from_min_size(egui::pos2(x, y - name_size.y / 2.0), name_size);
+    painter.galley(name_rect.min, name_galley, theme::INK);
+    let name_response = ui.interact(name_rect, ui.scope_id().with("pill-name"), Sense::hover());
+    widgets::describe(&name_response, Role::Label, name, true);
+    x += name_size.x + SPACING;
 
     if let Some(galley) = badge {
         let badge_rect = Rect::from_min_size(
@@ -162,8 +163,9 @@ fn workspace_pill(ui: &mut Ui, vm: &ViewModel, width: f32) -> bool {
             theme::display_font(9.0),
             theme::CANVAS,
         );
-        ui.interact(badge_rect, ui.scope_id().with("pill-demo"), Sense::hover())
-            .widget_info(|| WidgetInfo::labeled(Role::Label, true, "Demo mode active"));
+        let badge_response =
+            ui.interact(badge_rect, ui.scope_id().with("pill-demo"), Sense::hover());
+        widgets::describe(&badge_response, Role::Label, "Demo mode active", true);
     }
     close_response.clicked()
 }

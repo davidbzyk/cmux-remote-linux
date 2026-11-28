@@ -8,21 +8,15 @@
 
 use eframe::egui::{
     self, Align2, CornerRadius, CursorIcon, Frame, Id, Margin, Order, Rect, Role, Sense,
-    StrokeKind, Ui, WidgetInfo, vec2,
+    StrokeKind, Ui, vec2,
 };
 
-use crate::anim::Spring;
+use crate::anim::SHEET_SPRING;
 use crate::layout::SizeClass;
 use crate::theme::{self, SystemWeight, Weight};
 use crate::view_model::{UiAction, WorkspacesState};
 use crate::widgets;
 
-/// Presentation and detent changes. UIKit does not publish its sheet curve; this is a
-/// critically damped spring of about the same length.
-pub const SHEET_SPRING: Spring = Spring {
-    response: 0.42,
-    damping_fraction: 1.0,
-};
 /// Height of a navigation bar in a sheet.
 pub const NAV_BAR_HEIGHT: f32 = 56.0;
 /// Gap above a sheet at the large detent.
@@ -38,9 +32,10 @@ const GRABBER_TOP: f32 = 5.0;
 const DISMISS_DRAG: f32 = 80.0;
 
 /// The detents of `.presentationDetents([.medium, .large])`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Detent {
     /// Half the window height. The sheet opens here.
+    #[default]
     Medium,
     /// The full window height, less a small gap.
     Large,
@@ -54,7 +49,7 @@ struct Motion {
 }
 
 /// The sheet's state between frames.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Sheet {
     detent: Detent,
     /// The top edge the sheet is moving to or resting at; `None` until the first frame.
@@ -63,18 +58,6 @@ pub struct Sheet {
     /// Pointer y and sheet top when a title bar drag began.
     drag: Option<(f32, f32)>,
     closing: bool,
-}
-
-impl Default for Sheet {
-    fn default() -> Self {
-        Self {
-            detent: Detent::Medium,
-            top: None,
-            motion: None,
-            drag: None,
-            closing: false,
-        }
-    }
 }
 
 impl Sheet {
@@ -117,7 +100,7 @@ fn resting_rect(screen: Rect, size_class: SizeClass, detent: Detent) -> Rect {
 
 /// Draws the sheet over `screen`.
 pub fn show(ui: &mut Ui, screen: Rect, state: &WorkspacesState, sheet: &mut Sheet) -> DrawerOutput {
-    let ctx = ui.ctx().clone();
+    let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
     let size_class = SizeClass::from_width(screen.width());
     let mut output = DrawerOutput::default();
@@ -164,14 +147,14 @@ pub fn show(ui: &mut Ui, screen: Rect, state: &WorkspacesState, sheet: &mut Shee
 
     // How far the sheet is up, for the dimming.
     let travel = (screen.bottom() - rest.top()).max(1.0);
-    let shown = ((screen.bottom() - top) / travel).clamp(0.0, 1.0);
+    let raised = ((screen.bottom() - top) / travel).clamp(0.0, 1.0);
     let backdrop = egui::Area::new(Id::unique("SurfaceSheetBackdrop"))
         .order(Order::Middle)
         .fixed_pos(screen.min)
-        .show(&ctx, |ui| {
+        .show(ctx, |ui| {
             let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter()
-                .rect_filled(rect, 0.0, theme::BACKDROP.gamma_multiply(shown));
+                .rect_filled(rect, 0.0, theme::BACKDROP.gamma_multiply(raised));
             response
         });
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -192,7 +175,7 @@ pub fn show(ui: &mut Ui, screen: Rect, state: &WorkspacesState, sheet: &mut Shee
     egui::Area::new(Id::unique("SurfaceSheet"))
         .order(Order::Foreground)
         .fixed_pos(panel.min)
-        .show(&ctx, |ui| {
+        .show(ctx, |ui| {
             ui.set_min_size(panel.size());
             ui.set_max_size(panel.size());
             ui.painter().rect_filled(panel, corners, theme::CANVAS);
@@ -310,8 +293,6 @@ fn surface_button(ui: &mut Ui, title: &str) -> egui::Response {
     const PAD_X: f32 = 12.0;
     const PAD_Y: f32 = 10.0;
     const SPACING: f32 = 10.0;
-    /// The default minimum length of a `Spacer()`.
-    const SPACER_MIN: f32 = 8.0;
     let width = ui.available_width();
     let marker = ui.fonts_mut(|f| {
         f.layout_no_wrap(
@@ -320,8 +301,9 @@ fn surface_button(ui: &mut Ui, title: &str) -> egui::Response {
             theme::ACCENT_GREEN,
         )
     });
+    let marker_size = marker.size();
     let title_width =
-        (width - 2.0 * PAD_X - marker.size().x - SPACING - SPACING - SPACER_MIN).max(0.0);
+        (width - 2.0 * PAD_X - marker_size.x - SPACING - SPACING - widgets::SPACER_MIN).max(0.0);
     let title_galley = ui.fonts_mut(|f| {
         f.layout(
             title.to_owned(),
@@ -330,10 +312,10 @@ fn surface_button(ui: &mut Ui, title: &str) -> egui::Response {
             title_width,
         )
     });
-    let height = title_galley.size().y.max(marker.size().y) + 2.0 * PAD_Y;
+    let title_size = title_galley.size();
+    let height = title_size.y.max(marker_size.y) + 2.0 * PAD_Y;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let label = title.to_owned();
-    response.widget_info(move || WidgetInfo::labeled(Role::Button, true, label.clone()));
+    widgets::describe(&response, Role::Button, title, true);
     let painter = ui.painter();
     painter.rect_filled(rect, theme::radius(theme::KEYCAP_RADIUS), theme::SURFACE);
     painter.rect_stroke(
@@ -344,14 +326,14 @@ fn surface_button(ui: &mut Ui, title: &str) -> egui::Response {
     );
     let y = rect.center().y;
     painter.galley(
-        egui::pos2(rect.left() + PAD_X, y - marker.size().y / 2.0),
-        marker.clone(),
+        egui::pos2(rect.left() + PAD_X, y - marker_size.y / 2.0),
+        marker,
         theme::ACCENT_GREEN,
     );
     painter.galley(
         egui::pos2(
-            rect.left() + PAD_X + marker.size().x + SPACING,
-            y - title_galley.size().y / 2.0,
+            rect.left() + PAD_X + marker_size.x + SPACING,
+            y - title_size.y / 2.0,
         ),
         title_galley,
         theme::INK,

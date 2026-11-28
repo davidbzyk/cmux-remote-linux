@@ -150,20 +150,15 @@ pub fn show(
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(pull_offset);
             Frame::new()
-                .inner_margin(Margin {
-                    left: 18,
-                    right: 18,
-                    top: 16,
-                    bottom: 40,
-                })
+                .inner_margin(widgets::PAGE_MARGIN)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 18.0;
                     header(ui, vm, state);
                     search_bar(ui, state);
                     list(ui, vm, state, actions);
-                    if let Some(error) = vm.workspace_activity.action_error.clone() {
-                        error_banner(ui, &error);
+                    if let Some(error) = &vm.workspace_activity.action_error {
+                        error_banner(ui, error);
                     }
                     if filtered(&vm.workspaces.workspaces, &state.search_text).is_empty() {
                         empty_state(ui);
@@ -290,11 +285,8 @@ fn list(ui: &mut Ui, vm: &mut ViewModel, state: &mut WorkspacesUi, actions: &mut
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
         widgets::rule(ui, Some("workspaces"));
-        let rows: Vec<WorkspaceRow> = filtered(&vm.workspaces.workspaces, &state.search_text)
-            .into_iter()
-            .cloned()
-            .collect();
-        for workspace in rows {
+        // The rows are borrowed, not copied: this runs every frame.
+        for workspace in filtered(&vm.workspaces.workspaces, &state.search_text) {
             let card = CardModel {
                 surface_count: vm.workspaces.surface_count(&workspace.id),
                 unread_count: vm
@@ -309,7 +301,7 @@ fn list(ui: &mut Ui, vm: &mut ViewModel, state: &mut WorkspacesUi, actions: &mut
                 is_closing: vm.workspace_activity.closing_workspace_id.as_deref()
                     == Some(workspace.id.as_str()),
             };
-            match workspace_card(ui, &workspace, &card) {
+            match workspace_card(ui, workspace, &card) {
                 Some(CardEvent::Select) => {
                     vm.workspaces.selected_id = Some(workspace.id.clone());
                     actions.push(UiAction::SelectWorkspace {
@@ -347,9 +339,11 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
     const PAD_X: f32 = 14.0;
     const GAP: f32 = 10.0;
     const BUTTON: f32 = 34.0;
+    /// The gap between the name and the count line.
+    const LINE_GAP: f32 = 4.0;
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::hover());
-    let painter = ui.painter().clone();
+    let painter = ui.painter();
     let fill = if card.is_selected {
         theme::SURFACE_RAISED
     } else {
@@ -384,10 +378,9 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
             Sense::click(),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
-    let name = workspace.name.clone();
-    let selected = card.is_selected;
-    main_response
-        .widget_info(move || WidgetInfo::selected(Role::Button, true, selected, name.clone()));
+    main_response.widget_info(|| {
+        WidgetInfo::selected(Role::Button, true, card.is_selected, &workspace.name)
+    });
     if main_response.clicked() {
         event = Some(CardEvent::Select);
     }
@@ -407,14 +400,15 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
         theme::radius(theme::KEYCAP_RADIUS),
         theme::SURFACE_SUNKEN,
     );
+    let index_border = if card.is_selected {
+        theme::ACCENT_GREEN
+    } else {
+        theme::DIVIDER
+    };
     painter.rect_stroke(
         index_rect,
         theme::radius(theme::KEYCAP_RADIUS),
-        theme::hairline(if card.is_selected {
-            theme::ACCENT_GREEN
-        } else {
-            theme::DIVIDER
-        }),
+        theme::hairline(index_border),
         StrokeKind::Inside,
     );
     widgets::display_mark(
@@ -427,7 +421,7 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
 
     // Inside the row button: `HStack(spacing: 14) { index; name; Spacer(); badge; arrow }`.
     let mut trailing = main.right();
-    let mut trailing_items = 0;
+    let mut has_trailing_item = false;
     if card.is_selected {
         let arrow = ui.fonts_mut(|f| {
             f.layout_no_wrap(
@@ -442,10 +436,10 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
             arrow,
             theme::ACCENT_GREEN,
         );
-        trailing_items += 1;
+        has_trailing_item = true;
     }
     if card.unread_count > 0 {
-        if trailing_items > 0 {
+        if has_trailing_item {
             trailing -= ROW_SPACING;
         }
         let size = widgets::badge_size(ui, card.unread_count);
@@ -458,16 +452,16 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
             badge,
             ("WorkspaceBadge", &workspace.id),
             card.unread_count,
-            format!("{} unread notifications", card.unread_count),
+            &format!("{} unread notifications", card.unread_count),
         );
         trailing -= size.x;
-        trailing_items += 1;
+        has_trailing_item = true;
     }
     // The spacer keeps its default minimum length, with the row spacing on each side.
-    let name_right = if trailing_items > 0 {
-        trailing - ROW_SPACING - SPACER_MIN - ROW_SPACING
+    let name_right = if has_trailing_item {
+        trailing - ROW_SPACING - widgets::SPACER_MIN - ROW_SPACING
     } else {
-        trailing - ROW_SPACING - SPACER_MIN
+        trailing - ROW_SPACING - widgets::SPACER_MIN
     };
 
     // Name and surface count.
@@ -487,17 +481,19 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
             theme::MUTED,
         )
     });
-    let block = name_galley.size().y + 4.0 + count_galley.size().y.max(surfaces_galley.size().y);
+    let name_height = name_galley.size().y;
+    let count_size = count_galley.size();
+    let block = name_height + LINE_GAP + count_size.y.max(surfaces_galley.size().y);
     let top = inner.center().y - block / 2.0;
-    painter.galley(egui::pos2(text_left, top), name_galley.clone(), theme::INK);
-    let second = top + name_galley.size().y + 4.0;
+    painter.galley(egui::pos2(text_left, top), name_galley, theme::INK);
+    let second = top + name_height + LINE_GAP;
     painter.galley(
         egui::pos2(text_left, second),
-        count_galley.clone(),
+        count_galley,
         theme::ACCENT_BLUE,
     );
     painter.galley(
-        egui::pos2(text_left + count_galley.size().x + 6.0, second),
+        egui::pos2(text_left + count_size.x + 6.0, second),
         surfaces_galley,
         theme::MUTED,
     );
@@ -533,8 +529,6 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
 
 /// Spacing of the row button's `HStack`.
 const ROW_SPACING: f32 = 14.0;
-/// The minimum length of a `Spacer()` with no `minLength`: the default spacing, 8 pt.
-const SPACER_MIN: f32 = 8.0;
 /// The name's `.minimumScaleFactor(0.82)`.
 const NAME_MIN_SCALE: f32 = 0.82;
 

@@ -5,7 +5,7 @@
 use std::io::{ErrorKind, Write};
 use std::process::ExitCode;
 
-use cmux_remote::cli::{self, Command};
+use cmux_remote::cli::{self, Command, Options};
 
 fn main() -> ExitCode {
     let env = std::env::var("CMUX_SKIP_SPLASH").ok();
@@ -15,18 +15,22 @@ fn main() -> ExitCode {
             env!("CARGO_PKG_VERSION")
         )),
         Ok(Command::Help) => write_out(cli::USAGE),
-        Ok(Command::Run(options)) => match cmux_remote::app::run(options) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                write_err(&format!(
-                    "cmux-remote: could not open the window: {error}\n"
-                ));
-                ExitCode::FAILURE
-            }
-        },
+        Ok(Command::Run(options)) => run_app(options),
         Err(error) => {
             write_err(&format!("cmux-remote: {error}\n{}", cli::USAGE));
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run_app(options: Options) -> ExitCode {
+    match cmux_remote::app::run(options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            write_err(&format!(
+                "cmux-remote: could not open the window: {error}\n"
+            ));
+            ExitCode::FAILURE
         }
     }
 }

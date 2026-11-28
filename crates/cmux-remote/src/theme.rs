@@ -90,9 +90,10 @@ pub const SYSTEM_SECONDARY_LABEL: Color32 =
 /// `UIColor.tertiaryLabel`: #EBEBF5 at 30%. Disabled stepper glyphs and the sheet grabber.
 pub const SYSTEM_TERTIARY_LABEL: Color32 =
     Color32::from_rgba_unmultiplied_const(0xEB, 0xEB, 0xF5, 77);
-/// `UIColor.placeholderText`: #EBEBF5 at 30%. Text field placeholders; the iPhone
-/// screenshot `docs/screenshots/workspaces-empty.png` measures #5C5F6E on the sunken fill.
-pub const SYSTEM_PLACEHOLDER: Color32 = Color32::from_rgba_unmultiplied_const(0xEB, 0xEB, 0xF5, 77);
+/// `UIColor.placeholderText`: the same #EBEBF5 at 30% as the tertiary label. Text field
+/// placeholders; the iPhone screenshot `docs/screenshots/workspaces-empty.png` measures #5C5F6E
+/// on the sunken fill.
+pub const SYSTEM_PLACEHOLDER: Color32 = SYSTEM_TERTIARY_LABEL;
 /// `UIColor.systemBlue`: alert and action sheet buttons. The app sets no accent color.
 pub const SYSTEM_BLUE: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
 /// `UIColor.systemRed`: destructive action sheet buttons.
@@ -130,8 +131,6 @@ pub const ROW_RADIUS: u8 = 8;
 pub const SECTION_RADIUS: u8 = 10;
 /// Default corner radius of hairline-bordered panels and the tab bar.
 pub const PANEL_RADIUS: u8 = 12;
-/// Corner radius of cards.
-pub const CARD_RADIUS: u8 = 14;
 /// Corner radius of the numbered tutorial steps.
 pub const STEP_RADIUS: u8 = 4;
 /// Corner radius of unread badges.
@@ -151,16 +150,6 @@ pub fn hairline(color: Color32) -> Stroke {
 /// A uniform corner radius.
 pub fn radius(r: u8) -> CornerRadius {
     CornerRadius::same(r)
-}
-
-/// Shadow under cards (`cmuxCard`: radius 18, y 10).
-pub fn card_shadow() -> Shadow {
-    Shadow {
-        offset: [0, 10],
-        blur: 36,
-        spread: 0,
-        color: SOFT_SHADOW,
-    }
 }
 
 /// Shadow under floating overlays such as the tab bar (radius 24, y 12).

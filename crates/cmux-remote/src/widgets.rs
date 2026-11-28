@@ -1,6 +1,6 @@
 //! Shared controls, ported from the styles in `CmuxTheme.swift` and the private helpers of
-//! the iOS views (`CmuxRule`, `CmuxChip`, `cmuxCard`, the bracketed action buttons, the icon
-//! buttons, and the unread badge).
+//! the iOS views (`CmuxRule`, the bracketed action buttons, the icon buttons, and the unread
+//! badge).
 
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Frame, Margin, Rect, Response, RichText, Role, Sense,
@@ -10,10 +10,22 @@ use eframe::egui::{
 use crate::icons::{self, Icon};
 use crate::theme::{self, Weight};
 
-/// Gives a custom-painted control an accessible role and label.
-fn describe(response: &Response, kind: Role, label: &str, enabled: bool) {
-    let label = label.to_owned();
-    response.widget_info(move || WidgetInfo::labeled(kind, enabled, label.clone()));
+/// The default minimum length of a `Spacer()`: the default spacing, 8 pt.
+pub const SPACER_MIN: f32 = 8.0;
+
+/// Padding of the Workspaces and Settings screens: 18 pt at the sides, 16 pt at the top, and
+/// 40 pt at the bottom.
+pub const PAGE_MARGIN: Margin = Margin {
+    left: 18,
+    right: 18,
+    top: 16,
+    bottom: 40,
+};
+
+/// Gives a custom-painted control an accessible role and label. egui reads the label only when
+/// accessibility or a debug view asks for it, or on a click or focus event.
+pub fn describe(response: &Response, kind: Role, label: &str, enabled: bool) {
+    response.widget_info(|| WidgetInfo::labeled(kind, enabled, label));
 }
 
 /// Gives a widget the identifier the iOS view sets with `.accessibilityIdentifier`, so UI
@@ -142,15 +154,6 @@ pub fn panel_frame(corner: u8) -> Frame {
     bordered_frame(theme::SURFACE, theme::DIVIDER, corner, Margin::same(14))
 }
 
-/// `cmuxCard`: a surface card with a hairline border and a soft shadow.
-pub fn card_frame() -> Frame {
-    Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(theme::hairline(theme::DIVIDER))
-        .corner_radius(theme::radius(theme::CARD_RADIUS))
-        .shadow(theme::card_shadow())
-}
-
 /// Colors of a full-width bracketed action button.
 #[derive(Debug, Clone, Copy)]
 pub struct ButtonColors {
@@ -232,6 +235,9 @@ pub fn action_button(
     }
 }
 
+/// The side of the square icon button in the ACTIVE header.
+pub const HEADER_SQUARE_SIDE: f32 = 40.0;
+
 /// The square icon button in a screen header (`IconButton`): 36 pt, raised, hairline border.
 pub fn header_icon_button(ui: &mut Ui, icon: Icon, label: &str) -> Response {
     square_button(
@@ -254,7 +260,7 @@ pub fn header_square(ui: &mut Ui, icon: Icon, label: &str) -> Response {
         ui,
         icon,
         label,
-        40.0,
+        HEADER_SQUARE_SIDE,
         16.0,
         theme::SURFACE_SUNKEN,
         theme::INK,
@@ -349,14 +355,14 @@ pub fn badge_text(count: usize) -> String {
     }
 }
 
+/// The laid out text of an unread badge: canvas-colored display text at 9 pt.
+fn badge_galley(ui: &Ui, shown: &str) -> std::sync::Arc<egui::Galley> {
+    one_line(ui, theme::display(shown, 9.0), theme::CANVAS, f32::INFINITY)
+}
+
 /// The size an unread badge needs.
 pub fn badge_size(ui: &Ui, count: usize) -> Vec2 {
-    let galley = one_line(
-        ui,
-        theme::display(badge_text(count), 9.0),
-        theme::CANVAS,
-        f32::INFINITY,
-    );
+    let galley = badge_galley(ui, &badge_text(count));
     vec2((galley.size().x + 10.0).max(18.0), 18.0)
 }
 
@@ -364,21 +370,16 @@ pub fn badge_size(ui: &Ui, count: usize) -> Vec2 {
 ///
 /// Its accessible name is `label`, as in the iOS `accessibilityLabel`, and its value is the
 /// text shown on it. `id_salt` must be unique within `ui`.
-pub fn paint_badge(ui: &Ui, rect: Rect, id_salt: impl egui::AsIdSalt, count: usize, label: String) {
+pub fn paint_badge(ui: &Ui, rect: Rect, id_salt: impl egui::AsIdSalt, count: usize, label: &str) {
     let shown = badge_text(count);
-    let galley = one_line(
-        ui,
-        theme::display(&shown, 9.0),
-        theme::CANVAS,
-        f32::INFINITY,
-    );
+    let galley = badge_galley(ui, &shown);
     let painter = ui.painter();
     painter.rect_filled(rect, theme::radius(theme::BADGE_RADIUS), theme::ACCENT_RED);
     painter.galley(rect.center() - galley.size() / 2.0, galley, theme::CANVAS);
     // `Role::Label` would replace the name with the value, so the badge is a status node.
     ui.interact(rect, ui.scope_id().with(id_salt), Sense::hover())
-        .widget_info(move || {
-            let mut info = WidgetInfo::labeled(Role::Status, true, label.clone());
+        .widget_info(|| {
+            let mut info = WidgetInfo::labeled(Role::Status, true, label);
             info.current_text_value = Some(shown.clone());
             info
         });
@@ -467,8 +468,7 @@ pub fn text_field(
                 .frame(Frame::NONE)
                 .desired_width(f32::INFINITY);
             let response = ui.add(edit);
-            let label = style.label.clone();
-            response.widget_info(move || WidgetInfo::labeled(Role::TextInput, true, label.clone()));
+            describe(&response, Role::TextInput, &style.label, true);
             response
         })
         .inner
@@ -492,8 +492,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         response.mark_changed();
     }
     let value = *on;
-    let label = label.to_owned();
-    response.widget_info(move || WidgetInfo::selected(Role::CheckBox, true, value, label.clone()));
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, value, label));
     if ui.is_rect_visible(rect) {
         let t = ui
             .ctx()
@@ -543,7 +542,7 @@ pub fn stepper(
     let half = vec2(size.x / 2.0, size.y);
     let minus_rect = Rect::from_min_size(rect.min, half);
     let plus_rect = Rect::from_min_size(rect.min + vec2(size.x / 2.0, 0.0), half);
-    let painter = ui.painter().clone();
+    let painter = ui.painter();
     painter.rect_filled(rect, theme::radius(u8::MAX), theme::SYSTEM_QUATERNARY_FILL);
     painter.line_segment(
         [
@@ -581,14 +580,20 @@ pub fn stepper(
             }
         }
         let stroke = Stroke::new(GLYPH_STROKE, stepper_glyph_color(can_move));
-        let c = segment.center();
+        let center = segment.center();
         painter.line_segment(
-            [c - vec2(GLYPH / 2.0, 0.0), c + vec2(GLYPH / 2.0, 0.0)],
+            [
+                center - vec2(GLYPH / 2.0, 0.0),
+                center + vec2(GLYPH / 2.0, 0.0),
+            ],
             stroke,
         );
         if delta > 0 {
             painter.line_segment(
-                [c - vec2(0.0, GLYPH / 2.0), c + vec2(0.0, GLYPH / 2.0)],
+                [
+                    center - vec2(0.0, GLYPH / 2.0),
+                    center + vec2(0.0, GLYPH / 2.0),
+                ],
                 stroke,
             );
         }
@@ -650,40 +655,16 @@ pub fn refresh_spinner(
     }
 }
 
-/// `CmuxChip`: a keycap-style label with 10 by 6 pt padding and 6 pt corners.
-pub fn chip(
-    ui: &mut Ui,
-    text: &str,
-    tint: Color32,
-    foreground: Color32,
-    pressed: bool,
-) -> Response {
-    let galley = one_line(ui, theme::display(text, 11.0), foreground, f32::INFINITY);
-    let size = galley.size() + vec2(20.0, 12.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    describe(&response, Role::Button, text, true);
-    let fill = if pressed { theme::SURFACE_SUNKEN } else { tint };
-    let painter = ui.painter();
-    painter.rect_filled(rect, theme::radius(theme::KEYCAP_RADIUS), fill);
-    painter.rect_stroke(
-        rect,
-        theme::radius(theme::KEYCAP_RADIUS),
-        theme::hairline(theme::DIVIDER),
-        StrokeKind::Inside,
-    );
-    painter.galley(rect.center() - galley.size() / 2.0, galley, foreground);
-    response
-}
-
 /// Mixes two opaque colors; `t` is clamped to 0..=1. SwiftUI interpolates a color this way
 /// when an animation changes `foregroundStyle`.
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| {
-        let v = f32::from(x) + (f32::from(y) - f32::from(x)) * t.clamp(0.0, 1.0);
+        let blended = f32::from(x) + (f32::from(y) - f32::from(x)) * t;
         // The value stays within 0..=255 because t is clamped.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let v = v.round() as u8;
-        v
+        let byte = blended.round() as u8;
+        byte
     };
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
@@ -698,11 +679,6 @@ pub fn display_mark(ui: &Ui, pos: egui::Pos2, text: &str, size: f32, color: Colo
         theme::display_font(size),
         color,
     );
-}
-
-/// A hairline stroke in the divider color.
-pub fn divider_stroke() -> Stroke {
-    theme::hairline(theme::DIVIDER)
 }
 
 #[cfg(test)]

@@ -73,12 +73,7 @@ pub fn show(ui: &mut Ui, vm: &mut ViewModel, bottom_inset: f32, actions: &mut Ve
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             Frame::new()
-                .inner_margin(Margin {
-                    left: 18,
-                    right: 18,
-                    top: 16,
-                    bottom: 40,
-                })
+                .inner_margin(widgets::PAGE_MARGIN)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 18.0;

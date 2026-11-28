@@ -17,6 +17,14 @@ pub const TAB_SPRING: Spring = Spring {
     damping_fraction: 0.86,
 };
 
+/// Sheet presentation and detent changes, shared by the surface drawer and the action sheet.
+/// UIKit does not publish its sheet curve; this is a critically damped spring of about the
+/// same length.
+pub const SHEET_SPRING: Spring = Spring {
+    response: 0.42,
+    damping_fraction: 1.0,
+};
+
 /// How close to its target a spring must stay to count as settled.
 const SETTLE_TOLERANCE: f64 = 0.001;
 

@@ -20,8 +20,6 @@ pub enum Icon {
     GearshapeFill,
     /// `plus`.
     Plus,
-    /// `minus`.
-    Minus,
     /// `pencil`.
     Pencil,
     /// `xmark`.
@@ -46,10 +44,9 @@ pub enum Icon {
 /// the terminal, the hole of the gear) in it.
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, cutout: Color32) {
     let side = rect.width().min(rect.height());
-    let r = Rect::from_center_size(rect.center(), vec2(side, side));
-    let at = |x: f32, y: f32| pos2(r.left() + x * side, r.top() + y * side);
-    let w = (side * 0.13).max(1.5);
-    let stroke = Stroke::new(w, color);
+    let square = Rect::from_center_size(rect.center(), vec2(side, side));
+    let at = |x: f32, y: f32| pos2(square.left() + x * side, square.top() + y * side);
+    let stroke = Stroke::new((side * 0.13).max(1.5), color);
     let thin = Stroke::new((side * 0.09).max(1.2), color);
 
     match icon {
@@ -89,7 +86,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, cutout: 
             }
         }
         Icon::GearshapeFill => {
-            let center = r.center();
+            let center = square.center();
             let teeth = 8;
             let outer = side * 0.48;
             let inner = side * 0.36;
@@ -114,9 +111,6 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, cutout: 
             painter.line_segment([at(0.5, 0.14), at(0.5, 0.86)], stroke);
             painter.line_segment([at(0.14, 0.5), at(0.86, 0.5)], stroke);
         }
-        Icon::Minus => {
-            painter.line_segment([at(0.14, 0.5), at(0.86, 0.5)], stroke);
-        }
         Icon::Pencil => {
             painter.line_segment([at(0.22, 0.78), at(0.80, 0.20)], stroke);
             painter.add(Shape::convex_polygon(
@@ -130,7 +124,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, cutout: 
             painter.line_segment([at(0.8, 0.2), at(0.2, 0.8)], stroke);
         }
         Icon::ArrowClockwise => {
-            let center = r.center();
+            let center = square.center();
             let radius = side * 0.34;
             let start = -PI / 2.0 + 0.5;
             let end = start + TAU * 0.82;
@@ -164,7 +158,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, cutout: 
             ));
         }
         Icon::CheckmarkSealFill => {
-            let center = r.center();
+            let center = square.center();
             let bumps = 12;
             let points: Vec<Pos2> = (0..bumps * 2)
                 .map(|i| {

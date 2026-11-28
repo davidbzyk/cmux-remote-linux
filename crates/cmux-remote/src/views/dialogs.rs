@@ -11,11 +11,10 @@
 //! cancels both, as with a hardware keyboard on iPad, and Enter confirms an alert.
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, Frame, Id, Key, Modal, Rect, Role, Sense, Ui, Vec2,
-    WidgetInfo, vec2,
+    self, Align2, Color32, CursorIcon, Frame, Id, Key, Modal, Rect, Role, Sense, Ui, Vec2, vec2,
 };
 
-use crate::anim::{self, Spring};
+use crate::anim::{self, SHEET_SPRING};
 use crate::layout::SizeClass;
 use crate::theme::{self, SystemWeight};
 use crate::views::tab_bar;
@@ -33,11 +32,6 @@ pub const SHEET_BUTTON_HEIGHT: f32 = 57.0;
 pub const SHEET_MARGIN: f32 = 8.0;
 /// How long an alert takes to fade in.
 const ALERT_FADE: f64 = 0.25;
-/// The action sheet's rise; UIKit does not publish its curve.
-const SHEET_RISE: Spring = Spring {
-    response: 0.42,
-    damping_fraction: 1.0,
-};
 
 /// What the user did with a dialog this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +67,7 @@ fn dialog_button(ui: &mut Ui, rect: Rect, label: &str, font: egui::FontId, color
             Sense::click(),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
-    let name = label.to_owned();
-    response.widget_info(move || WidgetInfo::labeled(Role::Button, true, name.clone()));
+    widgets::describe(&response, Role::Button, label, true);
     if response.is_pointer_button_down_on() {
         ui.painter()
             .rect_filled(rect, 0.0, theme::SYSTEM_QUATERNARY_FILL);
@@ -97,9 +90,9 @@ pub fn text_prompt(
     text: &mut String,
     confirm_label: &str,
 ) -> DialogOutcome {
-    let ctx = ui.ctx().clone();
+    let ctx = ui.ctx();
     let id = Id::unique(id);
-    let elapsed = open_for(&ctx, id);
+    let elapsed = open_for(ctx, id);
     // Opacity in 0..=1, narrowed for drawing.
     #[allow(clippy::cast_possible_truncation)]
     let fade = anim::ease_out(elapsed / ALERT_FADE) as f32;
@@ -115,7 +108,7 @@ pub fn text_prompt(
                 .corner_radius(theme::radius(DIALOG_RADIUS)),
         )
         .backdrop_color(theme::BACKDROP.gamma_multiply(fade))
-        .show(&ctx, |ui| {
+        .show(ctx, |ui| {
             ui.set_opacity(fade);
             ui.set_width(ALERT_WIDTH);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -184,7 +177,7 @@ pub fn text_prompt(
     if outcome == DialogOutcome::Open && ctx.input(|i| i.key_pressed(Key::Escape)) {
         outcome = DialogOutcome::Cancelled;
     }
-    forget(&ctx, id, outcome);
+    forget(ctx, id, outcome);
     outcome
 }
 
@@ -196,15 +189,15 @@ pub fn confirm(
     message: &str,
     destructive_label: &str,
 ) -> DialogOutcome {
-    let ctx = ui.ctx().clone();
+    let ctx = ui.ctx();
     let id = Id::unique(id);
     let screen = ctx.content_rect();
     let compact = SizeClass::from_width(screen.width()) == SizeClass::Compact;
-    let elapsed = open_for(&ctx, id);
+    let elapsed = open_for(ctx, id);
     // Progress in 0..=1, narrowed for drawing.
     #[allow(clippy::cast_possible_truncation)]
-    let rise = SHEET_RISE.value(elapsed) as f32;
-    if elapsed < SHEET_RISE.settle_time() {
+    let rise = SHEET_SPRING.value(elapsed) as f32;
+    if elapsed < SHEET_SPRING.settle_time() {
         ctx.request_repaint();
     }
 
@@ -254,7 +247,7 @@ pub fn confirm(
             Modal::default_area(id)
                 .anchor(Align2::LEFT_TOP, vec2(screen.center().x - width / 2.0, top)),
         )
-        .show(&ctx, |ui| {
+        .show(ctx, |ui| {
             ui.set_opacity(fade);
             let (area, _) = ui.allocate_exact_size(vec2(width, total), Sense::hover());
             let painter = ui.painter().clone();
@@ -265,23 +258,23 @@ pub fn confirm(
                 theme::SYSTEM_ALERT_FILL,
             );
             let mut y = group.top() + 14.0;
-            for galley in [title_galley.clone(), message_galley.clone()] {
+            for galley in [title_galley, message_galley] {
+                let size = galley.size();
                 painter.galley(
-                    egui::pos2(group.center().x - galley.size().x / 2.0, y),
-                    galley.clone(),
+                    egui::pos2(group.center().x - size.x / 2.0, y),
+                    galley,
                     theme::SYSTEM_SECONDARY_LABEL,
                 );
-                y += galley.size().y + 4.0;
+                y += size.y + 4.0;
             }
             // The title and message are labels for screen readers.
             for text in [title, message] {
-                let label = text.to_owned();
-                ui.interact(
+                let response = ui.interact(
                     Rect::from_min_size(group.min, vec2(width, header_height)),
                     ui.scope_id().with(("dialog-text", text)),
                     Sense::hover(),
-                )
-                .widget_info(move || WidgetInfo::labeled(Role::Label, true, label.clone()));
+                );
+                widgets::describe(&response, Role::Label, text, true);
             }
             let button = Rect::from_min_size(
                 egui::pos2(group.left(), group.top() + header_height),
@@ -322,6 +315,6 @@ pub fn confirm(
     if outcome == DialogOutcome::Open && modal.should_close() {
         outcome = DialogOutcome::Cancelled;
     }
-    forget(&ctx, id, outcome);
+    forget(ctx, id, outcome);
     outcome
 }

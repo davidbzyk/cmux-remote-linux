@@ -100,14 +100,15 @@ impl SplashState {
         let now = ui.input(|i| i.time);
         let started = *self.started_at.get_or_insert(now);
         let elapsed = now - started;
-        if elapsed >= total_duration() {
+        let total = total_duration();
+        if elapsed >= total {
             return true;
         }
 
         let all = lines();
         let count = revealed_lines(elapsed);
         let caret_on = (elapsed / CARET_INTERVAL).floor().rem_euclid(2.0) < 1.0;
-        let dissolve_start = total_duration() - CROSSFADE_DELAY;
+        let dissolve_start = total - CROSSFADE_DELAY;
         let opacity = if elapsed >= dissolve_start {
             // `.animation(.easeOut(duration: 0.18), value: prepareDissolve)`. Narrowing to
             // f32 for an opacity in 0..=1 is intended.
@@ -163,10 +164,10 @@ fn show_line(ui: &mut Ui, line: &Line, caret_on: bool) {
             14.0,
         ),
         Style::Meta => {
-            ui.label(theme::mono(line.body.clone(), 11.0, Weight::Regular).color(theme::MUTED));
+            ui.label(theme::mono(&line.body, 11.0, Weight::Regular).color(theme::MUTED));
         }
         Style::Divider => {
-            ui.label(theme::display(line.body.clone(), 12.0).color(theme::DIVIDER));
+            ui.label(theme::display(&line.body, 12.0).color(theme::DIVIDER));
         }
         Style::StepOk => segments(
             ui,

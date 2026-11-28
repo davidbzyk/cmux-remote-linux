@@ -66,6 +66,9 @@ fn icon(tab: Tab) -> Icon {
     }
 }
 
+/// Space between a tab's symbol and its label (`VStack(spacing: 4)`).
+const ICON_LABEL_SPACING: f32 = 4.0;
+
 /// The size of each tab's 18 pt semibold SF Symbol, and the side of the square its stand-in
 /// is painted in so the shape covers that size. Measured from the tab bar in
 /// `docs/screenshots/workspaces-empty.png`. The symbols differ in height, so the labels under
@@ -106,7 +109,7 @@ pub fn show(
     ui.set_opacity(ui.opacity() * (1.0 - hide).clamp(0.0, 1.0));
     let interactive = hide == 0.0;
 
-    let painter = ui.painter().clone();
+    let painter = ui.painter();
     painter.add(theme::floating_shadow().as_shape(bar, theme::radius(theme::PANEL_RADIUS)));
     painter.rect_filled(bar, theme::radius(theme::PANEL_RADIUS), theme::SURFACE);
     painter.rect_stroke(
@@ -176,13 +179,13 @@ pub fn show(
         let label = ui.fonts_mut(|f| {
             f.layout_no_wrap(tab.title().to_uppercase(), theme::display_font(9.0), color)
         });
-        // `VStack(spacing: 4)`: the symbol over the label, centered as a group.
+        // The symbol over the label, centered as a group.
         let (icon_size, paint_side) = icon_metrics(tab);
-        let group_height = icon_size.y + 4.0 + label.size().y;
+        let group_height = icon_size.y + ICON_LABEL_SPACING + label.size().y;
         let top = rect.center().y - group_height / 2.0;
         let icon_center = egui::pos2(rect.center().x, top + icon_size.y / 2.0);
         icons::paint(
-            &painter,
+            painter,
             Rect::from_center_size(icon_center, Vec2::splat(paint_side)),
             icon(tab),
             color,
@@ -190,7 +193,7 @@ pub fn show(
         );
         let label_pos = egui::pos2(
             rect.center().x - label.size().x / 2.0,
-            top + icon_size.y + 4.0,
+            top + icon_size.y + ICON_LABEL_SPACING,
         );
         painter.galley(label_pos, label, color);
 
@@ -205,7 +208,7 @@ pub fn show(
                 badge,
                 "InboxUnreadBadge",
                 inbox_count,
-                format!("{inbox_count} unread inbox notifications"),
+                &format!("{inbox_count} unread inbox notifications"),
             );
         }
     }

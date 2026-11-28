@@ -280,8 +280,8 @@ impl CmuxApp {
             Some(start) => {
                 // An opacity in 0..=1; narrowing to f32 is intended.
                 #[allow(clippy::cast_possible_truncation)]
-                let t = anim::ease_out((now - start) / CONTENT_FADE) as f32;
-                t
+                let opacity = anim::ease_out((now - start) / CONTENT_FADE) as f32;
+                opacity
             }
         }
     }

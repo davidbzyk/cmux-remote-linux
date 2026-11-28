@@ -9,12 +9,7 @@ use crate::widgets;
 /// Draws the placeholder.
 pub fn show(ui: &mut Ui, vm: &ViewModel) {
     Frame::new()
-        .inner_margin(Margin {
-            left: 18,
-            right: 18,
-            top: 16,
-            bottom: 16,
-        })
+        .inner_margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 18.0;
