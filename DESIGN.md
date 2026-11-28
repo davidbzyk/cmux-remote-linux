@@ -98,7 +98,7 @@ Use the semantic names above.
 | `theme::BADGE_RADIUS` | 3 | `ContentView.swift:148` and `WorkspaceListView.swift:305`, unread badges |
 | `theme::DISPLAY_TRACKING` | 0.4 pt | `CmuxTheme.swift:98`, letter spacing of display text |
 | `theme::HAIRLINE_WIDTH` | 1 pt | `CmuxTheme.swift:119`, every `strokeBorder` |
-| `theme::ATTACHMENT_DISABLED_OPACITY` | 0.55 | `AttachmentPicker.swift:28`, a disabled attachment button (the photo button uses it too until M6) |
+| `theme::ATTACHMENT_DISABLED_OPACITY` | 0.55 | `AttachmentPicker.swift:29`, a disabled attachment button (the photo button uses it too until M6) |
 
 **Rule: no raw colors in view code.** If a view needs a color that has no token, add a
 semantic token to the theme module first, then use it.
