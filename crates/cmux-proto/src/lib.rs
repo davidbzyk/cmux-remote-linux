@@ -15,7 +15,7 @@
 //! - [`lenient`]: readers for loosely typed payloads passed through from cmux hooks.
 //! - [`remote`], [`upload`], [`artifact`]: capability negotiation, chunked uploads, and
 //!   terminal artifacts.
-//! - [`history`]: terminal scrollback, from Dave's relay fork (`surface.read_history`).
+//! - [`history`]: terminal scrollback, from the relay fork (`surface.read_history`).
 //!
 //! Wire keys are snake_case unless a type documents otherwise. The relay's exact behavior is
 //! described in `docs/protocol.md`.

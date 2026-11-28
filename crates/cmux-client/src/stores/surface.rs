@@ -40,16 +40,17 @@ pub const DEFAULT_SUBSCRIPTION_LINES: usize = 120;
 /// largest count.
 pub const HISTORY_LINES: i64 = history::MAX_LINES;
 
-/// Whether the relay serves `surface.read_history`, as far as the store knows. Linux addition
-/// on Dave's relay fork (`docs/specs/0008-terminal-history.md`).
+/// Whether the relay serves `surface.read_history`, as far as the store knows. A Linux addition
+/// that needs the relay fork (`docs/specs/0008-terminal-history.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HistorySupport {
-    /// Not asked yet on this socket, or the last ask was lost with the connection.
+    /// Not asked yet on this socket, or the last ask failed without an answer.
     #[default]
     Unknown,
     /// `host.capabilities` lists `terminal.history.v1`.
     Supported,
-    /// The relay lacks the capability or the method.
+    /// `host.capabilities` answered without `terminal.history.v1`, or the probe or the read
+    /// got `method_not_found`.
     Unsupported,
 }
 
@@ -206,9 +207,19 @@ struct Internal {
     last_input: Option<oneshot::Receiver<()>>,
     /// Whether the relay serves `surface.read_history`.
     history_support: HistorySupport,
+    /// Counts resubscribes and resets: a history read records what it learned about the relay
+    /// only while this is what it was when the read started.
+    history_generation: u64,
 }
 
 impl Internal {
+    /// Forgets whether the relay serves history, and ends the generation that reads in flight
+    /// belong to.
+    fn forget_history_support(&mut self) {
+        self.history_support = HistorySupport::Unknown;
+        self.history_generation = self.history_generation.wrapping_add(1);
+    }
+
     fn initial() -> Self {
         Self {
             state: SurfaceState {
@@ -223,6 +234,7 @@ impl Internal {
             next_epoch: 1,
             last_input: None,
             history_support: HistorySupport::Unknown,
+            history_generation: 0,
         }
     }
 
@@ -380,11 +392,11 @@ impl SurfaceStore {
         })
     }
 
-    /// Subscribes the current selection again, after a reconnect. Linux addition: it also
-    /// forgets whether the relay serves `surface.read_history`, since a new socket may reach
-    /// a relay restarted with another build.
+    /// Subscribes the current selection again, after a reconnect or a `cmux.reset`. Linux
+    /// addition: it also forgets whether the relay serves `surface.read_history`, since the
+    /// socket may now reach a relay restarted with another build.
     pub async fn resubscribe(&self) {
-        self.update(|internal| internal.history_support = HistorySupport::Unknown);
+        self.update(Internal::forget_history_support);
         let Some((workspace_id, surface_id)) = self.selection() else {
             return;
         };
@@ -669,11 +681,13 @@ impl SurfaceStore {
     /// Reads up to [`HISTORY_LINES`] lines of `surface_id`'s scrollback with the relay fork's
     /// `surface.read_history`. Linux addition (`docs/specs/0008-terminal-history.md`).
     ///
-    /// The first read on a socket asks `host.capabilities` for `terminal.history.v1`; a relay
-    /// without it, or one that refuses that call or answers `method_not_found` to the read, is
-    /// recorded as unsupported and not asked again. A lost connection leaves support unknown.
-    /// Safety guards: at most `MAX_ROWS` rows are kept, the newest, and a reply for another
-    /// surface is refused.
+    /// While support is unknown, the read first asks `host.capabilities` for
+    /// `terminal.history.v1`. An answer without it, or `method_not_found` from the probe or the
+    /// read, records the relay as unsupported, and later reads on the socket return
+    /// [`HistoryError::Unsupported`] at once. Any other failure leaves support unknown, so the
+    /// next read asks again. What a read learns is recorded only if no resubscribe or reset
+    /// happened since it started. Safety guards: the result is validated on decode, at most
+    /// `MAX_ROWS` rows are kept, the newest, and a reply for another surface is refused.
     ///
     /// # Errors
     ///
@@ -685,6 +699,7 @@ impl SurfaceStore {
         surface_id: &str,
     ) -> BoxFuture<'static, Result<TerminalHistoryResult, HistoryError>> {
         let store = self.clone();
+        let generation = lock(&self.inner.internal).history_generation;
         let request = TerminalHistoryRequest {
             workspace_id: workspace_id.to_owned(),
             surface_id: surface_id.to_owned(),
@@ -693,14 +708,14 @@ impl SurfaceStore {
         Box::pin(async move {
             match store.history_support() {
                 HistorySupport::Unsupported => return Err(HistoryError::Unsupported),
-                HistorySupport::Unknown => store.ask_history_support().await?,
+                HistorySupport::Unknown => store.ask_history_support(generation).await?,
                 HistorySupport::Supported => {}
             }
             let result = call_remote(store.inner.rpc.as_ref(), &request).await;
             let mut history = match result {
                 Ok(history) => history,
                 Err(error) if error.rpc_code() == Some("method_not_found") => {
-                    store.set_history_support(HistorySupport::Unsupported);
+                    store.record_history_support(HistorySupport::Unsupported, generation);
                     return Err(HistoryError::Unsupported);
                 }
                 Err(error) => return Err(HistoryError::failed(&error)),
@@ -716,25 +731,43 @@ impl SurfaceStore {
     }
 
     /// Asks `host.capabilities` whether the relay serves `surface.read_history`, and records
-    /// the answer. Swift's `RemoteFileFeatureCoordinator.connect` reads a failed answer as no
-    /// capabilities; here only an answer counts, so a lost connection leaves support unknown.
-    async fn ask_history_support(&self) -> Result<(), HistoryError> {
+    /// the answer for `generation`. Only an answer without the capability, or
+    /// `method_not_found`, counts as unsupported. Swift's `RemoteFileFeatureCoordinator`
+    /// (`ios/CmuxRemote/Stores/RemoteFileFeatureCoordinator.swift:43-54`) reads any failure,
+    /// a lost connection included, as no capabilities; here other failures are logged by kind
+    /// and leave support unknown.
+    async fn ask_history_support(&self, generation: u64) -> Result<(), HistoryError> {
         let support = match call_remote(self.inner.rpc.as_ref(), &HostCapabilitiesRequest {}).await
         {
             Ok(result) if result.supports_terminal_history_v1() => HistorySupport::Supported,
-            Ok(_) | Err(RpcCallError::Rpc { .. } | RpcCallError::Decode(_)) => {
+            Ok(_) => HistorySupport::Unsupported,
+            Err(error) if error.rpc_code() == Some("method_not_found") => {
                 HistorySupport::Unsupported
             }
-            Err(error) => return Err(HistoryError::failed(&error)),
+            Err(error) => {
+                log::info!("host.capabilities for history failed: {}", error.kind());
+                return Err(HistoryError::failed(&error));
+            }
         };
-        self.set_history_support(support);
+        self.record_history_support(support, generation);
         match support {
             HistorySupport::Supported => Ok(()),
             _ => Err(HistoryError::Unsupported),
         }
     }
 
-    fn set_history_support(&self, support: HistorySupport) {
+    /// Records `support` unless a resubscribe or reset ended `generation`.
+    fn record_history_support(&self, support: HistorySupport, generation: u64) {
+        self.update(|internal| {
+            if internal.history_generation == generation {
+                internal.history_support = support;
+            }
+        });
+    }
+
+    /// Sets the support directly, for tests elsewhere in the crate.
+    #[cfg(test)]
+    pub(crate) fn set_history_support_for_test(&self, support: HistorySupport) {
         self.update(|internal| internal.history_support = support);
     }
 
@@ -883,8 +916,11 @@ impl SurfaceStore {
     pub fn reset(&self) {
         self.update(|internal| {
             let next_epoch = internal.next_epoch;
+            let history_generation = internal.history_generation;
             *internal = Internal::initial();
             internal.next_epoch = next_epoch;
+            internal.history_generation = history_generation;
+            internal.forget_history_support();
             internal.blank_current();
         });
     }

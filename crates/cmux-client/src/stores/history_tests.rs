@@ -1,4 +1,4 @@
-//! Tests for the surface store's history read, a Linux addition on Dave's relay fork
+//! Tests for the surface store's history read, a Linux addition that needs the relay fork
 //! (`docs/specs/0008-terminal-history.md`).
 
 use std::collections::HashMap;
@@ -163,19 +163,50 @@ async fn a_relay_without_the_capability_is_unsupported_and_never_read() {
     assert!(rpc.calls().is_empty(), "a known answer is not asked again");
 }
 
-/// Swift's `RemoteFileFeatureCoordinator.connect` reads any failed `host.capabilities` answer
-/// as no capabilities; a relay too old to know the method is unsupported here too.
+/// A relay too old to know `host.capabilities` lacks history too.
 #[tokio::test]
-async fn a_relay_that_refuses_host_capabilities_is_unsupported() {
-    for answer in [Answer::Error("method_not_found"), Answer::Result(json!({}))] {
+async fn a_relay_without_host_capabilities_is_unsupported() {
+    let rpc = Arc::new(HistoryRpc::default());
+    rpc.answer("host.capabilities", Answer::Error("method_not_found"));
+    let store = store_with(&rpc);
+    assert_eq!(
+        store.read_history("W", "S").await,
+        Err(HistoryError::Unsupported)
+    );
+    assert_eq!(store.history_support(), HistorySupport::Unsupported);
+}
+
+/// Only an answer without the capability, or `method_not_found`, turns history off. A probe
+/// that fails another way (refused, malformed) says nothing about the relay: the read fails
+/// with the code, support stays unknown, and the next read asks again. Swift's
+/// `RemoteFileFeatureCoordinator` reads any failed answer as no capabilities instead.
+#[tokio::test]
+async fn a_failed_probe_leaves_the_support_unknown_and_the_next_read_asks_again() {
+    for (answer, reason) in [
+        (Answer::Error("offline"), "offline"),
+        (Answer::Error("rate_limited"), "rate_limited"),
+        (Answer::Result(json!({})), "unexpected result"),
+    ] {
         let rpc = Arc::new(HistoryRpc::default());
         rpc.answer("host.capabilities", answer);
         let store = store_with(&rpc);
         assert_eq!(
             store.read_history("W", "S").await,
-            Err(HistoryError::Unsupported)
+            Err(HistoryError::Failed(reason.to_owned())),
+            "{reason}"
         );
-        assert_eq!(store.history_support(), HistorySupport::Unsupported);
+        assert_eq!(store.history_support(), HistorySupport::Unknown, "{reason}");
+        assert_eq!(rpc.methods(), ["host.capabilities"], "{reason}");
+
+        rpc.answer("host.capabilities", capabilities(&["terminal.history.v1"]));
+        rpc.answer("surface.read_history", history("S", &["a"]));
+        rpc.clear();
+        store.read_history("W", "S").await.unwrap();
+        assert_eq!(
+            rpc.methods(),
+            ["host.capabilities", "surface.read_history"],
+            "{reason}"
+        );
     }
 }
 
@@ -223,12 +254,23 @@ async fn a_lost_connection_leaves_the_support_unknown() {
     assert_eq!(rpc.methods(), ["host.capabilities", "surface.read_history"]);
 }
 
-/// A safety guard: a reply of the wrong shape, or for another surface, is not shown.
+/// A safety guard: a reply of the wrong shape, with impossible geometry, or for another
+/// surface, is not shown.
 #[tokio::test]
 async fn a_reply_of_the_wrong_shape_or_for_another_surface_fails() {
+    let reply = |cols: i64, scrollback: Value| {
+        Answer::Result(json!({
+            "surface_id": "S", "rows": ["a", "b"], "cols": cols,
+            "scrollback_rows": scrollback, "truncated": false
+        }))
+    };
     for answer in [
         Answer::Result(json!({})),
         Answer::Result(json!({"surface_id": "S", "rows": "x", "cols": 1, "truncated": false})),
+        reply(0, json!(1)),
+        reply(-3, json!(1)),
+        reply(80, json!(-1)),
+        reply(80, json!(3)),
         history("OTHER", &["a"]),
     ] {
         let rpc = supporting_relay(&[]);
@@ -237,6 +279,16 @@ async fn a_reply_of_the_wrong_shape_or_for_another_surface_fails() {
             store_with(&rpc).read_history("W", "S").await,
             Err(HistoryError::Failed("unexpected result".to_owned()))
         );
+    }
+    // The edges pass: one column, and scrollback from none to every row.
+    for answer in [
+        reply(1, json!(0)),
+        reply(80, json!(2)),
+        reply(80, Value::Null),
+    ] {
+        let rpc = supporting_relay(&[]);
+        rpc.answer("surface.read_history", answer);
+        store_with(&rpc).read_history("W", "S").await.unwrap();
     }
 }
 
@@ -252,6 +304,38 @@ async fn resubscribing_forgets_the_relay_support() {
 
     store.set_selection(Some("W"), Some("S"));
     store.resubscribe().await;
+    assert_eq!(store.history_support(), HistorySupport::Unknown);
+}
+
+/// A disconnect forgets the support too.
+#[tokio::test]
+async fn a_reset_forgets_the_relay_support() {
+    let rpc = supporting_relay(&["a"]);
+    let store = store_with(&rpc);
+    store.read_history("W", "S").await.unwrap();
+    store.reset();
+    assert_eq!(store.history_support(), HistorySupport::Unknown);
+}
+
+/// A read started before a reconnect or a disconnect still returns, but what it learned
+/// about the old socket's relay is not recorded for the new one.
+#[tokio::test]
+async fn a_read_from_before_a_reconnect_records_no_support() {
+    let rpc = supporting_relay(&["a"]);
+    rpc.answer("surface.subscribe", Answer::Result(json!({})));
+    let store = store_with(&rpc);
+    store.set_selection(Some("W"), Some("S"));
+    let read = store.read_history("W", "S");
+    store.resubscribe().await;
+    assert_eq!(read.await.map(|h| h.rows), Ok(vec!["a".to_owned()]));
+    assert_eq!(store.history_support(), HistorySupport::Unknown);
+
+    let rpc = supporting_relay(&[]);
+    rpc.answer("surface.read_history", Answer::Error("method_not_found"));
+    let store = store_with(&rpc);
+    let read = store.read_history("W", "S");
+    store.reset();
+    assert_eq!(read.await, Err(HistoryError::Unsupported));
     assert_eq!(store.history_support(), HistorySupport::Unknown);
 }
 

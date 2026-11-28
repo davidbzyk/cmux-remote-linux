@@ -331,6 +331,9 @@ async fn cmux_reset_resubscribes_the_selected_surface() {
     let connection = harness.open(0).await;
     let stores = harness.stores();
     within("subscribe", stores.surface.subscribe("w1", "s1")).await;
+    stores
+        .surface
+        .set_history_support_for_test(crate::stores::HistorySupport::Supported);
     let subscribes = |c: &FakeConnection| {
         methods(c)
             .iter()
@@ -347,6 +350,11 @@ async fn cmux_reset_resubscribes_the_selected_surface() {
     connection.deliver(serde_json::to_string(&reset).unwrap());
 
     eventually("the resubscribe", || subscribes(&connection) == 2).await;
+    // The terminal history support is asked again after a reset.
+    assert_eq!(
+        stores.surface.history_support(),
+        crate::stores::HistorySupport::Unknown
+    );
     within("close", harness.session.close()).await;
 }
 

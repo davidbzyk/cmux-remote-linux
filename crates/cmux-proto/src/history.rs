@@ -1,12 +1,18 @@
 //! Terminal scrollback (`surface.read_history`, capability `terminal.history.v1`).
 //!
-//! Ported from `SharedKit/TerminalHistoryRequest.swift` and `TerminalHistoryResult.swift` in
-//! Dave's relay fork (davidbzyk/cmux-remote PR #1, merged as `c5d1547`). The 1.1.4 relay has no
-//! such method and answers it with `method_not_found`. The relay answers it itself with one cmux
-//! `surface.read_text` read that keeps every row; subscriptions and the client's own
-//! `surface.read_text` still send viewport-sized screens.
+//! Mirrors `SharedKit/TerminalHistoryRequest.swift` and `TerminalHistoryResult.swift` in the
+//! relay fork (see `docs/protocol.md`); upstream 1.1.4 has no such method and answers it with
+//! `method_not_found`. The relay answers it itself with one cmux `surface.read_text` read that
+//! keeps every row; subscriptions and the client's own `surface.read_text` still send
+//! viewport-sized screens. When cmux's reply carries no render grid, as on cmux 0.65.2, the
+//! rows are plain text with no ANSI attributes and `scrollback_rows` is absent
+//! (`docs/specs/0008-terminal-history.md`, Limits).
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::RemoteProtocolError;
+use crate::validate::{Fields, as_int};
 
 /// Line count used when a request sends no `lines`: `TerminalHistoryLimits.defaultLines`.
 pub const DEFAULT_LINES: i64 = 2000;
@@ -42,18 +48,73 @@ pub struct TerminalHistoryRequest {
 pub struct TerminalHistoryResult {
     /// Terminal surface that was read.
     pub surface_id: String,
-    /// ANSI rows, oldest first: scrollback rows, then the viewport rows.
+    /// Rows, oldest first: scrollback rows, then the viewport rows. ANSI-encoded when cmux
+    /// sent a render grid, plain text otherwise.
     pub rows: Vec<String>,
-    /// Terminal width in cells.
+    /// Terminal width in cells; at least 1 on the wire.
     pub cols: i64,
-    /// How many of `rows` come before the viewport. Absent when cmux answered with plain text.
+    /// How many of `rows` come before the viewport, from 0 to `rows.len()` on the wire.
+    /// Absent when cmux answered with plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrollback_rows: Option<i64>,
-    /// True when the oldest rows were dropped to fit [`MAX_ENCODED_ROW_BYTES`].
+    /// True when rows were dropped from the oldest end: by the relay to fit
+    /// [`MAX_ENCODED_ROW_BYTES`], or by the client's own row cap.
     pub truncated: bool,
 }
 
-crate::rpc::serde_wire_decode!(TerminalHistoryResult);
+/// Linux safety guard: the wire decode refuses a width under one column and a scrollback
+/// count outside `0..=rows.len()`, which the fork's Swift decoder accepts. Missing and
+/// mistyped fields fail as Swift's synthesized decoder fails them.
+impl TryFrom<Value> for TerminalHistoryResult {
+    type Error = RemoteProtocolError;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        use RemoteProtocolError::{InvalidField, MissingField};
+        let f = Fields::of(&value)?;
+        let refused = |key: &str| {
+            if f.contains(key) {
+                InvalidField(key.into())
+            } else {
+                MissingField(key.into())
+            }
+        };
+        let surface_id = f
+            .string("surface_id")
+            .ok_or_else(|| refused("surface_id"))?;
+        let rows = value
+            .get("rows")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .map(|row| row.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| refused("rows"))?;
+        let cols = f.int("cols").ok_or_else(|| refused("cols"))?;
+        if cols < 1 {
+            return Err(InvalidField("cols".into()));
+        }
+        let row_count = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        let scrollback_rows = match value.get("scrollback_rows") {
+            None | Some(Value::Null) => None,
+            Some(count) => Some(
+                as_int(count)
+                    .filter(|count| (0..=row_count).contains(count))
+                    .ok_or_else(|| InvalidField("scrollback_rows".into()))?,
+            ),
+        };
+        let truncated = f.bool("truncated").ok_or_else(|| refused("truncated"))?;
+        Ok(Self {
+            surface_id: surface_id.to_owned(),
+            rows,
+            cols,
+            scrollback_rows,
+            truncated,
+        })
+    }
+}
+
+crate::rpc::validated_wire_decode!(TerminalHistoryResult);
 
 #[cfg(test)]
 mod tests {
@@ -127,5 +188,36 @@ mod tests {
                 "{missing} is required"
             );
         }
+    }
+
+    /// A Linux safety guard on the wire decode: at least one column, and a scrollback count
+    /// from none to every row, or absent.
+    #[test]
+    fn the_wire_decode_refuses_impossible_geometry() {
+        use crate::rpc::WireDecode;
+        let result = |cols: i64, scrollback: Value| {
+            TerminalHistoryResult::from_wire(json!({
+                "surface_id": "S", "rows": ["a", "b"], "cols": cols,
+                "scrollback_rows": scrollback, "truncated": false
+            }))
+        };
+        for (cols, scrollback) in [
+            (0, json!(1)),
+            (-1, json!(1)),
+            (80, json!(-1)),
+            (80, json!(3)),
+        ] {
+            assert!(
+                result(cols, scrollback.clone()).is_err(),
+                "{cols} {scrollback}"
+            );
+        }
+        for (cols, scrollback) in [(1, json!(0)), (80, json!(2)), (80, json!(null))] {
+            assert!(
+                result(cols, scrollback.clone()).is_ok(),
+                "{cols} {scrollback}"
+            );
+        }
+        assert!(TerminalHistoryResult::from_wire(json!({"surface_id": "S"})).is_err());
     }
 }
