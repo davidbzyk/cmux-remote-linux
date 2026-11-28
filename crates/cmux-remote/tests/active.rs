@@ -704,23 +704,37 @@ fn open_queued(workspace: &str, size: [f32; 2]) -> Harness<'static, CmuxApp> {
     harness
 }
 
-/// A safety guard: a clipboard that answers after the wait goes into the draft, never into
-/// the LIVE terminal, where its line breaks would be Enter keys.
+/// Taps the paste key and runs one frame, so the clipboard read is still open: eframe
+/// answers `RequestPaste` on the next frame or never.
+fn ask_for_paste(harness: &mut Harness<'_, CmuxApp>) {
+    by_id(harness, "CommandPasteButton").click();
+    harness.step();
+}
+
+/// Pushes a paste event into the next frame, after any events already queued.
+fn paste_next_frame(harness: &mut Harness<'_, CmuxApp>, text: &str) {
+    harness
+        .input_mut()
+        .events
+        .push(Event::Paste(text.to_owned()));
+    harness.run();
+}
+
+/// A safety guard: a paste that arrives in the frame the surface changes still answers the
+/// paste key, so it goes into the draft, never into the new surface's LIVE terminal, where
+/// its line breaks would be Enter keys.
 #[test]
-fn a_late_paste_never_reaches_the_live_terminal() {
+fn a_paste_in_the_frame_the_surface_changes_goes_to_the_draft() {
     let mut harness = open_queued("agent-lab", COMPACT);
     tap(&mut harness, "InputModeToggleButton");
-    assert!(focused(&harness, "LiveInputField"));
+    ask_for_paste(&mut harness);
 
-    // An empty clipboard sends no paste event; the request outlives the wait.
-    tap(&mut harness, "CommandPasteButton");
-    for _ in 0..8 {
-        harness.step();
-    }
-    assert_eq!(status(&harness), "Clipboard did not return text");
-
-    harness.event(Event::Paste("rm -rf build\n".to_owned()));
-    harness.run();
+    let _ = harness
+        .state_mut()
+        .vm
+        .active
+        .select_surface("WS-DEMO-1", "SF-DEMO-1B");
+    paste_next_frame(&mut harness, "rm -rf build\n");
     let actions = harness.state_mut().drain_actions();
     assert!(sends(&actions).is_empty(), "{actions:?}");
     assert_eq!(
@@ -728,24 +742,47 @@ fn a_late_paste_never_reaches_the_live_terminal() {
         "rm -rf build\n"
     );
 
-    // The paste ended the request: LIVE paste sends again.
-    harness.event(Event::Paste("ls".to_owned()));
-    harness.run();
-    assert_eq!(sends(&harness.state_mut().drain_actions()).len(), 1);
+    // The request is over: the next paste is the user's own and LIVE sends it.
+    paste_next_frame(&mut harness, "ls");
+    assert_eq!(sent(&harness.state_mut().drain_actions()), ["text ls"]);
 }
 
-/// A mode change ends a paste request, so the next LIVE paste is the user's own.
+/// The same guard when the input mode changes in the frame the paste arrives. The mode
+/// change also ends the request, so the next LIVE paste is the user's own.
 #[test]
 fn a_mode_change_ends_a_paste_request() {
     let mut harness = open_queued("agent-lab", COMPACT);
     tap(&mut harness, "InputModeToggleButton");
-    tap(&mut harness, "CommandPasteButton");
-    tap(&mut harness, "InputModeToggleButton");
+    ask_for_paste(&mut harness);
+
+    harness.state_mut().vm.active.toggle_input_mode();
+    paste_next_frame(&mut harness, "git status");
+    assert!(sends(&harness.state_mut().drain_actions()).is_empty());
+    assert_eq!(harness.state().vm.active.view.composer.draft, "git status");
+
     tap(&mut harness, "InputModeToggleButton");
     assert!(focused(&harness, "LiveInputField"));
-    harness.event(Event::Paste("ls".to_owned()));
-    harness.run();
-    assert_eq!(sends(&harness.state_mut().drain_actions()).len(), 1);
+    paste_next_frame(&mut harness, "ls");
+    assert_eq!(sent(&harness.state_mut().drain_actions()), ["text ls"]);
+    assert_eq!(harness.state().vm.active.view.composer.draft, "");
+}
+
+/// An empty clipboard sends no paste event, so after the wait the request ends with a
+/// status line. A paste after that is the user's own Ctrl+V and follows normal routing: in
+/// LIVE it sends.
+#[test]
+fn after_the_paste_wait_a_live_paste_sends() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+    tap(&mut harness, "CommandPasteButton");
+    for _ in 0..8 {
+        harness.step();
+    }
+    assert_eq!(status(&harness), "Clipboard did not return text");
+    assert!(focused(&harness, "LiveInputField"));
+
+    paste_next_frame(&mut harness, "ls");
+    assert_eq!(sent(&harness.state_mut().drain_actions()), ["text ls"]);
     assert_eq!(harness.state().vm.active.view.composer.draft, "");
 }
 
