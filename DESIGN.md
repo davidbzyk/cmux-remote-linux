@@ -49,7 +49,7 @@ measurements) say where in their own tables. The `theme` module holds them all (
 | Danger border | `theme::DANGER_BORDER` | Accent red at 45% | `SettingsView.swift:177`, the UNPAIR THIS DEVICE border |
 | Error border | `theme::ERROR_BORDER` | Accent red at 50% | `WorkspaceListView.swift:64`, the action error banner |
 | Terminal cursor | `theme::TERMINAL_CURSOR` | Accent green at 85% | `TerminalView.swift:325`, the cursor block |
-| Scanline | `theme::TERMINAL_SCANLINE` | `#000000` at 11.5% | `CmuxScanlines.metal`, the mean of the 18% band over half of each 5 pt cycle |
+| Scanline | `theme::TERMINAL_SCANLINE` | `#000000` at 11.46% | `UI/CmuxShaders.metal:13-30` with the defaults at `UI/CmuxTheme.swift:202`: the mean darkness of the 18% sine band over the darkened half of each 5 pt cycle, 0.18 × 2/π |
 | Command placeholder | `theme::INK_PLACEHOLDER` | Primary text at 65% | `WorkspaceView.swift:384`, "type a command…" |
 | New-surface border | `theme::ACCENT_GREEN_BORDER` | Accent green at 75% | `WorkspaceView.swift:1044`, the `new` chip |
 | Battery badge | `theme::BATTERY_BADGE_FILL` | Raised surface at 72% | `WorkspaceView.swift:1092`, the header battery badge |

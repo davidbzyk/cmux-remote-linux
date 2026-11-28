@@ -69,8 +69,10 @@ pub const TERMINAL_SELECTION_OUTLINE: Color32 =
 pub const TERMINAL_SELECTION_CONTROL: Color32 = ACCENT_BLUE;
 /// The terminal cursor block: accent green at 85% (`TerminalView.swift:325`).
 pub const TERMINAL_CURSOR: Color32 = Color32::from_rgba_unmultiplied_const(0x9E, 0xCE, 0x6A, 217);
-/// The CRT scanline band over the terminal canvas: black at 11.5%, the mean of the shader's
-/// 18% sine band over half of each 5 pt cycle (`CmuxScanlines.metal`).
+/// The CRT scanline band over the terminal canvas: black at 11.46% (alpha 29), the mean
+/// darkness of `cmuxScanlines` over the darkened half of each 5 pt cycle, 0.18 × 2/π
+/// (`UI/CmuxShaders.metal:13-30`, with the defaults of `UI/CmuxTheme.swift:202`: line height
+/// 2.5, intensity 0.18, shift 0.4).
 pub const TERMINAL_SCANLINE: Color32 = Color32::from_black_alpha(29);
 /// The command field placeholder: ink at 65% (`WorkspaceView.swift:384`).
 pub const INK_PLACEHOLDER: Color32 = Color32::from_rgba_unmultiplied_const(0xC0, 0xCA, 0xF5, 166);
