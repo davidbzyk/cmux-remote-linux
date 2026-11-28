@@ -8,6 +8,11 @@
 //! it pointer positions in canvas coordinates. A plain click on the canvas is reported to the
 //! caller, which starts typing into the terminal (a desktop addition,
 //! `docs/specs/0007-click-to-type.md`).
+//!
+//! Desktop addition (`docs/specs/0008-terminal-history.md`): scrolling up past the top of the
+//! live terminal reports [`HistoryGesture::Enter`], and [`show_history`] draws the fetched
+//! history in its place until the user scrolls past its bottom, clicks it, or presses Back to
+//! live. The wheel is never forwarded to the Mac.
 
 use std::borrow::Cow;
 
@@ -17,8 +22,9 @@ use cmux_term::{
     SelectionPhase, TEXT_PRESENTATION_SELECTOR, TerminalLayoutPolicy, cell_columns,
 };
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Role, Sense, Shadow, Stroke,
-    StrokeKind, Ui, UiBuilder, Vec2, pos2, style::ScrollAnimation, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Event, Painter, Pos2, Rect, Role, Sense,
+    Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, scroll_area::ScrollAreaOutput,
+    style::ScrollAnimation, vec2,
 };
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -42,6 +48,28 @@ const SCANLINE_CYCLE: f32 = 5.0;
 /// no end event, so a gesture ends after this long without one; the next event starts a new
 /// gesture anchored at the size then.
 pub const ZOOM_QUIET_SECS: f64 = 0.3;
+
+/// How close to an edge, in points, a scroll offset counts as at that edge.
+const SCROLL_EDGE: f32 = 0.5;
+
+/// What the user asked of the history view this frame (a desktop addition).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryGesture {
+    /// Scrolled up at the top of the live terminal.
+    Enter,
+    /// Scrolled down at the bottom of the history, clicked it, or pressed Back to live.
+    Leave,
+}
+
+/// What one terminal frame reports to the ACTIVE view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalOutput {
+    /// The canvas was clicked to type: a click with no selection shown that did not start a
+    /// selection or a handle drag. A click that dismisses a selection does not count.
+    pub clicked: bool,
+    /// A history gesture, if any.
+    pub history: Option<HistoryGesture>,
+}
 
 /// `TerminalSelectionActionControls.boundedSymbolSize`.
 fn bounded_symbol_size(proposed: f32) -> f32 {
@@ -90,6 +118,12 @@ pub struct TerminalUi {
     drag: Option<HandleDrag>,
     /// The press that is down started a selection or a handle drag, so its release is no tap.
     swallow_click: bool,
+    /// The live terminal was scrolled to its top last frame (a desktop addition).
+    live_at_top: bool,
+    /// The history was scrolled to its bottom last frame (a desktop addition).
+    history_at_bottom: bool,
+    /// The history was shown last frame (a desktop addition).
+    showed_history: bool,
 }
 
 impl TerminalUi {
@@ -109,6 +143,9 @@ impl TerminalUi {
             selecting: false,
             drag: None,
             swallow_click: false,
+            live_at_top: false,
+            history_at_bottom: false,
+            showed_history: false,
         }
     }
 
@@ -197,6 +234,87 @@ pub struct Insets {
     pub safe_bottom: f32,
 }
 
+/// The terminal viewport inside `area`: between the insets, never inverted.
+fn viewport_rect(area: Rect, insets: Insets) -> Rect {
+    let top = insets.top.max(0.0);
+    let bottom = insets.bottom.max(0.0);
+    Rect::from_min_max(
+        pos2(area.left(), area.top() + top),
+        pos2(area.right(), (area.bottom() - bottom).max(area.top() + top)),
+    )
+}
+
+/// The size of a grid's scrolled content (`TerminalLayoutPolicy`), in points.
+struct ContentLayout {
+    /// How many columns are drawn.
+    columns: usize,
+    width: f32,
+    height: f32,
+    /// The empty space below the last row (`bottomScrollPadding`).
+    padding: f32,
+}
+
+impl ContentLayout {
+    fn new(viewport: Rect, grid: &CellGrid, metrics: &FontMetrics) -> Self {
+        let viewport_columns =
+            TerminalLayoutPolicy::viewport_columns(f64::from(viewport.width()), metrics.cell_width);
+        let columns = TerminalLayoutPolicy::content_columns(
+            viewport_columns,
+            grid.cols(),
+            grid.cursor.x,
+            grid.max_rendered_columns(),
+        );
+        let width = TerminalLayoutPolicy::content_width(
+            f64::from(viewport.width()),
+            columns,
+            metrics.cell_width,
+        );
+        let height = TerminalLayoutPolicy::content_height(
+            f64::from(viewport.height()),
+            grid.row_count(),
+            metrics.line_height,
+        );
+        let padding = TerminalLayoutPolicy::bottom_scroll_padding(metrics.line_height);
+        // Point sizes; narrowing for layout is intended.
+        #[allow(clippy::cast_possible_truncation)]
+        Self {
+            columns,
+            width: width as f32,
+            height: height as f32,
+            padding: padding as f32,
+        }
+    }
+}
+
+/// This frame's vertical wheel motion in egui's sign: positive scrolls up, toward older rows.
+/// A zoom wheel (Ctrl or Cmd) and a horizontal one (Shift) do not count.
+fn vertical_wheel(ui: &Ui) -> f32 {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .map(|event| match event {
+                Event::MouseWheel {
+                    delta, modifiers, ..
+                } if !(modifiers.ctrl
+                    || modifiers.command
+                    || modifiers.mac_cmd
+                    || modifiers.shift) =>
+                {
+                    delta.y
+                }
+                _ => 0.0,
+            })
+            .sum()
+    })
+}
+
+/// Whether a scroll area ended its frame at its top, and at its bottom.
+fn scroll_edges<R>(output: &ScrollAreaOutput<R>) -> (bool, bool) {
+    let offset = output.state.clamped_offset().y;
+    let max = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    (offset <= SCROLL_EDGE, offset >= max - SCROLL_EDGE)
+}
+
 /// Cell metrics for `font_size`, measured from the bundled Geist Mono faces like
 /// `TerminalFontMetrics`.
 fn measure(ui: &Ui, font_size: f64) -> FontMetrics {
@@ -219,8 +337,8 @@ fn measure(ui: &Ui, font_size: f64) -> FontMetrics {
 /// Draws the terminal into `area`, the whole ACTIVE screen, with its viewport between the
 /// insets. When `interactive` is false (a screen fading out) it only paints.
 ///
-/// Returns whether the canvas was clicked to type: a click with no selection shown that did
-/// not start a selection or a handle drag. A click that dismisses a selection does not count.
+/// Returns whether the canvas was clicked to type, and [`HistoryGesture::Enter`] when the
+/// wheel scrolled up with the terminal already at its top.
 pub fn show(
     ui: &mut Ui,
     area: Rect,
@@ -229,20 +347,16 @@ pub fn show(
     scroll_request: u64,
     state: &mut TerminalUi,
     interactive: bool,
-) -> bool {
+) -> TerminalOutput {
     state.bridge_epochs(surface);
     if scroll_request != state.observed_scroll_request {
         state.observed_scroll_request = scroll_request;
         state.scroll_to_bottom = true;
     }
 
-    let top = insets.top.max(0.0);
-    let bottom = insets.bottom.max(0.0);
-    let viewport = Rect::from_min_max(
-        pos2(area.left(), area.top() + top),
-        pos2(area.right(), (area.bottom() - bottom).max(area.top() + top)),
-    );
-    if interactive && ui.rect_contains_pointer(viewport) {
+    let viewport = viewport_rect(area, insets);
+    let pointer_inside = interactive && ui.rect_contains_pointer(viewport);
+    if pointer_inside {
         let (factor, now) = ui.input(|i| (i.zoom_delta(), i.time));
         state.zoom(factor, now);
     }
@@ -253,29 +367,12 @@ pub fn show(
         .rect_filled(area, 0.0, theme::TERMINAL_VIEWPORT_BG);
 
     let grid = &surface.grid;
-    let viewport_columns =
-        TerminalLayoutPolicy::viewport_columns(f64::from(viewport.width()), metrics.cell_width);
-    let content_columns = TerminalLayoutPolicy::content_columns(
-        viewport_columns,
-        grid.cols(),
-        grid.cursor.x,
-        grid.max_rendered_columns(),
-    );
-    let content_width = TerminalLayoutPolicy::content_width(
-        f64::from(viewport.width()),
-        content_columns,
-        metrics.cell_width,
-    );
-    let content_height = TerminalLayoutPolicy::content_height(
-        f64::from(viewport.height()),
-        grid.row_count(),
-        metrics.line_height,
-    );
-    let padding = TerminalLayoutPolicy::bottom_scroll_padding(metrics.line_height);
-    // Point sizes; narrowing for layout is intended.
-    #[allow(clippy::cast_possible_truncation)]
-    let (content_width, content_height, padding) =
-        (content_width as f32, content_height as f32, padding as f32);
+    let ContentLayout {
+        columns: content_columns,
+        width: content_width,
+        height: content_height,
+        padding,
+    } = ContentLayout::new(viewport, grid, &metrics);
 
     let mut viewport_ui = ui.new_child(
         UiBuilder::new()
@@ -284,8 +381,20 @@ pub fn show(
     );
     viewport_ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
     let allows_scrolling = state.controller.allows_scrolling() && state.drag.is_none();
+    // A desktop addition: a wheel up with the terminal already at its top asks for history.
+    let history =
+        (pointer_inside && allows_scrolling && state.live_at_top && vertical_wheel(ui) > 0.0)
+            .then_some(HistoryGesture::Enter);
+    state.history_at_bottom = false;
+    let mut scroll_area = egui::ScrollArea::both();
+    if std::mem::take(&mut state.showed_history) && std::mem::take(&mut state.scroll_to_bottom) {
+        // Back from history: the live terminal jumps to its bottom, since the view changed
+        // anyway, and a wheel still settling would cancel an animated scroll at once.
+        scroll_area = scroll_area
+            .vertical_scroll_offset((content_height + padding - viewport.height()).max(0.0));
+    }
     let mut clicked = false;
-    egui::ScrollArea::both()
+    let output = scroll_area
         .id_salt("terminal-scroll")
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -330,6 +439,7 @@ pub fn show(
                 clicked = handle_pointer(ui, &response, canvas, clip, surface, &metrics, state);
             }
         });
+    state.live_at_top = scroll_edges(&output).0;
 
     let viewport_response = ui.interact(
         viewport,
@@ -348,7 +458,185 @@ pub fn show(
     });
 
     if state.controller.shows_action_controls() {
-        selection_controls(ui, area, bottom + insets.safe_bottom.max(0.0), state);
+        let bottom = insets.bottom.max(0.0) + insets.safe_bottom.max(0.0);
+        selection_controls(ui, area, bottom, state);
+    }
+    TerminalOutput { clicked, history }
+}
+
+/// Draws `grid`, the shown surface's history, in place of the live terminal: no cursor and no
+/// selection, opening at its bottom, under the HISTORY pill. A desktop addition
+/// (`docs/specs/0008-terminal-history.md`).
+///
+/// Returns [`HistoryGesture::Leave`] when the wheel scrolled down with the history already at
+/// its bottom, when Back to live was pressed, or when the canvas was clicked; a click also
+/// counts as a click to type.
+pub fn show_history(
+    ui: &mut Ui,
+    area: Rect,
+    grid: &CellGrid,
+    insets: Insets,
+    state: &mut TerminalUi,
+    interactive: bool,
+) -> TerminalOutput {
+    let viewport = viewport_rect(area, insets);
+    let pointer_inside = interactive && ui.rect_contains_pointer(viewport);
+    if pointer_inside {
+        let (factor, now) = ui.input(|i| (i.zoom_delta(), i.time));
+        state.zoom(factor, now);
+    }
+    let metrics = measure(ui, state.font_size);
+    ui.painter()
+        .rect_filled(area, 0.0, theme::TERMINAL_VIEWPORT_BG);
+    let layout = ContentLayout::new(viewport, grid, &metrics);
+
+    let mut history = (pointer_inside && state.history_at_bottom && vertical_wheel(ui) < 0.0)
+        .then_some(HistoryGesture::Leave);
+    state.live_at_top = false;
+    state.showed_history = true;
+    let mut viewport_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(viewport)
+            .id_salt("terminal-history-viewport"),
+    );
+    viewport_ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
+    let mut clicked = false;
+    // Each history read is a new grid with a new epoch, so its scroll area starts fresh,
+    // stuck to its bottom.
+    let output = egui::ScrollArea::both()
+        .id_salt(("terminal-history-scroll", grid.selection_epoch_id()))
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .stick_to_bottom(true)
+        .show(&mut viewport_ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let (canvas, response) =
+                ui.allocate_exact_size(vec2(layout.width, layout.height), Sense::click());
+            ui.allocate_exact_size(vec2(layout.width, layout.padding), Sense::hover());
+            let clip = ui.clip_rect();
+            paint_canvas(
+                ui.painter(),
+                canvas,
+                clip,
+                grid,
+                &metrics,
+                layout.columns,
+                None,
+                false,
+            );
+            paint_scanlines(ui.painter(), canvas, clip);
+            clicked = interactive && response.clicked();
+        });
+    state.history_at_bottom = scroll_edges(&output).1;
+
+    let viewport_response = ui.interact(
+        viewport,
+        ui.scope_id().with("terminal-history-a11y"),
+        Sense::hover(),
+    );
+    widgets::accessibility_identifier(&viewport_response, "TerminalHistoryViewport");
+    widgets::describe(
+        &viewport_response,
+        Role::ScrollView,
+        "Terminal history",
+        true,
+    );
+    widgets::accessibility_value(&viewport_response, || rows_summary(grid));
+
+    if history_pill(ui, viewport, "HISTORY", true, interactive) || clicked {
+        history = Some(HistoryGesture::Leave);
+    }
+    TerminalOutput { clicked, history }
+}
+
+/// Shows that a history read is out, over the live terminal (a desktop addition).
+pub fn show_history_loading(ui: &mut Ui, area: Rect, insets: Insets) {
+    history_pill(
+        ui,
+        viewport_rect(area, insets),
+        "LOADING HISTORY",
+        false,
+        false,
+    );
+}
+
+/// The pill at the top of the viewport: `label` and, when `back` is set, the Back to live
+/// control. Returns whether that control was clicked.
+fn history_pill(ui: &mut Ui, viewport: Rect, label: &str, back: bool, interactive: bool) -> bool {
+    const HEIGHT: f32 = 30.0;
+    const PADDING: f32 = 12.0;
+    const GAP: f32 = 14.0;
+    const TOP: f32 = 8.0;
+    let font = theme::display_font(11.0);
+    let painter = ui.painter_at(viewport);
+    let label_galley = painter.layout_no_wrap(label.to_owned(), font.clone(), theme::HISTORY_LABEL);
+    let back_galley = back
+        .then(|| painter.layout_no_wrap("BACK TO LIVE".to_owned(), font, theme::HISTORY_ACTION));
+    let width = 2.0 * PADDING
+        + label_galley.size().x
+        + back_galley
+            .as_ref()
+            .map_or(0.0, |galley| GAP + galley.size().x);
+    let pill = Rect::from_min_size(
+        pos2(viewport.center().x - width / 2.0, viewport.top() + TOP),
+        vec2(width, HEIGHT),
+    );
+    widgets::paint_bordered(
+        &painter,
+        pill,
+        theme::radius(15),
+        theme::HISTORY_PILL_FILL,
+        theme::HISTORY_PILL_BORDER,
+    );
+    let label_rect = Rect::from_min_size(
+        pos2(
+            pill.left() + PADDING,
+            pill.center().y - label_galley.size().y / 2.0,
+        ),
+        label_galley.size(),
+    );
+    let label_response = ui.interact(
+        label_rect,
+        ui.scope_id().with("terminal-history-label"),
+        Sense::hover(),
+    );
+    widgets::accessibility_identifier(&label_response, "TerminalHistoryIndicator");
+    widgets::describe(&label_response, Role::Label, label, true);
+    painter.galley(label_rect.min, label_galley, theme::HISTORY_LABEL);
+
+    let Some(back_galley) = back_galley else {
+        return false;
+    };
+    let back_rect = Rect::from_min_max(pos2(label_rect.right() + GAP / 2.0, pill.top()), pill.max);
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(
+        back_rect,
+        ui.scope_id().with("terminal-history-back"),
+        sense,
+    );
+    widgets::accessibility_identifier(&response, "TerminalHistoryBackButton");
+    widgets::describe(&response, Role::Button, "Back to live", interactive);
+    let opacity = if response.is_pointer_button_down_on() {
+        0.75
+    } else {
+        1.0
+    };
+    let text_pos = pos2(
+        back_rect.left() + GAP / 2.0,
+        pill.center().y - back_galley.size().y / 2.0,
+    );
+    painter.galley(
+        text_pos,
+        back_galley,
+        theme::HISTORY_ACTION.gamma_multiply(opacity),
+    );
+    let clicked = interactive && response.clicked();
+    if interactive {
+        response.on_hover_cursor(CursorIcon::PointingHand);
     }
     clicked
 }
@@ -362,6 +650,11 @@ pub fn accessibility_value(grid: &CellGrid, controller: &SelectionController) ->
             controller.selected_line_count()
         );
     }
+    rows_summary(grid)
+}
+
+/// The first six rows with text, trimmed, one per line.
+fn rows_summary(grid: &CellGrid) -> String {
     grid.render_rows()
         .iter()
         .take(6)
@@ -871,7 +1164,7 @@ fn control(
 ) -> egui::Response {
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+        .on_hover_cursor(CursorIcon::PointingHand);
     let corner = CornerRadius::same(theme::KEYCAP_RADIUS);
     let painter = ui.painter();
     painter.rect_filled(rect, corner, fill);

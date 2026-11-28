@@ -27,7 +27,7 @@ use eframe::egui::{self, Ui};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
-use active::{ActiveJob, ActivePending, CallResult};
+use active::{ActiveJob, ActivePending, CallResult, HistoryPending, HistoryResult};
 use faults::{Faults, StartupGate, take_outcome};
 use writer::{ConfigWriter, SaveReport};
 
@@ -129,7 +129,9 @@ impl WiredApp {
 
     /// How many async actions have not reported yet, ACTIVE's included.
     pub fn pending_actions(&self) -> usize {
-        self.wiring.pending.len() + self.wiring.active_pending.len()
+        self.wiring.pending.len()
+            + self.wiring.active_pending.len()
+            + self.wiring.history_pending.len()
     }
 
     /// Whether the settings writer has written, or failed to write, every change.
@@ -223,6 +225,7 @@ struct Wiring {
     pending: Vec<Pending>,
     refreshes: u64,
     active_pending: Vec<ActivePending>,
+    history_pending: Vec<HistoryPending>,
     /// The surface store ACTIVE's grid was last copied from. A reconnect or the demo installs
     /// a new one, whose epochs start over.
     synced_surface: Option<SurfaceStore>,
@@ -267,6 +270,7 @@ impl Wiring {
             pending: Vec::new(),
             refreshes: 0,
             active_pending: Vec::new(),
+            history_pending: Vec::new(),
             synced_surface: None,
         }
     }
@@ -287,6 +291,7 @@ impl Wiring {
             &mut vm.active.surface,
         );
         vm.active.battery = stores.host_status.battery();
+        vm.active.history_support = stores.surface.history_support();
         vm.settings.credential_status = self
             .controller
             .credential_status()
@@ -319,6 +324,30 @@ impl Wiring {
                 None => self.active_pending.push(pending),
             }
         }
+        for mut pending in std::mem::take(&mut self.history_pending) {
+            match pending.take() {
+                Some(outcome) => self.finish_history(shell, &pending, outcome),
+                None => self.history_pending.push(pending),
+            }
+        }
+    }
+
+    /// A history read's result reaches the view, unless ACTIVE appeared again since.
+    fn finish_history(
+        &mut self,
+        shell: &mut CmuxApp,
+        pending: &HistoryPending,
+        outcome: HistoryResult,
+    ) {
+        if shell.active_appearance() != pending.appearance {
+            return;
+        }
+        // The rows are measured against the live grid as it is now.
+        self.sync(&mut shell.vm);
+        shell
+            .vm
+            .active
+            .history_finished(&pending.surface_id, outcome);
     }
 
     /// The single place an ACTIVE call's result reaches the view.
@@ -578,6 +607,23 @@ impl Wiring {
                     subscribe.await;
                     Ok(None)
                 });
+            }
+            // A desktop addition: the terminal's scrollback for the history view. No focus
+            // call: reading history never moves focus on the Mac.
+            UiAction::ReadHistory {
+                workspace_id,
+                surface_id,
+            } => {
+                let read = stores.surface.read_history(&workspace_id, &surface_id);
+                let pending = active::spawn_history(
+                    &self.runtime,
+                    &self.faults,
+                    &self.notifier,
+                    surface_id,
+                    shell.active_appearance(),
+                    read,
+                );
+                self.history_pending.push(pending);
             }
             UiAction::UnsubscribeSurface { surface_id } => {
                 let unsubscribe = stores.surface.unsubscribe(&surface_id);

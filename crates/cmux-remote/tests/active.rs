@@ -5,8 +5,11 @@
 //! line, as Swift's UI tests run on its demo dispatch. Tests that only check the actions a
 //! view queues run the plain shell, which runs nothing.
 
-use cmux_client::stores::{EpochReason, InputStatus, SurfaceState, TerminalScreen};
+use cmux_client::stores::{
+    EpochReason, HistoryError, HistorySupport, InputStatus, SurfaceState, TerminalScreen,
+};
 use cmux_proto::CursorPos;
+use cmux_proto::history::TerminalHistoryResult;
 use cmux_remote::active_state::TerminalSurface;
 use cmux_remote::app::CmuxApp;
 use cmux_remote::cli::Options;
@@ -1663,4 +1666,212 @@ fn a_paste_in_the_frame_of_a_terminal_click_keeps_cmd_and_the_draft() {
     assert_eq!(mode(&harness), TerminalInputMode::Command);
     assert_eq!(draft(&harness), "rm -rf build\n");
     assert!(focused(&harness, "CommandComposerField"));
+}
+
+// MARK: terminal history (a desktop addition, docs/specs/0008-terminal-history.md)
+
+fn history_reads(actions: &[UiAction]) -> usize {
+    actions
+        .iter()
+        .filter(|action| matches!(action, UiAction::ReadHistory { .. }))
+        .count()
+}
+
+/// A history read's answer for agent-lab's first surface.
+fn history_answer(rows: &[&str]) -> TerminalHistoryResult {
+    TerminalHistoryResult {
+        surface_id: "SF-DEMO-1A".to_owned(),
+        rows: rows.iter().map(|row| (*row).to_owned()).collect(),
+        cols: 20,
+        scrollback_rows: None,
+        truncated: false,
+    }
+}
+
+/// Scrolls the wheel up over the terminal until the history view shows, as a user keeps
+/// scrolling up past the top of the live terminal.
+fn scroll_into_history<S: App>(harness: &mut Harness<'_, S>) {
+    let pos = at(harness, 0.5, 0.5);
+    for _ in 0..12 {
+        if has_id(harness, "TerminalHistoryViewport") {
+            return;
+        }
+        scroll(harness, pos, vec2(0.0, 400.0));
+    }
+    assert!(
+        has_id(harness, "TerminalHistoryViewport"),
+        "no history view"
+    );
+}
+
+fn shows_live<S: App>(harness: &Harness<'_, S>) -> bool {
+    has_id(harness, "TerminalViewport") && !has_id(harness, "TerminalHistoryViewport")
+}
+
+/// A wheel up with the live terminal at its top asks for history once; a relay known to
+/// lack it gets no read, and the wheel only scrolls.
+#[test]
+fn a_wheel_up_at_the_top_reads_history_unless_the_relay_lacks_it() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    let pos = at(&harness, 0.5, 0.5);
+    scroll(&mut harness, pos, vec2(0.0, 120.0));
+    let actions = harness.state_mut().drain_actions();
+    assert_eq!(history_reads(&actions), 1, "{actions:?}");
+    assert!(actions.contains(&UiAction::ReadHistory {
+        workspace_id: "WS-DEMO-1".to_owned(),
+        surface_id: "SF-DEMO-1A".to_owned(),
+    }));
+    // The read is still out: more wheel asks for nothing more.
+    scroll(&mut harness, pos, vec2(0.0, 120.0));
+    assert_eq!(history_reads(&harness.state_mut().drain_actions()), 0);
+
+    let mut harness = open_queued("agent-lab", COMPACT);
+    harness.state_mut().vm.active.history_support = HistorySupport::Unsupported;
+    scroll(&mut harness, pos, vec2(0.0, 120.0));
+    assert_eq!(history_reads(&harness.state_mut().drain_actions()), 0);
+    assert!(shows_live(&harness));
+}
+
+/// A wheel down, a horizontal wheel and a zoom wheel never read history.
+#[test]
+fn only_a_plain_wheel_up_reads_history() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    let pos = at(&harness, 0.5, 0.5);
+    scroll(&mut harness, pos, vec2(0.0, -120.0));
+    scroll(&mut harness, pos, vec2(-120.0, 0.0));
+    for modifiers in [Modifiers::CTRL, Modifiers::SHIFT] {
+        harness.event(Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, 120.0),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers,
+        });
+        settle(&mut harness);
+    }
+    assert_eq!(history_reads(&harness.state_mut().drain_actions()), 0);
+}
+
+/// A failed read leaves the terminal live and says why on the status line.
+#[test]
+fn a_failed_history_read_stays_live_and_says_why() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    let pos = at(&harness, 0.5, 0.5);
+    scroll(&mut harness, pos, vec2(0.0, 120.0));
+    assert_eq!(history_reads(&harness.state_mut().drain_actions()), 1);
+    harness
+        .state_mut()
+        .vm
+        .active
+        .history_finished("SF-DEMO-1A", Err(HistoryError::Failed("closed".to_owned())));
+    settle(&mut harness);
+    assert!(shows_live(&harness));
+    assert_eq!(status(&harness), "Couldn't load history (closed)");
+}
+
+/// Measured live 2026-11-28: a full-screen app on the alternate screen has no scrollback,
+/// so the read returns the rows the live terminal already shows. The terminal stays live
+/// with a note, and the wheel does not read it again until it has new output.
+#[test]
+fn a_read_with_no_more_rows_than_the_live_terminal_stays_live() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    show_rows(&mut harness, &["tui top", "tui bottom"]);
+    settle(&mut harness);
+    let pos = at(&harness, 0.5, 0.5);
+    scroll(&mut harness, pos, vec2(0.0, 120.0));
+    assert_eq!(history_reads(&harness.state_mut().drain_actions()), 1);
+    harness
+        .state_mut()
+        .vm
+        .active
+        .history_finished("SF-DEMO-1A", Ok(history_answer(&["tui top", "tui bottom"])));
+    settle(&mut harness);
+    assert!(shows_live(&harness));
+    assert_eq!(status(&harness), "No scrollback for this terminal");
+    scroll(&mut harness, pos, vec2(0.0, 120.0));
+    assert_eq!(history_reads(&harness.state_mut().drain_actions()), 0);
+}
+
+/// On the demo relay, scrolling up past the top shows the history (rows the live terminal
+/// does not have), with no cursor, and Back to live returns.
+#[test]
+fn scrolling_up_past_the_top_shows_history_until_back_to_live() {
+    let mut harness = open("agent-lab", COMPACT);
+    assert!(!value(&harness, "TerminalViewport").contains("earlier output"));
+    let live_bottom = rect(&harness, "TerminalCanvasBackground");
+    scroll_into_history(&mut harness);
+    assert!(value(&harness, "TerminalHistoryViewport").contains("earlier output"));
+    assert!(has_id(&harness, "TerminalHistoryIndicator"));
+    let active = &harness.state().shell().vm.active;
+    assert_eq!(active.history_support, HistorySupport::Supported);
+    assert_eq!(
+        active.history_grid().unwrap().cursor,
+        CursorPos::new(-1, -1)
+    );
+
+    tap(&mut harness, "TerminalHistoryBackButton");
+    assert!(shows_live(&harness));
+    assert_eq!(rect(&harness, "TerminalCanvasBackground"), live_bottom);
+}
+
+/// Scrolling down through the history and past its bottom returns to the live terminal,
+/// at its bottom. The wheel that opened the history may still be carrying it up, so the
+/// user may need a few ticks to reach the bottom first.
+#[test]
+fn scrolling_down_past_the_bottom_of_history_returns_to_live() {
+    let mut harness = open("agent-lab", COMPACT);
+    let pos = at(&harness, 0.5, 0.5);
+    let live_bottom = rect(&harness, "TerminalCanvasBackground");
+    scroll_into_history(&mut harness);
+    for _ in 0..12 {
+        if shows_live(&harness) {
+            break;
+        }
+        scroll(&mut harness, pos, vec2(0.0, -400.0));
+    }
+    assert!(shows_live(&harness));
+    assert_eq!(rect(&harness, "TerminalCanvasBackground"), live_bottom);
+}
+
+/// Esc and End return to live and are not sent to the Mac, even from the LIVE field.
+#[test]
+fn escape_and_end_return_to_live_without_sending() {
+    for key in [Key::Escape, Key::End] {
+        let mut harness = open("agent-lab", COMPACT);
+        tap(&mut harness, "InputModeToggleButton");
+        scroll_into_history(&mut harness);
+        harness.key_press(key);
+        settle(&mut harness);
+        assert!(shows_live(&harness), "{key:?}");
+        assert_eq!(
+            harness.state().shell().vm.active.surface.input_status,
+            InputStatus::Idle,
+            "{key:?}"
+        );
+    }
+}
+
+/// Typing into the terminal returns to live, and the text is sent.
+#[test]
+fn typing_returns_from_history_to_live() {
+    let mut harness = open("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+    scroll_into_history(&mut harness);
+    harness.event(Event::Text("x".to_owned()));
+    settle(&mut harness);
+    assert!(shows_live(&harness));
+    assert_eq!(status(&harness), "Sent x");
+}
+
+/// A click on the history returns to live and starts typing into the terminal.
+#[test]
+fn a_click_on_the_history_returns_to_live_and_types() {
+    let mut harness = open("agent-lab", COMPACT);
+    let pos = at(&harness, 0.5, 0.6);
+    scroll_into_history(&mut harness);
+    pointer(&mut harness, pos, true);
+    pointer(&mut harness, pos, false);
+    settle(&mut harness);
+    assert!(shows_live(&harness));
+    assert_eq!(mode(&harness), TerminalInputMode::Live);
 }

@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use cmux_client::stores::HostBatteryState;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Galley, Id, Rect, Role, Sense, Spinner, Ui,
-    UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Galley, Id, Key, Modifiers, Rect, Role, Sense,
+    Spinner, Ui, UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
 };
 
 use crate::active_state::{BatteryIcon, WorkspaceAccessoryLayout, battery_icon};
@@ -21,7 +21,7 @@ use crate::view_model::{SurfaceRow, UiAction, ViewModel};
 use crate::views::accessory::{self, AccessoryUi};
 use crate::views::dialogs::{self, DialogOutcome};
 use crate::views::tab_bar;
-use crate::views::terminal::{self, Insets, TerminalUi};
+use crate::views::terminal::{self, HistoryGesture, Insets, TerminalUi};
 use crate::widgets;
 
 /// The spacing of the header row and of the pill: `HStack(spacing: 8)`.
@@ -125,16 +125,32 @@ pub fn show(
     let terminal_state = state
         .terminal
         .get_or_insert_with(|| TerminalUi::new(&vm.active.surface, is_pad, scroll_request));
-    let terminal_clicked = terminal::show(
-        ui,
-        screen,
-        &vm.active.surface,
-        insets,
-        scroll_request,
-        terminal_state,
-        interactive,
-    );
-    if terminal_clicked {
+    let terminal = match vm.active.history_grid() {
+        Some(history) => {
+            terminal::show_history(ui, screen, history, insets, terminal_state, interactive)
+        }
+        None => terminal::show(
+            ui,
+            screen,
+            &vm.active.surface,
+            insets,
+            scroll_request,
+            terminal_state,
+            interactive,
+        ),
+    };
+    if vm.active.history_loading() {
+        terminal::show_history_loading(ui, screen, insets);
+    }
+    match terminal.history {
+        Some(HistoryGesture::Enter) => {
+            let now = ui.input(|i| i.time);
+            actions.extend(vm.active.request_history(now));
+        }
+        Some(HistoryGesture::Leave) => vm.active.leave_history(),
+        None => {}
+    }
+    if terminal.clicked {
         accessory::terminal_clicked(&mut state.accessory);
     }
 
@@ -148,6 +164,15 @@ pub fn show(
     let event = header(ui, vm, state, screen, actions);
 
     let keyboard = keyboard && state.pending_close.is_none();
+    // A desktop addition: Esc or End returns from history to the live terminal, and is not
+    // sent on, so an Esc meant for the history view never reaches a Mac app.
+    if keyboard && interactive && vm.active.history_grid().is_some() {
+        let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let end = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End));
+        if escape || end {
+            vm.active.leave_history();
+        }
+    }
     accessory::show(
         ui,
         deck,
