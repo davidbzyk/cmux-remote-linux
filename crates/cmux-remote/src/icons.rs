@@ -36,6 +36,28 @@ pub enum Icon {
     ChevronLeft,
     /// `square.grid.2x2`: opens the surface drawer from ACTIVE.
     SquareGrid2x2,
+    /// `keyboard.chevron.compact.down`: leaves the input fields.
+    KeyboardChevronCompactDown,
+    /// `delete.left`: sends backspace.
+    DeleteLeft,
+    /// `doc.on.clipboard`: pastes into the command field.
+    DocOnClipboard,
+    /// `return`: sends the command.
+    Return,
+    /// `arrow.down.to.line`: scrolls the terminal to the bottom.
+    ArrowDownToLine,
+    /// `doc.on.doc`: copies the terminal selection.
+    DocOnDoc,
+    /// `battery.100.bolt`: the Mac is charging.
+    Battery100Bolt,
+    /// `battery.100`.
+    Battery100,
+    /// `battery.50`.
+    Battery50,
+    /// `battery.25`.
+    Battery25,
+    /// `battery.0`: no reading.
+    Battery0,
 }
 
 /// Paints `icon` centered in `rect`.
@@ -184,6 +206,104 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, cutout: 
             for (x, y) in [(0.08, 0.08), (0.56, 0.08), (0.08, 0.56), (0.56, 0.56)] {
                 let cell = Rect::from_min_max(at(x, y), at(x + 0.36, y + 0.36));
                 painter.rect_stroke(cell, side * 0.08, thin, StrokeKind::Inside);
+            }
+        }
+        Icon::KeyboardChevronCompactDown => {
+            let body = Rect::from_min_max(at(0.06, 0.14), at(0.94, 0.62));
+            painter.rect_stroke(body, side * 0.08, thin, StrokeKind::Inside);
+            for (x, y) in [(0.24, 0.30), (0.42, 0.30), (0.60, 0.30), (0.78, 0.30)] {
+                painter.circle_filled(at(x, y), side * 0.035, color);
+            }
+            painter.line_segment([at(0.30, 0.47), at(0.70, 0.47)], thin);
+            painter.add(Shape::line(
+                vec![at(0.36, 0.74), at(0.5, 0.86), at(0.64, 0.74)],
+                thin,
+            ));
+        }
+        Icon::DeleteLeft => {
+            let outline = vec![
+                at(0.04, 0.5),
+                at(0.30, 0.20),
+                at(0.94, 0.20),
+                at(0.94, 0.80),
+                at(0.30, 0.80),
+            ];
+            painter.add(Shape::closed_line(outline, thin));
+            painter.line_segment([at(0.48, 0.36), at(0.76, 0.64)], thin);
+            painter.line_segment([at(0.76, 0.36), at(0.48, 0.64)], thin);
+        }
+        Icon::DocOnClipboard => {
+            let board = Rect::from_min_max(at(0.18, 0.14), at(0.82, 0.94));
+            painter.rect_stroke(board, side * 0.08, thin, StrokeKind::Inside);
+            painter.rect_filled(
+                Rect::from_min_max(at(0.36, 0.06), at(0.64, 0.22)),
+                side * 0.04,
+                color,
+            );
+            for y in [0.44, 0.60, 0.76] {
+                painter.line_segment([at(0.32, y), at(0.68, y)], thin);
+            }
+        }
+        Icon::Return => {
+            painter.add(Shape::line(
+                vec![at(0.84, 0.16), at(0.84, 0.62), at(0.22, 0.62)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![at(0.40, 0.44), at(0.20, 0.62), at(0.40, 0.80)],
+                stroke,
+            ));
+        }
+        Icon::ArrowDownToLine => {
+            painter.line_segment([at(0.5, 0.10), at(0.5, 0.66)], stroke);
+            painter.add(Shape::line(
+                vec![at(0.26, 0.44), at(0.5, 0.68), at(0.74, 0.44)],
+                stroke,
+            ));
+            painter.line_segment([at(0.16, 0.88), at(0.84, 0.88)], stroke);
+        }
+        Icon::DocOnDoc => {
+            let back = Rect::from_min_max(at(0.12, 0.08), at(0.62, 0.66));
+            painter.rect_stroke(back, side * 0.08, thin, StrokeKind::Inside);
+            let front = Rect::from_min_max(at(0.38, 0.34), at(0.88, 0.92));
+            painter.rect_filled(front, side * 0.08, cutout);
+            painter.rect_stroke(front, side * 0.08, thin, StrokeKind::Inside);
+        }
+        Icon::Battery100Bolt
+        | Icon::Battery100
+        | Icon::Battery50
+        | Icon::Battery25
+        | Icon::Battery0 => {
+            let body = Rect::from_min_max(at(0.02, 0.26), at(0.86, 0.74));
+            painter.rect_stroke(body, side * 0.10, thin, StrokeKind::Inside);
+            painter.rect_filled(
+                Rect::from_min_max(at(0.89, 0.40), at(0.98, 0.60)),
+                side * 0.03,
+                color,
+            );
+            let level = match icon {
+                Icon::Battery100Bolt | Icon::Battery100 => 1.0,
+                Icon::Battery50 => 0.5,
+                Icon::Battery25 => 0.25,
+                _ => 0.0,
+            };
+            if level > 0.0 {
+                let inner = body.shrink(side * 0.12);
+                let fill =
+                    Rect::from_min_size(inner.min, vec2(inner.width() * level, inner.height()));
+                painter.rect_filled(fill, side * 0.04, color);
+            }
+            if icon == Icon::Battery100Bolt {
+                painter.add(Shape::convex_polygon(
+                    vec![at(0.50, 0.30), at(0.30, 0.54), at(0.46, 0.54)],
+                    cutout,
+                    Stroke::NONE,
+                ));
+                painter.add(Shape::convex_polygon(
+                    vec![at(0.40, 0.70), at(0.58, 0.46), at(0.42, 0.46)],
+                    cutout,
+                    Stroke::NONE,
+                ));
             }
         }
     }

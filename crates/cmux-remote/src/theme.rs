@@ -67,6 +67,19 @@ pub const TERMINAL_SELECTION_OUTLINE: Color32 =
     Color32::from_rgba_unmultiplied_const(0xF1, 0xF2, 0xF8, 235);
 /// Selection handles and controls.
 pub const TERMINAL_SELECTION_CONTROL: Color32 = ACCENT_BLUE;
+/// The terminal cursor block: accent green at 85% (`TerminalView.swift:325`).
+pub const TERMINAL_CURSOR: Color32 = Color32::from_rgba_unmultiplied_const(0x9E, 0xCE, 0x6A, 217);
+/// The CRT scanline band over the terminal canvas: black at 11.5%, the mean of the shader's
+/// 18% sine band over half of each 5 pt cycle (`CmuxScanlines.metal`).
+pub const TERMINAL_SCANLINE: Color32 = Color32::from_black_alpha(29);
+/// The command field placeholder: ink at 65% (`WorkspaceView.swift:384`).
+pub const INK_PLACEHOLDER: Color32 = Color32::from_rgba_unmultiplied_const(0xC0, 0xCA, 0xF5, 166);
+/// The new-surface chip border: accent green at 75% (`WorkspaceView.swift:1044`).
+pub const ACCENT_GREEN_BORDER: Color32 =
+    Color32::from_rgba_unmultiplied_const(0x9E, 0xCE, 0x6A, 191);
+/// The battery badge: raised surface at 72% (`WorkspaceView.swift:1092`).
+pub const BATTERY_BADGE_FILL: Color32 =
+    Color32::from_rgba_unmultiplied_const(0x29, 0x2E, 0x42, 184);
 
 /// Border of destructive buttons: accent red at 45% (`UNPAIR THIS DEVICE`).
 pub const DANGER_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(0xF7, 0x76, 0x8E, 115);
@@ -133,6 +146,8 @@ pub const SECTION_RADIUS: u8 = 10;
 pub const PANEL_RADIUS: u8 = 12;
 /// Corner radius of the numbered tutorial steps.
 pub const STEP_RADIUS: u8 = 4;
+/// Corner radius of the CMD and LIVE input mode toggle (`WorkspaceView.swift:347`).
+pub const TOGGLE_RADIUS: u8 = 5;
 /// Corner radius of unread badges.
 pub const BADGE_RADIUS: u8 = 3;
 
@@ -278,6 +293,25 @@ pub fn visuals() -> Visuals {
     v.widgets.active = widget(SURFACE_SUNKEN, BORDER, INK);
     v.widgets.open = widget(SURFACE_RAISED, BORDER, INK);
     v
+}
+
+/// The color of a resolved terminal color: a theme token, or the ANSI escape's own RGB value.
+pub fn terminal_color(color: cmux_term::PaletteColor) -> Color32 {
+    use cmux_term::{PaletteColor, ThemeColor};
+    match color {
+        PaletteColor::Rgb(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
+        PaletteColor::Theme(theme) => match theme {
+            ThemeColor::TerminalText => TERMINAL_TEXT,
+            ThemeColor::MutedDim => MUTED_DIM,
+            ThemeColor::Muted => MUTED,
+            ThemeColor::AccentRed => ACCENT_RED,
+            ThemeColor::AccentGreen => ACCENT_GREEN,
+            ThemeColor::AccentYellow => ACCENT_YELLOW,
+            ThemeColor::AccentBlue => ACCENT_BLUE,
+            ThemeColor::AccentMagenta => ACCENT_MAGENTA,
+            ThemeColor::AccentCyan => ACCENT_CYAN,
+        },
+    }
 }
 
 #[cfg(test)]

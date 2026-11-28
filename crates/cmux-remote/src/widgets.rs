@@ -36,6 +36,14 @@ pub fn accessibility_identifier(response: &Response, identifier: &'static str) {
         .accesskit_node_builder(response.id, |node| node.set_author_id(identifier));
 }
 
+/// Gives a widget the value the iOS view sets with `.accessibilityValue`. `value` runs only
+/// while an accessibility client is connected, so a costly value is not built every frame.
+pub fn accessibility_value(response: &Response, value: impl FnOnce() -> String) {
+    response
+        .ctx
+        .accesskit_node_builder(response.id, |node| node.set_value(value()));
+}
+
 /// Lays out one line of text that is cut with `…` when it is wider than `max_width`, the way
 /// SwiftUI's `lineLimit(1)` truncates.
 fn one_line(
