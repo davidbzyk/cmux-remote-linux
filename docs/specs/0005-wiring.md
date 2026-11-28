@@ -63,7 +63,9 @@
   - Settings are saved to `config.toml` with `AppConfig::save` on one background writer.
     It saves in order and skips a change a newer one replaced, so the last write wins, and
     the UI thread never waits on the disk. SAVE AND RECONNECT dials with the settings in
-    memory. Closing the window saves a change the writer has not reached.
+    memory. Closing the window waits for a save in flight, then saves a change the writer
+    has not reached. All saves share one lock that records the newest version on disk, so an
+    older version never replaces a newer one, and each save writes its own temporary file.
   - A config that fails to load shows a banner in Settings naming the file and, for bad
     TOML, the line and column. The app runs on defaults, and the first save moves the bad
     file aside instead of overwriting it; the banner then says where it went. A failed save

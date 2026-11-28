@@ -4,11 +4,17 @@
 //! so typing a host never blocks a frame on the disk. The writer saves the newest settings it
 //! has been handed, in order; a change that arrives while a save runs replaces any older one
 //! still waiting, so the last write wins. Its report reaches the Settings banner.
+//!
+//! Closing the window saves on the UI thread a change the writer has not reached. Every save,
+//! from the writer or the close, goes through one lock that also records the newest version
+//! on disk, so the close waits for a save in flight and an older version never replaces a
+//! newer one.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cmux_client::ChangeNotifier;
-use cmux_client::config::AppConfig;
+use cmux_client::config::{AppConfig, ConfigError};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
@@ -27,9 +33,34 @@ pub(crate) struct SaveReport {
     pub moved_aside: Option<PathBuf>,
 }
 
+/// How the writer saves: [`AppConfig::save`], or a stand-in in tests.
+type SaveFn = Arc<dyn Fn(&AppConfig, &Path) -> Result<Option<PathBuf>, ConfigError> + Send + Sync>;
+
+/// The settings file, written by one save at a time.
+struct Disk {
+    path: PathBuf,
+    save: SaveFn,
+    /// The newest version written to the file; 0 before any.
+    newest: Mutex<u64>,
+}
+
+impl Disk {
+    /// Writes `config` as `version`, after any save in flight, unless that version or a newer
+    /// one is already on disk. Returns where an unreadable file was moved.
+    fn write(&self, version: u64, config: &AppConfig) -> Result<Option<PathBuf>, ConfigError> {
+        let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+        if *newest >= version {
+            return Ok(None);
+        }
+        let moved = (self.save)(config, &self.path)?;
+        *newest = version;
+        Ok(moved)
+    }
+}
+
 /// The settings writer. Dropping it saves a change the writer has not reached yet.
 pub(crate) struct ConfigWriter {
-    path: Option<PathBuf>,
+    disk: Option<Arc<Disk>>,
     latest: watch::Sender<(u64, AppConfig)>,
     report: watch::Receiver<SaveReport>,
 }
@@ -42,15 +73,39 @@ impl ConfigWriter {
         config: &AppConfig,
         notifier: ChangeNotifier,
     ) -> Self {
+        Self::start_with(
+            runtime,
+            path,
+            config,
+            notifier,
+            Arc::new(|config, path| config.save(path)),
+        )
+    }
+
+    fn start_with(
+        runtime: &Handle,
+        path: Option<PathBuf>,
+        config: &AppConfig,
+        notifier: ChangeNotifier,
+        save: SaveFn,
+    ) -> Self {
         let (latest, mut changes) = watch::channel((0, config.clone()));
         let (reports, report) = watch::channel(SaveReport::default());
-        if let Some(path) = path.clone() {
+        let disk = path.map(|path| {
+            Arc::new(Disk {
+                path,
+                save,
+                newest: Mutex::new(0),
+            })
+        });
+        if let Some(disk) = disk.clone() {
             drop(runtime.spawn(async move {
                 // Ends when the writer is dropped.
                 while changes.changed().await.is_ok() {
                     let (version, config) = changes.borrow_and_update().clone();
-                    let path = path.clone();
-                    let saved = tokio::task::spawn_blocking(move || config.save(&path)).await;
+                    let disk = disk.clone();
+                    let saved =
+                        tokio::task::spawn_blocking(move || disk.write(version, &config)).await;
                     let outcome = match saved {
                         Ok(Ok(moved)) => Ok(moved),
                         Ok(Err(error)) => Err(error.to_string()),
@@ -77,7 +132,7 @@ impl ConfigWriter {
             }));
         }
         Self {
-            path,
+            disk,
             latest,
             report,
         }
@@ -85,7 +140,7 @@ impl ConfigWriter {
 
     /// Hands `config` to the writer.
     pub(crate) fn save(&self, config: &AppConfig) {
-        if self.path.is_none() {
+        if self.disk.is_none() {
             return;
         }
         self.latest.send_modify(|(version, latest)| {
@@ -107,12 +162,11 @@ impl ConfigWriter {
 
 impl Drop for ConfigWriter {
     fn drop(&mut self) {
-        // The window is closing: save on this thread what the writer has not reached.
-        if let Some(path) = &self.path
-            && !self.is_idle()
-        {
-            let config = self.latest.borrow().1.clone();
-            if let Err(error) = config.save(path) {
+        // The window is closing: once any save in flight ends, write the newest change on
+        // this thread unless it is already on disk.
+        if let Some(disk) = &self.disk {
+            let (version, config) = self.latest.borrow().clone();
+            if let Err(error) = disk.write(version, &config) {
                 log::warn!("settings: {error}");
             }
         }
@@ -246,12 +300,49 @@ mod tests {
         );
         writer.save(&host("my-mac"));
         drop(writer);
-        // The background save may still be finishing; either way the file ends right.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while AppConfig::load(&path).map(|c| c.host).unwrap_or_default() != "my-mac" {
-            assert!(Instant::now() < deadline, "the change was lost");
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        // The close waits for a save in flight, so the file is right once it returns.
+        assert_eq!(AppConfig::load(&path).unwrap().host, "my-mac");
+    }
+
+    #[test]
+    fn closing_during_a_save_still_leaves_the_newest_settings() {
+        let runtime = runtime();
+        let dir = Dir::new("close");
+        let path = dir.0.join("config.toml");
+        // The first save signals that it started, waits to be released, saves, then signals
+        // that it finished.
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let (finished, finished_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(Some(release_rx));
+        let save: SaveFn = Arc::new(move |config, path| {
+            let Some(release) = held.lock().unwrap().take() else {
+                return config.save(path);
+            };
+            started.send(()).unwrap();
+            release.recv().unwrap();
+            let saved = config.save(path);
+            finished.send(()).unwrap();
+            saved
+        });
+        let writer = ConfigWriter::start_with(
+            runtime.handle(),
+            Some(path.clone()),
+            &AppConfig::default(),
+            ChangeNotifier::none(),
+            save,
+        );
+        writer.save(&host("old"));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The window closes with a newer change while the old one is still being written.
+        writer.save(&host("new"));
+        let closing = std::thread::spawn(move || drop(writer));
+        std::thread::sleep(Duration::from_millis(50));
+        release.send(()).unwrap();
+        finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        closing.join().unwrap();
+        assert_eq!(AppConfig::load(&path).unwrap().host, "new");
     }
 
     #[test]
