@@ -59,6 +59,19 @@ impl Faults {
         }
     }
 
+    /// Waits for an action's task and gives the text the shell shows for its result. A panic
+    /// is reported and becomes an internal error.
+    pub(crate) async fn outcome<E: ToString>(
+        &self,
+        what: &str,
+        task: JoinHandle<Result<(), E>>,
+    ) -> Result<(), String> {
+        match self.watch(what, task).await {
+            Some(result) => result.map_err(|error| error.to_string()),
+            None => Err(INTERNAL_ERROR.to_owned()),
+        }
+    }
+
     /// Refreshes `workspace` on its own task. A panic leaves the store in `Connecting`, so it
     /// is set to an error instead, and reported.
     pub(crate) async fn refresh(
@@ -116,18 +129,11 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-
-    fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap()
-    }
+    use crate::wiring::test_runtime;
 
     #[test]
     fn a_refresh_waits_for_the_launch_bootstrap() {
-        let runtime = runtime();
+        let runtime = test_runtime();
         let handle = runtime.handle().clone();
         let faults = Faults::new(ChangeNotifier::none());
         let (finish, finished) = oneshot::channel::<()>();
@@ -157,7 +163,7 @@ mod tests {
 
     #[test]
     fn a_bootstrap_panic_opens_the_gate_and_raises_the_banner() {
-        let runtime = runtime();
+        let runtime = test_runtime();
         let handle = runtime.handle().clone();
         let faults = Faults::new(ChangeNotifier::none());
         let bootstrap = handle.spawn(async { panic!("secret row text") });
@@ -189,7 +195,7 @@ mod tests {
 
     #[test]
     fn a_refresh_that_panics_leaves_an_error_not_connecting() {
-        let runtime = runtime();
+        let runtime = test_runtime();
         let handle = runtime.handle().clone();
         let faults = Faults::new(ChangeNotifier::none());
         let workspace = WorkspaceStore::new(Arc::new(Panics), ChangeNotifier::none());

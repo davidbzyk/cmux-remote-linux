@@ -70,11 +70,13 @@ impl AppConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).map_err(|e| {
-                let place = e
-                    .span()
-                    .map(|span| position(&text, span.start))
-                    .map(|(line, column)| format!("line {line}, column {column}: "))
-                    .unwrap_or_default();
+                let place = match e.span() {
+                    Some(span) => {
+                        let (line, column) = position(&text, span.start);
+                        format!("line {line}, column {column}: ")
+                    }
+                    None => String::new(),
+                };
                 ConfigError::Parse(format!(
                     "{}: {place}{}",
                     path.display(),

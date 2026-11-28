@@ -64,7 +64,7 @@ fn panic_line(location: Option<&Location<'_>>) -> String {
 }
 
 /// The level for a `RUST_LOG` value.
-pub fn level_from(value: Option<&str>) -> LevelFilter {
+fn level_from(value: Option<&str>) -> LevelFilter {
     value
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(LevelFilter::Warn)

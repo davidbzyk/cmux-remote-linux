@@ -178,6 +178,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::wiring::test_runtime;
 
     struct Dir(PathBuf);
 
@@ -197,14 +198,6 @@ mod tests {
         }
     }
 
-    fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap()
-    }
-
     fn wait_idle(writer: &ConfigWriter) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !writer.is_idle() {
@@ -222,7 +215,7 @@ mod tests {
 
     #[test]
     fn the_last_change_wins() {
-        let runtime = runtime();
+        let runtime = test_runtime();
         let dir = Dir::new("last");
         let path = dir.0.join("config.toml");
         let writer = ConfigWriter::start(
@@ -243,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_failed_save_is_reported_until_one_succeeds() {
-        let runtime = runtime();
+        let runtime = test_runtime();
         let dir = Dir::new("fail");
         // A file where the config directory should be makes every save fail.
         let blocked = dir.0.join("settings");
@@ -269,7 +262,7 @@ mod tests {
 
     #[test]
     fn the_report_says_where_an_unreadable_file_went() {
-        let runtime = runtime();
+        let runtime = test_runtime();
         let dir = Dir::new("moved");
         let path = dir.0.join("config.toml");
         std::fs::write(&path, "port = \"x\"").unwrap();
@@ -289,7 +282,7 @@ mod tests {
 
     #[test]
     fn dropping_the_writer_saves_what_it_has_not_reached() {
-        let runtime = runtime();
+        let runtime = test_runtime();
         let dir = Dir::new("drop");
         let path = dir.0.join("config.toml");
         let writer = ConfigWriter::start(
@@ -306,7 +299,7 @@ mod tests {
 
     #[test]
     fn closing_during_a_save_still_leaves_the_newest_settings() {
-        let runtime = runtime();
+        let runtime = test_runtime();
         let dir = Dir::new("close");
         let path = dir.0.join("config.toml");
         // The first save signals that it started, waits to be released, saves, then signals
@@ -347,7 +340,7 @@ mod tests {
 
     #[test]
     fn with_no_path_nothing_is_written() {
-        let runtime = runtime();
+        let runtime = test_runtime();
         let writer = ConfigWriter::start(
             runtime.handle(),
             None,

@@ -81,7 +81,7 @@ pub enum TestNotificationStatus {
 
 /// The `local:` line while no desktop banner presenter exists. M5 brings the presenter back
 /// and with it Swift's "sent, arriving in Inbox shortly".
-pub const NO_DESKTOP_BANNER: &str = "no desktop banner yet (M5)";
+const NO_DESKTOP_BANNER: &str = "no desktop banner yet (M5)";
 
 impl TestNotificationStatus {
     /// Whether the send button should be disabled.

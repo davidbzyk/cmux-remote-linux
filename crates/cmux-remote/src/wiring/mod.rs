@@ -25,8 +25,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
-pub use faults::INTERNAL_ERROR;
-use faults::{Faults, StartupGate};
+use faults::{Faults, INTERNAL_ERROR, StartupGate};
 use writer::{ConfigWriter, SaveReport};
 
 use crate::app::CmuxApp;
@@ -77,7 +76,7 @@ impl Launch {
 }
 
 /// The banner when no settings file can be kept.
-pub const NO_CONFIG_DIR: &str = "settings cannot be saved: neither XDG_CONFIG_HOME nor HOME is set";
+const NO_CONFIG_DIR: &str = "settings cannot be saved: neither XDG_CONFIG_HOME nor HOME is set";
 
 /// Added to a load error: what a save does with the file that failed.
 const KEPT_ASIDE: &str = "Saving a setting moves that file aside instead of overwriting it.";
@@ -104,9 +103,9 @@ impl WiredApp {
             let ctx = ctx.clone();
             ChangeNotifier::new(move || ctx.request_repaint())
         };
-        let (wiring, settings) = Wiring::start(launch, notifier);
+        let wiring = Wiring::start(launch, notifier);
         let vm = ViewModel {
-            settings,
+            settings: settings_from(&wiring.config),
             ..ViewModel::default()
         };
         let mut shell = CmuxApp::new(vm, options);
@@ -119,19 +118,9 @@ impl WiredApp {
         &self.shell
     }
 
-    /// The shell, to change its state in tests.
-    pub fn shell_mut(&mut self) -> &mut CmuxApp {
-        &mut self.shell
-    }
-
     /// The controller.
     pub fn controller(&self) -> &AppController {
         &self.wiring.controller
-    }
-
-    /// The settings as last changed or loaded.
-    pub fn config(&self) -> &AppConfig {
-        &self.wiring.config
     }
 
     /// How many async actions have not reported yet.
@@ -232,7 +221,7 @@ struct Wiring {
 }
 
 impl Wiring {
-    fn start(launch: Launch, notifier: ChangeNotifier) -> (Self, SettingsState) {
+    fn start(launch: Launch, notifier: ChangeNotifier) -> Self {
         let (config, load_problem) = match &launch.config_path {
             Some(path) => match AppConfig::load(path) {
                 Ok(config) => (config, None),
@@ -257,9 +246,7 @@ impl Wiring {
             &config,
             notifier.clone(),
         );
-        let mut settings = settings_from(&config);
-        settings.config_error = config_banner(load_problem.as_ref(), &writer.report());
-        let wiring = Self {
+        Self {
             runtime: launch.runtime,
             controller,
             notifier,
@@ -271,8 +258,7 @@ impl Wiring {
             startup,
             pending: Vec::new(),
             refreshes: 0,
-        };
-        (wiring, settings)
+        }
     }
 
     /// Copies the store snapshots, the writer's report and the fault banner into `vm`.
@@ -375,10 +361,7 @@ impl Wiring {
         let faults = self.faults.clone();
         let notifier = self.notifier.clone();
         drop(self.controller.spawn(async move {
-            let outcome = faults
-                .watch(kind.what(), task)
-                .await
-                .unwrap_or_else(|| Err(INTERNAL_ERROR.to_owned()));
+            let outcome = faults.outcome(kind.what(), task).await;
             let _ = sender.send(outcome);
             notifier.notify();
         }));
@@ -503,10 +486,7 @@ impl Wiring {
                 if let Some(round_trip) = result.round_trip {
                     let faults = self.faults.clone();
                     self.track(shell, Kind::RoundTrip, async move {
-                        match faults.watch(Kind::RoundTrip.what(), round_trip).await {
-                            Some(outcome) => outcome.map_err(|error| error.to_string()),
-                            None => Err(INTERNAL_ERROR.to_owned()),
-                        }
+                        faults.outcome(Kind::RoundTrip.what(), round_trip).await
                     });
                 }
             }
@@ -518,10 +498,7 @@ impl Wiring {
                 let unpair = self.controller.disconnect();
                 let faults = self.faults.clone();
                 self.track(shell, Kind::Unpair, async move {
-                    match faults.watch(Kind::Unpair.what(), unpair).await {
-                        Some(outcome) => outcome.map_err(|error| error.to_string()),
-                        None => Err(INTERNAL_ERROR.to_owned()),
-                    }
+                    faults.outcome(Kind::Unpair.what(), unpair).await
                 });
             }
         }
@@ -575,7 +552,7 @@ fn load_banner(error: &ConfigError) -> String {
 }
 
 /// The pairing-storage line: Linux only.
-pub fn credential_line(status: &CredentialStatus) -> CredentialLine {
+fn credential_line(status: &CredentialStatus) -> CredentialLine {
     match (status.backend, &status.fallback_reason, &status.warning) {
         (CredentialBackend::SecretService, _, None) => CredentialLine {
             text: "pairing: desktop keyring".to_owned(),
@@ -594,6 +571,16 @@ pub fn credential_line(status: &CredentialStatus) -> CredentialLine {
             warning: true,
         },
     }
+}
+
+/// A runtime for the tests of this module and its children.
+#[cfg(test)]
+fn test_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 #[cfg(test)]

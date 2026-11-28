@@ -215,7 +215,10 @@ impl UnpairError {
 
     /// Whether the pairing on this computer was deleted.
     pub fn wiped(&self) -> bool {
-        !self.steps().contains(&UnpairStep::Wipe)
+        !self
+            .failures
+            .iter()
+            .any(|failure| failure.step == UnpairStep::Wipe)
     }
 }
 

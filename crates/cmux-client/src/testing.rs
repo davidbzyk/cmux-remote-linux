@@ -29,9 +29,9 @@ use crate::util::{BoxFuture, CancelToken, lock};
 use crate::ws::{CloseCallback, OpenCallback, WsConnection, WsConnectionFactory, WsError};
 
 /// The device id the fake relay hands out.
-pub const DEVICE_ID: &str = "d1";
+const DEVICE_ID: &str = "d1";
 /// The bearer token the fake relay hands out.
-pub const TOKEN: &str = "tok-1";
+const TOKEN: &str = "tok-1";
 
 /// A call that waits until the test calls [`Hold::release`]. Cheap to clone; every clone is
 /// the same hold.

@@ -304,7 +304,7 @@ impl eframe::App for CmuxApp {
 }
 
 /// Window options: title and app id `cmux-remote`, a phone-or-wider minimum size.
-pub fn native_options() -> eframe::NativeOptions {
+fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("cmux-remote")

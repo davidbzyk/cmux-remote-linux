@@ -12,16 +12,16 @@ use crate::view_model::{ConnectionState, MIN_PORT, TestNotificationStatus, UiAct
 use crate::widgets::{self, ButtonColors, FieldStyle};
 
 /// Demo mode description. Swift adds "This is also the App Review evaluation path."
-pub const DEMO_DESCRIPTION: &str = "Explore the app without a Mac or Tailscale. Demo workspaces, terminals, and notifications are preloaded.";
+const DEMO_DESCRIPTION: &str = "Explore the app without a Mac or Tailscale. Demo workspaces, terminals, and notifications are preloaded.";
 /// The notifications toggle label. Swift: `LOCAL IOS NOTIFICATIONS`.
-pub const NOTIFICATIONS_LABEL: &str = "LOCAL DESKTOP NOTIFICATIONS";
+const NOTIFICATIONS_LABEL: &str = "LOCAL DESKTOP NOTIFICATIONS";
 /// Notifications toggle description. Swift says "iOS banners".
-pub const NOTIFICATIONS_DESCRIPTION: &str = "Only events that require your input appear as desktop banners. Inbox history and badges remain available.";
+const NOTIFICATIONS_DESCRIPTION: &str = "Only events that require your input appear as desktop banners. Inbox history and badges remain available.";
 /// Test notification description. Swift says "An iOS banner".
-pub const TEST_DESCRIPTION: &str = "Local injection appears in Inbox immediately without waiting for cmux. A desktop banner is requested only when the setting above is enabled. The round-trip status separately verifies the relay → cmux → events.stream path.";
+const TEST_DESCRIPTION: &str = "Local injection appears in Inbox immediately without waiting for cmux. A desktop banner is requested only when the setting above is enabled. The round-trip status separately verifies the relay → cmux → events.stream path.";
 
 /// The connection tutorial: title and detail of each step.
-pub const GUIDE_STEPS: [(&str, &str); 5] = [
+const GUIDE_STEPS: [(&str, &str); 5] = [
     (
         "Start cmux and Tailscale on your Mac.",
         // Swift: "Your iPhone and Mac must be on the same tailnet."
@@ -46,7 +46,7 @@ pub const GUIDE_STEPS: [(&str, &str); 5] = [
 ];
 
 /// The status line next to the connection dot.
-pub fn connection_label(state: &ConnectionState) -> String {
+fn connection_label(state: &ConnectionState) -> String {
     match state {
         ConnectionState::Connected => "connected".to_owned(),
         ConnectionState::Connecting => "connecting…".to_owned(),
