@@ -5,9 +5,9 @@
 //! the route runs through Tailscale.
 //!
 //! Addresses are parsed strictly: four decimal octets, no sign and no leading zeros (except a
-//! lone `0`). Swift's `Int(_:)` accepts both, but the system resolver reads a leading zero as
-//! octal, so `100.064.0.1` would dial `100.52.0.1`, a public address. This is a Swift bug
-//! fixed in the port.
+//! lone `0`). Swift's `Int(_:)` accepts both, but glibc's resolver reads a leading zero as
+//! octal, so `100.064.0.1` would dial `100.52.0.1`, a public address, and `+100.64.0.1` is no
+//! address at all. This is a Swift bug fixed in the port.
 
 use std::net::Ipv4Addr;
 

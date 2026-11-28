@@ -51,8 +51,9 @@ pub const CLOSE_ABNORMAL: i32 = 1006;
 pub const CLOSE_INVALID: i32 = 0;
 /// The close code for a close frame that carried no code: URLSession's `.noStatusReceived`.
 pub const CLOSE_NO_STATUS: i32 = 1005;
-/// How long the WebSocket handshake may take: URLSession's default
-/// `timeoutIntervalForRequest`, which the Swift app never changes.
+/// The total deadline for the WebSocket handshake. URLSession's `timeoutIntervalForRequest`
+/// (60 s, which the Swift app never changes) is an idle timeout; a total deadline of the same
+/// length also ends a handshake that trickles bytes.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The longest reconnect delay.
@@ -63,7 +64,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// fills when more than this many calls start within one 10 s deadline.
 pub const MAX_QUEUED_SENDS: usize = 256;
 
-/// How long [`TungsteniteConnection::cancel`] waits for its close frame to go out.
+/// How long [`TungsteniteConnection::cancel`] waits for its `1001` close frame to be written
+/// before it drops the socket. URLSession's `cancel(with:reason:)` returns at once.
 const CLOSE_FRAME_WAIT: Duration = Duration::from_secs(1);
 
 /// Why a connection operation failed.

@@ -367,6 +367,30 @@ async fn a_bootstrap_queued_before_an_unpair_does_not_pair_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unpair_right_after_a_reconnect_is_not_undone() {
+    // Swift bug fixed: `reconnect`'s task calls `bootstrapOnce` after awaiting
+    // `session.close()`, so an unpair in between is followed by a fresh registration.
+    let fixture = fixture(options(HOST, false));
+    fixture.connect_live().await;
+    let before = fixture.http.paths().len();
+
+    let reconnect = fixture.app.reconnect();
+    let unpair = fixture.app.disconnect();
+    within("reconnect", reconnect).await.unwrap();
+    within("unpair", unpair).await.unwrap().unwrap();
+    settle().await;
+
+    assert!(fixture.store.keys().is_empty(), "the pairing stays wiped");
+    assert_eq!(
+        fixture.http.paths()[before..],
+        [(Method::Delete, "/v1/devices/me".to_owned())],
+        "no registration after the unpair"
+    );
+    assert_eq!(fixture.factory.connection_count(), 1, "no new socket");
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_registration_in_flight_when_unpair_starts_is_never_stored() {
     let fixture = fixture(options(HOST, false));
     let register = fixture.http.gate_register();
