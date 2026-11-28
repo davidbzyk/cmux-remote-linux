@@ -13,9 +13,12 @@
     click: no drag past egui's threshold, not a long press that started a selection, and not
     on a selection handle. Those gestures keep their iOS behavior unchanged.
   - When no selection is shown, the click goes to the composer:
-    - in CMD mode it runs the same switch as the CMD/LIVE chip (`toggleInputMode`): the
-      draft and the live echo are cleared, the mode becomes LIVE, and the LIVE field takes
-      focus;
+    - in CMD mode with an empty draft it runs the same switch as the CMD/LIVE chip
+      (`toggleInputMode`): the live echo is cleared, the mode becomes LIVE, and the LIVE
+      field takes focus;
+    - in CMD mode with a draft it stays in CMD and focuses the CMD field, with the draft
+      unchanged. A click never throws away typed text, and the chip's switch clears the
+      draft;
     - in LIVE mode it only gives the LIVE field focus; the echo stays.
   - When a finished selection is shown, the click only dismisses it, as on iOS: the mode
     and the focus stay as they were.
@@ -27,8 +30,10 @@
     after the switch goes into the draft, never to the LIVE terminal.
   - The CMD field and the CMD/LIVE chip behave as before.
 - **Tests** (`tests/active.rs`, on the wired `--demo` app unless noted):
-  - a click in CMD mode, compact and regular, leaves LIVE with the LIVE field focused and the
-    draft cleared, and the next typed character is sent;
+  - a click in CMD mode with an empty draft, compact and regular, leaves LIVE with the LIVE
+    field focused, and the next typed character is sent;
+  - a click in CMD mode with a draft, compact and regular, keeps CMD and the draft and
+    focuses the CMD field;
   - a click in LIVE mode keeps LIVE and gives the field focus back;
   - a long-press drag selects, and a short mouse drag does nothing, without changing the mode
     or focusing the LIVE field;
@@ -37,6 +42,7 @@
   - a paste that answers in the frame after a click goes into the draft and sends nothing
     (plain shell, which runs nothing);
   - `views::accessory`: a click is dropped when the deck may not take keys, and is not kept
-    for a later frame.
+    for a later frame; with a draft it keeps CMD and focuses the CMD field; with none it
+    switches to LIVE.
 - **Out of scope**: a focus ring on the terminal itself; mouse reporting to the remote
   program.

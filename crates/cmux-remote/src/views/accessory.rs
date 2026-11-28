@@ -70,9 +70,10 @@ pub struct AccessoryUi {
 
 /// Records a click on the terminal canvas, a desktop addition
 /// (`docs/specs/0007-click-to-type.md`). The next [`show`] applies it where the CMD/LIVE
-/// chip's click is applied, after the paste guard: CMD mode switches to LIVE through the
-/// chip's own switch, and LIVE mode gives the LIVE field focus. It is dropped when the deck
-/// may not take keys then.
+/// chip's click is applied, after the paste guard: CMD mode with an empty draft switches to
+/// LIVE through the chip's own switch, CMD mode with a draft focuses the CMD field and keeps
+/// the draft, and LIVE mode gives the LIVE field focus. It is dropped when the deck may not
+/// take keys then.
 pub fn terminal_clicked(state: &mut AccessoryUi) {
     state.terminal_click = true;
 }
@@ -86,12 +87,18 @@ fn toggle_input_mode(active: &mut ActiveState, state: &mut AccessoryUi) {
     });
 }
 
-/// A click on the terminal: LIVE, with the LIVE field focused.
+/// A click on the terminal: LIVE, with the LIVE field focused. A click never throws away
+/// typed text, so with a draft in the CMD field it stays in CMD and focuses that field
+/// instead of running the chip's switch, which clears the draft.
 fn type_into_terminal(active: &mut ActiveState, state: &mut AccessoryUi) {
-    match active.view.input_mode {
-        TerminalInputMode::Command => toggle_input_mode(active, state),
-        TerminalInputMode::Live => state.focus = Some(Field::Live),
-    }
+    state.focus = Some(match active.view.input_mode {
+        TerminalInputMode::Command if !active.view.composer.draft.is_empty() => Field::Command,
+        TerminalInputMode::Command => {
+            toggle_input_mode(active, state);
+            return;
+        }
+        TerminalInputMode::Live => Field::Live,
+    });
 }
 
 /// A clipboard read the paste key asked for, and the mode and surface it was asked under.
@@ -1240,7 +1247,7 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_click_switches_to_live_only_when_the_deck_takes_keys() {
+    fn a_terminal_click_switches_to_live_only_with_no_draft_and_when_the_deck_takes_keys() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut active = ActiveState::default();
@@ -1251,11 +1258,18 @@ mod tests {
         assert_eq!(active.view.input_mode, TerminalInputMode::Command);
         assert!(!state.terminal_click);
 
+        // A draft in the CMD field: the click keeps it and focuses that field.
         active.view.composer.draft = "ls".to_owned();
         deck_after_terminal_click(&ctx, &mut active, &mut state, true);
+        assert_eq!(active.view.input_mode, TerminalInputMode::Command);
+        assert_eq!(active.view.composer.draft, "ls");
+        assert_eq!(state.focus, None);
+        assert!(ctx.memory(|m| m.has_focus(field_id(Field::Command))));
+
+        // An empty draft: the chip's switch, and the LIVE field took the focus request.
+        active.view.composer.draft.clear();
+        deck_after_terminal_click(&ctx, &mut active, &mut state, true);
         assert_eq!(active.view.input_mode, TerminalInputMode::Live);
-        // The chip's switch: the draft is cleared, and the LIVE field took the focus request.
-        assert_eq!(active.view.composer.draft, "");
         assert_eq!(state.focus, None);
         assert!(ctx.memory(|m| m.has_focus(field_id(Field::Live))));
 

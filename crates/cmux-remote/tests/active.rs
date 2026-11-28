@@ -1258,20 +1258,35 @@ fn focus_of<S: App>(harness: &Harness<'_, S>, id: &str) -> Option<bool> {
 fn a_click_on_the_terminal_in_cmd_mode_switches_to_live_and_types_into_it() {
     for size in [COMPACT, REGULAR] {
         let mut harness = open("agent-lab", size);
-        type_command(&mut harness, "ls");
-        assert_eq!(draft(&harness), "ls");
+        assert_eq!(draft(&harness), "");
         assert_eq!(mode(&harness), TerminalInputMode::Command);
 
         let pos = at(&harness, 0.5, 0.3);
         click(&mut harness, pos);
         assert_eq!(mode(&harness), TerminalInputMode::Live, "{size:?}");
         assert!(focused(&harness, "LiveInputField"), "{size:?}");
-        // The chip's switch (`toggleInputMode`) clears the draft.
-        assert_eq!(draft(&harness), "", "{size:?}");
 
         harness.event(Event::Text("a".to_owned()));
         settle(&mut harness);
         assert!(status(&harness).contains("Sent a"), "{}", status(&harness));
+    }
+}
+
+/// A click never throws away typed text: with a draft in the CMD field, the click stays in
+/// CMD and gives that field focus instead of switching.
+#[test]
+fn a_click_on_the_terminal_keeps_a_cmd_draft_and_focuses_the_cmd_field() {
+    for size in [COMPACT, REGULAR] {
+        let mut harness = open("agent-lab", size);
+        type_command(&mut harness, "ls -la");
+        tap(&mut harness, "CommandKeyboardDismissButton");
+        assert!(!focused(&harness, "CommandComposerField"), "{size:?}");
+
+        let pos = at(&harness, 0.5, 0.3);
+        click(&mut harness, pos);
+        assert_eq!(mode(&harness), TerminalInputMode::Command, "{size:?}");
+        assert_eq!(draft(&harness), "ls -la", "{size:?}");
+        assert!(focused(&harness, "CommandComposerField"), "{size:?}");
     }
 }
 
