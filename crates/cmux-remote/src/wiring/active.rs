@@ -4,8 +4,10 @@
 //! Swift runs each call as its own main-actor task: the part before its first `await` runs in
 //! the order the view made the calls, and the replies are awaited side by side. The surface
 //! store's calls do that part when the wiring makes them, on the UI thread, and return the
-//! rest as a future. Each future runs on its own task here, so no call waits for another's
-//! reply, and a panic raises the internal-error banner and ends that call alone.
+//! rest as a future. Each future runs on its own task here, and a panic raises the
+//! internal-error banner and ends that call alone. Among sends, a key's focus and key are
+//! queued together, and only a submit's or OK's Enter waits for a reply, its own text's,
+//! holding later sends until it has started (`cmux_client::stores::surface`).
 
 use std::future::Future;
 

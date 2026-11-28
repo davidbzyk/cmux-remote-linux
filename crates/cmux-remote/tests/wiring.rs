@@ -1175,9 +1175,8 @@ fn a_key_typed_during_ok_lands_after_its_enter() {
     );
 }
 
-/// Swift starts each key as its own task, and the main actor sends the requests in order
-/// without waiting for replies: a second key reaches the relay while the first one's reply
-/// is still out, and after it.
+/// Swift starts each key as its own task, so a key does not wait for an earlier key's reply:
+/// a second key reaches the relay while the first one's reply is still out, and after it.
 #[test]
 fn a_second_key_reaches_the_relay_while_the_first_waits_for_its_reply() {
     let mut wired = Wired::start(configured_relay());
