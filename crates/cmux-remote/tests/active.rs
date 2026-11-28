@@ -1,0 +1,686 @@
+//! Headless UI tests for ACTIVE, ported from `WorkspaceAccessoryLayoutUITests`,
+//! `TerminalSelectionUITests`, and the ACTIVE parts of `SmokeUITests`. They drive the demo
+//! app without a window or GPU. Swift's fake relay becomes the demo dispatch in
+//! `sample.rs`, which answers each send with the same `Sent …` line.
+
+use cmux_remote::app::{ActionMode, CmuxApp};
+use cmux_remote::cli::Options;
+use cmux_remote::view_model::UiAction;
+use cmux_remote::{sample, theme};
+use eframe::egui::{
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, PointerButton, Pos2,
+    Rect, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
+};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+
+/// An iPhone-sized compact window.
+const COMPACT: [f32; 2] = [430.0, 932.0];
+/// A desktop-sized regular window.
+const REGULAR: [f32; 2] = [1100.0, 760.0];
+
+fn options() -> Options {
+    Options {
+        demo: false,
+        skip_splash: true,
+    }
+}
+
+fn harness(app: CmuxApp, size: [f32; 2]) -> Harness<'static, CmuxApp> {
+    Harness::builder()
+        .with_size(size)
+        .with_max_steps(12)
+        // Demo rows hold box-drawing and Hangul text; the app draws those with system fonts.
+        .allow_missing_glyphs()
+        .with_context_setup(theme::install)
+        .build_eframe(move |_| app)
+}
+
+/// The demo, applying actions locally, showing ACTIVE for `workspace`.
+fn open(workspace: &str, size: [f32; 2]) -> Harness<'static, CmuxApp> {
+    let mut harness = harness(CmuxApp::sample(&options()), size);
+    harness.run();
+    harness.get_by_label(workspace).click();
+    harness.run();
+    harness
+}
+
+/// The node with an iOS accessibility identifier.
+fn by_id<'h>(harness: &'h Harness<'_, CmuxApp>, id: &'h str) -> egui_kittest::Node<'h> {
+    harness.get_by(move |node| node.author_id() == Some(id))
+}
+
+fn has_id(harness: &Harness<'_, CmuxApp>, id: &str) -> bool {
+    harness
+        .query_all_by(|node| node.author_id() == Some(id))
+        .next()
+        .is_some()
+}
+
+fn count_id(harness: &Harness<'_, CmuxApp>, id: &str) -> usize {
+    harness
+        .query_all_by(|node| node.author_id() == Some(id))
+        .count()
+}
+
+fn rect(harness: &Harness<'_, CmuxApp>, id: &str) -> Rect {
+    by_id(harness, id).rect()
+}
+
+fn tap(harness: &mut Harness<'_, CmuxApp>, id: &str) {
+    by_id(harness, id).click();
+    harness.run();
+}
+
+/// `app.staticTexts["InputStatusMessage"].label`. egui carries a label's text as the
+/// AccessKit value.
+fn status(harness: &Harness<'_, CmuxApp>) -> String {
+    value(harness, "InputStatusMessage")
+}
+
+fn focused(harness: &Harness<'_, CmuxApp>, id: &str) -> bool {
+    by_id(harness, id).accesskit_node().is_focused()
+}
+
+fn value(harness: &Harness<'_, CmuxApp>, id: &str) -> String {
+    by_id(harness, id).value().unwrap_or_default()
+}
+
+fn type_command(harness: &mut Harness<'_, CmuxApp>, text: &str) {
+    tap(harness, "CommandComposerField");
+    harness.event(Event::Text(text.to_owned()));
+    harness.run();
+}
+
+// MARK: WorkspaceAccessoryLayoutUITests
+
+/// `assertOptionUpRow`: one Option-Up key, on the space key's row and after it, inside the
+/// panel, at least 44 by 34.
+fn assert_option_up_row(harness: &Harness<'_, CmuxApp>) {
+    assert_eq!(count_id(harness, "OptionUpShortcutButton"), 1);
+    let shortcut = rect(harness, "OptionUpShortcutButton");
+    assert!(shortcut.width() >= 44.0, "{shortcut:?}");
+    assert!(shortcut.height() >= 34.0, "{shortcut:?}");
+    let space = rect(harness, "send space for omx selection");
+    assert!((shortcut.center().y - space.center().y).abs() <= 1.0);
+    assert!(shortcut.left() >= space.right(), "{shortcut:?} {space:?}");
+    let panel = rect(harness, "TerminalAccessoryPanel");
+    assert!(
+        shortcut.bottom() <= panel.bottom(),
+        "{shortcut:?} {panel:?}"
+    );
+}
+
+/// `assertOptionDownRow`.
+fn assert_option_down_row(harness: &Harness<'_, CmuxApp>) {
+    assert_eq!(count_id(harness, "OptionDownShortcutButton"), 1);
+    let shortcut = rect(harness, "OptionDownShortcutButton");
+    assert!(shortcut.width() >= 44.0, "{shortcut:?}");
+    assert!(shortcut.height() >= 34.0, "{shortcut:?}");
+    let option_up = rect(harness, "OptionUpShortcutButton");
+    assert!((shortcut.center().y - option_up.center().y).abs() <= 1.0);
+    assert!(shortcut.left() >= option_up.right());
+    let panel = rect(harness, "TerminalAccessoryPanel");
+    assert!(shortcut.right() <= panel.right(), "{shortcut:?} {panel:?}");
+    assert!(
+        shortcut.bottom() <= panel.bottom(),
+        "{shortcut:?} {panel:?}"
+    );
+}
+
+#[test]
+fn option_up_sends_a_modified_key_from_the_bottom_row() {
+    for size in [COMPACT, REGULAR] {
+        let mut harness = open("agent-lab", size);
+        assert_option_up_row(&harness);
+
+        tap(&mut harness, "CommandComposerField");
+        assert!(focused(&harness, "CommandComposerField"));
+        assert_option_up_row(&harness);
+        tap(&mut harness, "OptionUpShortcutButton");
+        assert_eq!(status(&harness), "Sent alt+up");
+        // "Sending a shortcut must preserve keyboard focus".
+        assert!(focused(&harness, "CommandComposerField"));
+
+        tap(&mut harness, "InputModeToggleButton");
+        assert!(has_id(&harness, "LiveInputField"));
+        tap(&mut harness, "esc");
+        assert_eq!(status(&harness), "Sent esc");
+        tap(&mut harness, "OptionUpShortcutButton");
+        assert_eq!(status(&harness), "Sent alt+up");
+    }
+}
+
+#[test]
+fn option_down_sends_a_modified_key_beside_option_up() {
+    for size in [COMPACT, REGULAR] {
+        let mut harness = open("agent-lab", size);
+        assert_option_down_row(&harness);
+        tap(&mut harness, "OptionDownShortcutButton");
+        assert_eq!(status(&harness), "Sent alt+down");
+        tap(&mut harness, "CommandComposerField");
+        assert_option_down_row(&harness);
+    }
+}
+
+#[test]
+fn scroll_to_bottom_stays_between_file_attachment_and_submit() {
+    for size in [COMPACT, REGULAR] {
+        let mut harness = open("agent-lab", size);
+        for _ in 0..2 {
+            assert_option_up_row(&harness);
+            assert_eq!(count_id(&harness, "TerminalScrollToBottomButton"), 1);
+            let panel = rect(&harness, "TerminalAccessoryPanel");
+            let files = rect(&harness, "AttachmentFileButton");
+            let scroll = rect(&harness, "TerminalScrollToBottomButton");
+            let submit = rect(&harness, "CommandSubmitButton");
+            assert!(files.right() <= scroll.left(), "{files:?} {scroll:?}");
+            assert!(scroll.right() <= submit.left(), "{scroll:?} {submit:?}");
+            assert!(scroll.top() >= panel.top() && scroll.bottom() <= panel.bottom());
+            tap(&mut harness, "CommandComposerField");
+        }
+    }
+}
+
+// MARK: SmokeUITests
+
+#[test]
+fn the_ipad_landscape_deck_leaves_the_terminal_most_of_the_height() {
+    let mut harness = open("agent-lab", REGULAR);
+    let window = Rect::from_min_size(Pos2::ZERO, REGULAR.into());
+    let accessory = rect(&harness, "TerminalAccessoryPanel");
+    assert!(
+        accessory.height() <= window.height() * 0.15 + 2.0,
+        "{accessory:?}"
+    );
+    let viewport = rect(&harness, "TerminalViewport");
+    assert!(viewport.width() > window.width() * 0.9, "{viewport:?}");
+    let field = rect(&harness, "CommandComposerField");
+    assert!(field.width() >= 44.0 && field.height() >= 44.0, "{field:?}");
+    for id in [
+        "InputModeToggleButton",
+        "CommandKeyboardDismissButton",
+        "CommandBackspaceButton",
+        "CommandPasteButton",
+        "CommandPhotoAttachButton",
+        "CommandSubmitButton",
+        "esc",
+        "send ctrl c",
+        "send slash new shortcut",
+        "send space for omx selection",
+        "OptionUpShortcutButton",
+        "OptionDownShortcutButton",
+    ] {
+        let button = rect(&harness, id);
+        assert!(button.width() >= 44.0, "{id} {button:?}");
+        assert!(button.height() >= 44.0, "{id} {button:?}");
+    }
+
+    type_command(&mut harness, "pwd");
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(
+        status(&harness).contains("Sent pwd"),
+        "{}",
+        status(&harness)
+    );
+    assert!(rect(&harness, "esc").width() >= 44.0);
+}
+
+#[test]
+fn the_terminal_viewport_is_opaque_black() {
+    for size in [COMPACT, REGULAR] {
+        let harness = open("agent-lab", size);
+        assert!(has_id(&harness, "TerminalViewport"));
+        assert_eq!(value(&harness, "TerminalCanvasBackground"), "opaque-black");
+        let submit = rect(&harness, "CommandSubmitButton");
+        assert!(
+            submit.width() <= 46.0 && submit.height() <= 46.0,
+            "{submit:?}"
+        );
+    }
+}
+
+#[test]
+fn the_command_composer_dispatches_input() {
+    let mut harness = open("agent-lab", COMPACT);
+    assert!(has_id(&harness, "TerminalScrollToBottomButton"));
+    type_command(&mut harness, "pwd");
+    tap(&mut harness, "CommandSubmitButton");
+    assert!(
+        status(&harness).contains("Sent pwd"),
+        "{}",
+        status(&harness)
+    );
+    assert_eq!(value(&harness, "CommandComposerField"), "");
+
+    for (id, sent) in [
+        ("esc", "Sent esc"),
+        ("send ctrl c", "Sent ctrl+c"),
+        ("send up arrow", "Sent up"),
+        ("send down arrow", "Sent down"),
+        ("send slash new shortcut", "Sent /new"),
+        ("send space for omx selection", "Sent text"),
+    ] {
+        tap(&mut harness, id);
+        assert!(
+            status(&harness).contains(sent),
+            "{id}: {}",
+            status(&harness)
+        );
+    }
+}
+
+/// The desktop's Enter key: it submits, and Shift+Enter starts a new line instead.
+#[test]
+fn enter_submits_and_shift_enter_adds_a_line() {
+    let mut harness = open("agent-lab", COMPACT);
+    type_command(&mut harness, "echo one");
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+    harness.run();
+    harness.event(Event::Text("echo two".to_owned()));
+    harness.run();
+    assert_eq!(
+        value(&harness, "CommandComposerField"),
+        "echo one\necho two"
+    );
+
+    harness.key_press(Key::Enter);
+    harness.run();
+    // `submitCommand` sends one line: newlines become spaces.
+    assert_eq!(status(&harness), "Sent echo one echo two");
+    assert_eq!(value(&harness, "CommandComposerField"), "");
+    assert!(focused(&harness, "CommandComposerField"));
+}
+
+#[test]
+fn the_surface_chip_bar_creates_and_closes_surfaces() {
+    let mut harness = open("Selection Lab", COMPACT);
+    assert!(has_id(&harness, "NewSurfaceButton"));
+    assert!(harness.query_by_label("Truecolor Copy").is_some());
+    assert!(
+        harness
+            .query_by_label("Close surface Truecolor Copy")
+            .is_none(),
+        "the last surface chip has no close button"
+    );
+
+    tap(&mut harness, "NewSurfaceButton");
+    assert!(harness.query_by_label("shell 2").is_some());
+    harness.get_by_label("Close surface Truecolor Copy").click();
+    harness.run();
+    harness.get_by_label("Close Truecolor Copy").click();
+    harness.run();
+
+    assert!(harness.query_by_label("Truecolor Copy").is_none());
+    assert!(harness.query_by_label("shell 2").is_some());
+    assert!(
+        harness.query_by_label("Close surface shell 2").is_none(),
+        "the close button hides again at one surface"
+    );
+}
+
+#[test]
+fn the_deck_keeps_the_terminal_and_controls_visible() {
+    let mut harness = open("agent-lab", COMPACT);
+    let window = Rect::from_min_size(Pos2::ZERO, COMPACT.into());
+    assert!(!value(&harness, "TerminalViewport").is_empty());
+    let accessory = rect(&harness, "TerminalAccessoryPanel");
+    // The Swift test allows 4 pt below the panel. Swift's layout keeps the panel inside the
+    // bottom safe area, which the port models as the device inset (34 pt compact), as the
+    // tab bar does. Which of the two a device shows is not verified.
+    assert!(
+        window.bottom() - accessory.bottom() <= 34.0 + 4.0,
+        "{accessory:?}"
+    );
+    let viewport = rect(&harness, "TerminalViewport");
+    assert!(viewport.height() > window.height() * 0.32, "{viewport:?}");
+
+    type_command(&mut harness, "x");
+    for id in [
+        "CommandComposerField",
+        "CommandKeyboardDismissButton",
+        "CommandBackspaceButton",
+        "CommandPasteButton",
+        "CommandPhotoAttachButton",
+        "CommandSubmitButton",
+        "esc",
+        "send ctrl c",
+        "send slash new shortcut",
+        "send space for omx selection",
+    ] {
+        let control = rect(&harness, id);
+        assert!(window.contains_rect(control), "{id} {control:?}");
+    }
+    assert!(rect(&harness, "CommandComposerField").top() > 140.0);
+
+    // "Scroll-to-bottom must not steal focus".
+    tap(&mut harness, "TerminalScrollToBottomButton");
+    assert!(focused(&harness, "CommandComposerField"));
+    // The dismiss key drops it.
+    tap(&mut harness, "CommandKeyboardDismissButton");
+    assert!(!focused(&harness, "CommandComposerField"));
+}
+
+#[test]
+fn live_input_sends_characters_without_submit() {
+    let mut harness = open("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+    assert!(focused(&harness, "LiveInputField"));
+    harness.event(Event::Text("a".to_owned()));
+    harness.run();
+    assert!(value(&harness, "LiveInputField").contains('a'));
+    assert!(status(&harness).contains("Sent a"), "{}", status(&harness));
+}
+
+// MARK: LIVE passthrough (a desktop addition)
+
+#[test]
+fn live_input_passes_physical_keys_through() {
+    let mut harness = open("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+
+    harness.key_press_modifiers(Modifiers::ALT, Key::ArrowUp);
+    harness.run();
+    assert_eq!(status(&harness), "Sent alt+up");
+
+    // egui-winit turns Ctrl+C into a copy event with no key event.
+    harness.event(Event::Copy);
+    harness.run();
+    assert_eq!(status(&harness), "Sent ctrl+c");
+
+    harness.key_press(Key::Tab);
+    harness.run();
+    assert_eq!(status(&harness), "Sent tab");
+    assert!(
+        focused(&harness, "LiveInputField"),
+        "Tab stays in the field"
+    );
+
+    // Alt+D types "d" too, in the same frame; only the key is sent.
+    harness.input_mut().events.extend([
+        Event::ModifiersChanged(Modifiers::ALT),
+        Event::Key {
+            key: Key::D,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        },
+        Event::Text("d".to_owned()),
+    ]);
+    harness.step();
+    harness.event(Event::ModifiersChanged(Modifiers::NONE));
+    harness.run();
+    assert_eq!(status(&harness), "Sent alt+d");
+
+    harness.event(Event::Paste("ls -la".to_owned()));
+    harness.run();
+    assert_eq!(status(&harness), "Sent ls -la");
+}
+
+#[test]
+fn shift_escape_leaves_the_live_field() {
+    let mut harness = open("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert_eq!(status(&harness), "Sent esc");
+
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::Escape);
+    harness.run();
+    assert!(!focused(&harness, "LiveInputField"));
+    harness.event(Event::Text("q".to_owned()));
+    harness.run();
+    assert_eq!(status(&harness), "Sent esc", "nothing sent without focus");
+}
+
+// MARK: paste
+
+#[test]
+fn the_paste_key_puts_the_clipboard_in_the_draft() {
+    let mut harness = open("agent-lab", COMPACT);
+    by_id(&harness, "CommandPasteButton").click();
+    harness.step();
+    let asked = harness
+        .output()
+        .viewport_output
+        .values()
+        .any(|viewport| viewport.commands.contains(&ViewportCommand::RequestPaste));
+    assert!(asked);
+    harness.event(Event::Paste("git status".to_owned()));
+    harness.run();
+    assert_eq!(value(&harness, "CommandComposerField"), "git status");
+    assert!(focused(&harness, "CommandComposerField"));
+}
+
+// MARK: TerminalSelectionUITests
+
+/// A point in the viewport at normalized offsets, like `coordinate(withNormalizedOffset:)`.
+fn at(harness: &Harness<'_, CmuxApp>, dx: f32, dy: f32) -> Pos2 {
+    let viewport = rect(harness, "TerminalViewport");
+    pos2(
+        viewport.left() + viewport.width() * dx,
+        viewport.top() + viewport.height() * dy,
+    )
+}
+
+fn pointer(harness: &mut Harness<'_, CmuxApp>, pos: Pos2, pressed: bool) {
+    harness.event(Event::PointerMoved(pos));
+    harness.event(Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+}
+
+/// `press(forDuration:thenDragTo:)`. The harness steps a quarter second per frame.
+fn press_and_drag(harness: &mut Harness<'_, CmuxApp>, from: Pos2, held: f32, to: Pos2) {
+    pointer(harness, from, true);
+    let mut waited = 0.0;
+    while waited < held {
+        harness.step();
+        waited += 0.25;
+    }
+    for step in 1..=4 {
+        #[allow(clippy::cast_precision_loss)]
+        let t = step as f32 / 4.0;
+        harness.event(Event::PointerMoved(from.lerp(to, t)));
+        harness.step();
+    }
+    pointer(harness, to, false);
+    harness.run();
+}
+
+#[test]
+fn a_long_press_drag_shows_the_copy_control() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let (start, end) = (at(&harness, 0.22, 0.35), at(&harness, 0.68, 0.35));
+    press_and_drag(&mut harness, start, 0.5, end);
+    let copy = rect(&harness, "TerminalCopySelectionButton");
+    assert!(copy.width() >= 44.0 && copy.height() >= 44.0, "{copy:?}");
+    assert!(value(&harness, "TerminalViewport").contains("characters selected"));
+}
+
+/// Scrolls the terminal with the wheel or a trackpad. egui scrolls by dragging only on a
+/// touch screen, so the desktop form of Swift's short swipe is a scroll.
+fn scroll(harness: &mut Harness<'_, CmuxApp>, at: Pos2, delta: Vec2) {
+    harness.event(Event::PointerMoved(at));
+    harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta,
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run();
+}
+
+#[test]
+fn a_vertical_scroll_moves_the_terminal_without_showing_copy() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let before = rect(&harness, "TerminalCanvasBackground");
+    let viewport = rect(&harness, "TerminalViewport");
+    let at = at(&harness, 0.12, 0.5);
+    scroll(&mut harness, at, vec2(0.0, 200.0));
+    assert!(!has_id(&harness, "TerminalCopySelectionButton"));
+    let after = rect(&harness, "TerminalCanvasBackground");
+    assert!(after.top() > before.top(), "{before:?} -> {after:?}");
+    assert_eq!(after.left(), before.left());
+    assert_eq!(rect(&harness, "TerminalViewport"), viewport);
+}
+
+#[test]
+fn a_horizontal_scroll_moves_the_terminal_without_showing_copy() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let before = rect(&harness, "TerminalCanvasBackground");
+    // Scrolling to the bottom keeps the first column in view.
+    let viewport = rect(&harness, "TerminalViewport");
+    assert_eq!(before.left(), viewport.left());
+    let at = at(&harness, 0.35, 0.35);
+    scroll(&mut harness, at, vec2(-120.0, 0.0));
+    assert!(!has_id(&harness, "TerminalCopySelectionButton"));
+    let after = rect(&harness, "TerminalCanvasBackground");
+    assert!(after.left() < before.left(), "{before:?} -> {after:?}");
+    assert_eq!(after.top(), before.top());
+    assert_eq!(after.size(), before.size());
+}
+
+#[test]
+fn a_short_diagonal_or_outside_press_never_shows_copy() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let (start, end) = (at(&harness, 0.72, 0.65), at(&harness, 0.43, 0.38));
+    let before = rect(&harness, "TerminalCanvasBackground");
+    press_and_drag(&mut harness, start, 0.05, end);
+    assert!(!has_id(&harness, "TerminalCopySelectionButton"));
+    // A mouse drag does not scroll.
+    assert_eq!(rect(&harness, "TerminalCanvasBackground"), before);
+
+    // A long press in the left margin, outside the text, never selects.
+    let (start, end) = (at(&harness, 0.01, 0.5), at(&harness, 0.01, 0.62));
+    press_and_drag(&mut harness, start, 0.5, end);
+    assert!(!has_id(&harness, "TerminalCopySelectionButton"));
+}
+
+#[test]
+fn copy_puts_the_selection_on_the_clipboard_and_paste_reads_it_back() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let (start, end) = (at(&harness, 0.22, 0.35), at(&harness, 0.68, 0.35));
+    press_and_drag(&mut harness, start, 0.5, end);
+
+    by_id(&harness, "TerminalCopySelectionButton").click();
+    harness.step();
+    let copied =
+        harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
+    let Some(copied) = copied else {
+        panic!("copy did not reach the clipboard");
+    };
+    assert!(!copied.is_empty());
+    harness.run();
+    assert!(!has_id(&harness, "TerminalCopySelectionButton"));
+
+    tap(&mut harness, "CommandPasteButton");
+    harness.event(Event::Paste(copied.clone()));
+    harness.run();
+    assert_eq!(value(&harness, "CommandComposerField"), copied);
+}
+
+#[test]
+fn cancel_clears_the_selection_without_copying() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let (start, end) = (at(&harness, 0.22, 0.35), at(&harness, 0.68, 0.35));
+    press_and_drag(&mut harness, start, 0.5, end);
+
+    let cancel = rect(&harness, "TerminalCancelSelectionButton");
+    assert!(
+        cancel.width() >= 44.0 && cancel.height() >= 44.0,
+        "{cancel:?}"
+    );
+    by_id(&harness, "TerminalCancelSelectionButton").click();
+    harness.step();
+    let copied = harness
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .any(|command| matches!(command, OutputCommand::CopyText(_)));
+    assert!(!copied);
+    harness.run();
+    assert!(!has_id(&harness, "TerminalCopySelectionButton"));
+    assert!(!value(&harness, "TerminalViewport").is_empty());
+}
+
+#[test]
+fn zoom_clears_the_selection() {
+    let mut harness = open("Selection Lab", COMPACT);
+    let (start, end) = (at(&harness, 0.22, 0.35), at(&harness, 0.68, 0.35));
+    press_and_drag(&mut harness, start, 0.5, end);
+    assert!(has_id(&harness, "TerminalCopySelectionButton"));
+    let before = harness
+        .state()
+        .active_ui()
+        .terminal()
+        .map(|t| t.font_size());
+
+    harness.event(Event::PointerMoved(at(&harness, 0.5, 0.5)));
+    harness.event(Event::Zoom(1.35));
+    harness.run();
+    assert!(!has_id(&harness, "TerminalCopySelectionButton"));
+    let after = harness
+        .state()
+        .active_ui()
+        .terminal()
+        .map(|t| t.font_size());
+    assert!(after > before, "{before:?} -> {after:?}");
+}
+
+// MARK: header
+
+#[test]
+fn the_battery_badge_refreshes_the_battery() {
+    let app = CmuxApp::new(sample::demo(), &options(), ActionMode::Queue);
+    let mut harness = harness(app, COMPACT);
+    harness.run();
+    harness.get_by_label("agent-lab").click();
+    harness.run();
+    let _ = harness.state_mut().drain_actions();
+    tap(&mut harness, "HostBatteryBadge");
+    assert_eq!(
+        harness.state_mut().drain_actions(),
+        [UiAction::RefreshBattery]
+    );
+}
+
+/// The Swift bug fixed in this port: a drawer pick in another workspace landed on that
+/// workspace's first surface instead of the one picked.
+#[test]
+fn a_drawer_pick_in_another_workspace_shows_the_picked_surface() {
+    let mut harness = open("agent-lab", REGULAR);
+    harness.get_by_label("Surfaces").click();
+    harness.run();
+    harness.get_by_label("lazygit").click();
+    harness.run();
+    let view = &harness.state().vm.active.view;
+    assert_eq!(view.active_workspace_id.as_deref(), Some("WS-DEMO-2"));
+    assert_eq!(view.active_surface_id.as_deref(), Some("SF-DEMO-2C"));
+    // The chip row now shows study-bot's surfaces with lazygit selected.
+    assert!(harness.query_by_label("lazygit").is_some());
+    assert!(harness.query_by_label("codex").is_none());
+}
+
+#[test]
+fn back_returns_to_the_workspaces() {
+    let mut harness = open("agent-lab", COMPACT);
+    tap(&mut harness, "WorkspaceBackButton");
+    assert!(!has_id(&harness, "TerminalAccessoryPanel"));
+}

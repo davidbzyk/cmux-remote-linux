@@ -7,6 +7,10 @@
 //!
 //! The comparison uses kittest's strict defaults, so a machine with a different GPU driver
 //! may need to regenerate the PNGs before comparing its own changes.
+//!
+//! Like the app, the harness draws glyphs the bundled fonts lack (the demo terminal's
+//! box-drawing and Hangul text) with system fonts, so the PNGs also depend on the fonts
+//! installed.
 
 use cmux_remote::app::{ActionMode, CmuxApp};
 use cmux_remote::cli::Options;
@@ -14,6 +18,8 @@ use cmux_remote::views::splash;
 use cmux_remote::{sample, theme};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::{Harness, SnapshotResults};
+use egui_system_font_provider::SystemFontProvider;
+use std::sync::Arc;
 
 /// An iPhone-sized compact window.
 const COMPACT: [f32; 2] = [430.0, 932.0];
@@ -30,7 +36,11 @@ fn harness(size: [f32; 2], skip_splash: bool) -> Harness<'static, CmuxApp> {
         .with_size(size)
         .with_pixels_per_point(2.0)
         .with_render_cursor(false)
-        .with_context_setup(theme::install)
+        .allow_missing_glyphs()
+        .with_context_setup(|ctx| {
+            theme::install(ctx);
+            ctx.add_font_provider(Arc::new(SystemFontProvider::new()));
+        })
         .build_eframe(move |_| app)
 }
 
@@ -141,6 +151,9 @@ fn active_and_drawer() {
         let mut harness = shell(size);
         click(&mut harness, "agent-lab");
         results.add(harness.try_snapshot(format!("active-{name}")));
+        click(&mut harness, "Switch to live input mode");
+        results.add(harness.try_snapshot(format!("active-live-{name}")));
+        click(&mut harness, "Switch to command input mode");
         click(&mut harness, "Surfaces");
         results.add(harness.try_snapshot(format!("drawer-{name}")));
     }
