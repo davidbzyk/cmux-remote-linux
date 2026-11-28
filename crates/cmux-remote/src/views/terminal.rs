@@ -16,7 +16,7 @@ use cmux_term::{
 };
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Role, Sense, Shadow, Stroke,
-    StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    StrokeKind, Ui, UiBuilder, Vec2, pos2, style::ScrollAnimation, vec2,
 };
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -82,8 +82,6 @@ pub struct TerminalUi {
     observed_rev: i64,
     observed_scroll_request: u64,
     scroll_to_bottom: bool,
-    /// How far the viewport scrolled down at most in the frame before.
-    scroll_extent: f32,
     press: Option<Press>,
     /// A long press was recognized; pointer moves extend the selection until release.
     selecting: bool,
@@ -105,7 +103,6 @@ impl TerminalUi {
             observed_rev: surface.rev,
             observed_scroll_request: scroll_request,
             scroll_to_bottom: false,
-            scroll_extent: 0.0,
             press: None,
             selecting: false,
             drag: None,
@@ -287,21 +284,7 @@ pub fn show(
     );
     viewport_ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
     let allows_scrolling = state.controller.allows_scrolling() && state.drag.is_none();
-    let mut scroll_area = egui::ScrollArea::both();
-    if state.scroll_to_bottom {
-        // Only the vertical scroll view scrolls (`verticalScroll.scrollTo`), to the bottom
-        // anchor below the padding; the columns in view stay. egui bounds an offset by the
-        // content of the frame before, so an offset past it would spring back: when the
-        // content just grew, the scroll waits one frame.
-        let bottom = (content_height + padding - viewport.height()).max(0.0);
-        if bottom <= state.scroll_extent {
-            scroll_area = scroll_area.vertical_scroll_offset(bottom);
-            state.scroll_to_bottom = false;
-        } else {
-            ui.ctx().request_repaint();
-        }
-    }
-    let output = scroll_area
+    egui::ScrollArea::both()
         .id_salt("terminal-scroll")
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -314,6 +297,18 @@ pub fn show(
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let (canvas, response) =
                 ui.allocate_exact_size(vec2(content_width, content_height), Sense::click());
+            if std::mem::take(&mut state.scroll_to_bottom) {
+                // Only the vertical scroll view scrolls (`verticalScroll.scrollTo`), to the
+                // bottom anchor below the padding; the columns in view stay. The scroll
+                // area takes the delta after this frame's content, so it bounds the target
+                // by the content as it is now.
+                let bottom = (content_height + padding - viewport.height()).max(0.0);
+                let offset = viewport.top() - canvas.top();
+                ui.scroll_with_delta_animation(
+                    vec2(0.0, offset - bottom),
+                    ScrollAnimation::duration(SCROLL_TO_BOTTOM_SECS),
+                );
+            }
             ui.allocate_exact_size(vec2(content_width, padding), Sense::hover());
             let clip = ui.clip_rect();
             paint_canvas(
@@ -334,7 +329,6 @@ pub fn show(
                 handle_pointer(ui, &response, canvas, clip, surface, &metrics, state);
             }
         });
-    state.scroll_extent = (output.content_size.y - output.inner_rect.height()).max(0.0);
 
     let viewport_response = ui.interact(
         viewport,
@@ -565,6 +559,10 @@ pub fn paint_canvas(
         }
     }
 }
+
+/// How long the scroll to the bottom takes. Swift springs there with a 0.25 s response and
+/// 0.9 damping (`TerminalView.swift:145-147`); egui eases in and out over a fixed time.
+pub const SCROLL_TO_BOTTOM_SECS: f32 = 0.25;
 
 /// How far a run's laid-out width may differ from its columns before each grapheme is placed
 /// at its own column. Text the bundled fonts hold lays out within 0.02 pt of its columns at

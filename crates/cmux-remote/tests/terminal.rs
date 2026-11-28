@@ -16,6 +16,7 @@ const SIZE: [f32; 2] = [430.0, 400.0];
 struct Canvas {
     surface: SurfaceState,
     terminal: TerminalUi,
+    scroll_request: u64,
 }
 
 fn surface(cols: i64, rows: &[&str], cursor: CursorPos) -> SurfaceState {
@@ -28,10 +29,14 @@ fn surface(cols: i64, rows: &[&str], cursor: CursorPos) -> SurfaceState {
 }
 
 fn harness(surface: SurfaceState) -> Harness<'static, Canvas> {
+    harness_stepping(surface, 0.25)
+}
+
+fn harness_stepping(surface: SurfaceState, step_dt: f32) -> Harness<'static, Canvas> {
     let terminal = TerminalUi::new(&surface, false, 0);
     Harness::builder()
         .with_size(SIZE)
-        .with_step_dt(0.25)
+        .with_step_dt(step_dt)
         .with_max_steps(12)
         // The glyphs under test are missing from the bundled fonts on purpose.
         .allow_missing_glyphs()
@@ -49,12 +54,16 @@ fn harness(surface: SurfaceState) -> Harness<'static, Canvas> {
                     area,
                     &canvas.surface,
                     insets,
-                    0,
+                    canvas.scroll_request,
                     &mut canvas.terminal,
                     true,
                 );
             },
-            Canvas { surface, terminal },
+            Canvas {
+                surface,
+                terminal,
+                scroll_request: 0,
+            },
         )
 }
 
@@ -169,4 +178,36 @@ fn the_canvas_is_capped_at_max_columns() {
     #[allow(clippy::cast_precision_loss)]
     let widest = cmux_term::MAX_COLUMNS as f32 * cell + 40.0;
     assert!(canvas_rect(&harness).width() <= widest + 0.5);
+}
+
+/// How far the canvas is scrolled down.
+fn scrolled(harness: &Harness<'_, Canvas>) -> f32 {
+    let viewport = harness
+        .get_by(|node| node.author_id() == Some("TerminalViewport"))
+        .rect();
+    viewport.top() - canvas_rect(harness).top()
+}
+
+/// The scroll-to-bottom request animates the scroll (`withAnimation(.spring(response: 0.25,
+/// dampingFraction: 0.9))`, `TerminalView.swift:145-147`) and ends at the bottom.
+#[test]
+fn scrolling_to_the_bottom_is_animated() {
+    let rows: Vec<String> = (0..200).map(|n| format!("line {n}")).collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let mut harness = harness_stepping(surface(20, &rows, CursorPos::new(0, 199)), 1.0 / 60.0);
+    harness.run();
+    assert!(scrolled(&harness).abs() < 0.5, "starts at the top");
+
+    harness.state_mut().scroll_request = 1;
+    for _ in 0..4 {
+        harness.step();
+    }
+    let partway = scrolled(&harness);
+    harness.run();
+    let bottom = scrolled(&harness);
+    assert!(bottom > 1_000.0, "{bottom}");
+    assert!(
+        partway > 0.0 && partway < bottom - 1.0,
+        "partway {partway} of {bottom}"
+    );
 }
