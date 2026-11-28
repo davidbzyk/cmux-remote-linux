@@ -140,6 +140,14 @@ struct Queued {
     text: String,
 }
 
+/// A queued request the flush has taken off the queue and is writing now.
+struct InFlight {
+    id: String,
+    /// Its call ended while the write was under way, so a failed write must not queue it
+    /// again.
+    withdrawn: bool,
+}
+
 #[derive(Clone)]
 struct Current {
     id: u64,
@@ -156,6 +164,7 @@ struct WsState {
     receive_task: Option<JoinHandle<()>>,
     reconnect_task: Option<CancelToken>,
     pending: VecDeque<Queued>,
+    in_flight: Vec<InFlight>,
     backoff: Duration,
     should_reconnect: bool,
     last_close_reason: Option<WsError>,
@@ -231,6 +240,7 @@ impl WsClient {
                     receive_task: None,
                     reconnect_task: None,
                     pending: VecDeque::new(),
+                    in_flight: Vec::new(),
                     backoff: Duration::from_secs(1),
                     should_reconnect: true,
                     last_close_reason: None,
@@ -280,11 +290,16 @@ impl WsClient {
     }
 
     /// Drops a request that is still queued, so a call that already failed never runs after
-    /// a reconnect. Does nothing once the text has gone out. Linux fix for a Swift bug.
+    /// a reconnect. A request the flush is writing at that moment may still reach the relay,
+    /// but if that write fails it is not queued again. Linux fix for a Swift bug.
     pub fn withdraw(&self, id: &str) {
-        lock(&self.inner.state)
+        let mut state = lock(&self.inner.state);
+        state
             .pending
             .retain(|queued| queued.id.as_deref() != Some(id));
+        for in_flight in state.in_flight.iter_mut().filter(|f| f.id == id) {
+            in_flight.withdrawn = true;
+        }
     }
 
     /// Why the last socket closed: the error its receive ended with. Linux addition, for a
@@ -498,36 +513,58 @@ impl WsClient {
 
     async fn flush_pending(&self, generation: u64) {
         loop {
-            let (current, text) = {
+            let (current, queued) = {
                 let mut state = lock(&self.inner.state);
-                if !state.is_current(generation) || state.open_generation != Some(generation) {
-                    break;
-                }
-                let Some(current) = state.task.clone() else {
-                    break;
-                };
-                let Some(text) = state.pending.pop_front() else {
-                    break;
-                };
-                (current, text)
-            };
-            if let Err(error) = current.connection.send(text.text.clone()).await {
-                log::info!("flushing the send queue failed: {error}");
+                let next = if state.is_current(generation)
+                    && state.open_generation == Some(generation)
                 {
-                    let mut state = lock(&self.inner.state);
-                    if !state.is_current(generation) || state.task_id() != Some(current.id) {
-                        return;
+                    match state.task.clone() {
+                        Some(current) => state.pending.pop_front().map(|queued| (current, queued)),
+                        None => None,
                     }
-                    state.pending.push_front(text);
-                    state.flushing_generation = None;
+                } else {
+                    None
+                };
+                let Some((current, queued)) = next else {
+                    // In the same critical section as the checks, as in Swift's actor: a
+                    // send arriving after this sees the flush over and goes out directly
+                    // instead of waiting in the queue for the next reconnect.
+                    if state.generation == generation {
+                        state.flushing_generation = None;
+                    }
+                    return;
+                };
+                if let Some(id) = &queued.id {
+                    state.in_flight.push(InFlight {
+                        id: id.clone(),
+                        withdrawn: false,
+                    });
                 }
-                self.notify_send_failure(generation);
-                return;
+                (current, queued)
+            };
+            let result = current.connection.send(queued.text.clone()).await;
+            {
+                let mut state = lock(&self.inner.state);
+                let withdrawn = queued.id.as_deref().is_some_and(|id| {
+                    let index = state.in_flight.iter().position(|f| f.id == id);
+                    index.is_some_and(|index| state.in_flight.swap_remove(index).withdrawn)
+                });
+                let Err(error) = result else { continue };
+                log::info!("flushing the send queue failed: {error}");
+                if !state.is_current(generation) || state.task_id() != Some(current.id) {
+                    return;
+                }
+                if withdrawn {
+                    log::info!("dropping a request whose call ended while it was being written");
+                } else if state.pending.len() >= MAX_QUEUED_SENDS {
+                    log::warn!("send queue full ({MAX_QUEUED_SENDS}); dropping a text");
+                } else {
+                    state.pending.push_front(queued);
+                }
+                state.flushing_generation = None;
             }
-        }
-        let mut state = lock(&self.inner.state);
-        if state.generation == generation {
-            state.flushing_generation = None;
+            self.notify_send_failure(generation);
+            return;
         }
     }
 

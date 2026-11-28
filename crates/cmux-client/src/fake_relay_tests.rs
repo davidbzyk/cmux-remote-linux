@@ -583,3 +583,35 @@ async fn cancel_is_not_held_up_by_a_send_stuck_on_a_full_socket() {
 
     within("the writer", writer).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_socket_dropped_without_a_close_frame_keeps_the_transport_reason() {
+    let relay = FakeRelay::start(Ending::Drop).await;
+    let ws = WsClient::new(
+        relay.url(),
+        bearer_header()
+            .into_iter()
+            .chain([("Sec-WebSocket-Protocol".into(), WS_SUBPROTOCOL.into())])
+            .collect(),
+        Arc::new(TungsteniteFactory),
+        Arc::new(|_| Box::pin(std::future::pending())),
+        Arc::new(|| Box::pin(async { Ok(()) })),
+    );
+    let hello = hello_text(DEVICE, "9.9.9").unwrap();
+    let opener = ws.clone();
+    ws.set_on_open(Arc::new(move || {
+        let ws = opener.clone();
+        let hello = hello.clone();
+        Box::pin(async move { ws.send(hello).await })
+    }));
+
+    within("connect", ws.connect()).await;
+    eventually("the reason", || ws.last_close_reason().is_some()).await;
+
+    let reason = ws.last_close_reason();
+    assert!(
+        matches!(&reason, Some(WsError::Transport(why)) if why.contains("reset without closing handshake")),
+        "{reason:?}"
+    );
+    within("close", ws.close()).await;
+}

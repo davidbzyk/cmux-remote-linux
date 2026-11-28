@@ -3,6 +3,8 @@
 
 use std::sync::atomic::AtomicUsize;
 
+use tokio::sync::Semaphore;
+
 use super::*;
 use crate::rpc::RpcDispatch as _;
 use crate::test_support::{SleepGate, eventually};
@@ -58,10 +60,11 @@ pub(crate) struct FakeConnection {
     resume_count: AtomicUsize,
     send_errors_remaining: AtomicUsize,
     fail_text: Mutex<Option<String>>,
+    blocked: Mutex<Option<(String, Arc<Semaphore>)>>,
     sent: Mutex<Vec<String>>,
     sent_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
-    incoming_tx: mpsc::UnboundedSender<String>,
-    incoming_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
+    incoming_tx: mpsc::UnboundedSender<Result<String, WsError>>,
+    incoming_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<String, WsError>>>,
 }
 
 impl FakeConnection {
@@ -80,6 +83,20 @@ impl FakeConnection {
     /// Fails the first send of `text`.
     pub(crate) fn fail_when_sending(&self, text: &str) {
         *lock(&self.fail_text) = Some(text.to_owned());
+    }
+
+    /// Holds the first send of a text containing `needle` until the returned gate gets a
+    /// permit, then fails it, like a write stuck on a full socket that later breaks.
+    pub(crate) fn block_then_fail(&self, needle: &str) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        *lock(&self.blocked) = Some((needle.to_owned(), gate.clone()));
+        gate
+    }
+
+    /// Ends the receive with the error the real connection gives when its stream stops
+    /// without a close frame or a transport error.
+    pub(crate) fn drop_peer(&self) {
+        let _ = self.incoming_tx.send(Err(WsError::Closed(CLOSE_ABNORMAL)));
     }
 
     pub(crate) fn resume_count(&self) -> usize {
@@ -102,7 +119,7 @@ impl FakeConnection {
 
     /// Queues an inbound text frame.
     pub(crate) fn deliver(&self, text: impl Into<String>) {
-        let _ = self.incoming_tx.send(text.into());
+        let _ = self.incoming_tx.send(Ok(text.into()));
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -117,6 +134,19 @@ impl WsConnection for FakeConnection {
     }
 
     fn send(&self, text: String) -> BoxFuture<'_, Result<(), WsError>> {
+        let gate = {
+            let mut blocked = lock(&self.blocked);
+            match blocked.as_ref() {
+                Some((needle, _)) if text.contains(needle.as_str()) => blocked.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, gate)) = gate {
+            return Box::pin(async move {
+                let _permit = gate.acquire().await;
+                Err(WsError::Cancelled)
+            });
+        }
         let fail_text = {
             let mut target = lock(&self.fail_text);
             let hit = target.as_deref() == Some(text.as_str());
@@ -155,7 +185,11 @@ impl WsConnection for FakeConnection {
             }
             let mut incoming = self.incoming_rx.lock().await;
             let result = tokio::select! {
-                text = incoming.recv() => text.map(Some).ok_or(WsError::Closed(1000)),
+                text = incoming.recv() => match text {
+                    Some(Ok(text)) => Ok(Some(text)),
+                    Some(Err(error)) => Err(error),
+                    None => Err(WsError::Closed(1000)),
+                },
                 () = self.cancel.cancelled() => Err(WsError::Cancelled),
             };
             self.probe.ended();
@@ -233,6 +267,7 @@ impl WsConnectionFactory for FakeFactory {
             resume_count: AtomicUsize::new(0),
             send_errors_remaining: AtomicUsize::new(0),
             fail_text: Mutex::new(None),
+            blocked: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
             sent_tx: Mutex::new(None),
             incoming_tx,
@@ -1013,5 +1048,87 @@ async fn the_close_reason_is_kept_for_the_ui() {
     factory.connection(0).cancel().await;
     recv(&mut creations).await;
     assert_eq!(client.last_close_reason(), Some(WsError::Cancelled));
+
+    factory.connection(1).drop_peer();
+    recv(&mut creations).await;
+    assert_eq!(
+        client.last_close_reason(),
+        Some(WsError::Closed(CLOSE_ABNORMAL))
+    );
+    client.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_times_out_mid_write_is_not_sent_again_after_the_reconnect() {
+    // The flush has already taken the text off the queue when the call times out, so the
+    // withdrawal finds nothing queued; the failed write must not put it back.
+    let factory = FakeFactory::new();
+    let client = make_client(&factory, None);
+    let rpc = Arc::new(RpcClient::new(Arc::new(client.clone())));
+    let mut creations = factory.creations();
+    client.connect().await;
+    recv(&mut creations).await;
+    let first = factory.connection(0);
+    let release = first.block_then_fail("surface.send_text");
+    let call = tokio::spawn({
+        let rpc = rpc.clone();
+        async move {
+            rpc.call(
+                "surface.send_text",
+                serde_json::json!({"text": "make deploy"}),
+            )
+            .await
+        }
+    });
+    eventually("queued", || client.pending_count() == 1).await;
+    let opening = tokio::spawn({
+        let first = first.clone();
+        async move { first.emit_open().await }
+    });
+    eventually("in flight", || client.pending_count() == 0).await;
+
+    assert_eq!(call.await.unwrap(), Err(crate::rpc::RpcCallError::Timeout));
+    release.add_permits(1);
+    opening.await.unwrap();
+    assert_eq!(client.pending_count(), 0, "not queued again");
+    first.emit_close(1006).await;
+    recv(&mut creations).await;
+    let second = factory.connection(1);
+    second.emit_open().await;
+    settle().await;
+    assert!(second.sent().is_empty(), "{:?}", second.sent());
+    client.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_flush_does_not_push_the_queue_past_its_cap() {
+    let factory = FakeFactory::new();
+    let client = make_client(&factory, None);
+    let mut creations = factory.creations();
+    client.connect().await;
+    recv(&mut creations).await;
+    let first = factory.connection(0);
+    for index in 0..MAX_QUEUED_SENDS {
+        client.send(format!("text {index}")).await;
+    }
+    let release = first.block_then_fail("text 0");
+    let opening = tokio::spawn({
+        let first = first.clone();
+        async move { first.emit_open().await }
+    });
+    eventually("text 0 in flight", || {
+        client.pending_count() == MAX_QUEUED_SENDS - 1
+    })
+    .await;
+    client.send("late".into()).await;
+    assert_eq!(
+        client.pending_count(),
+        MAX_QUEUED_SENDS,
+        "the late text queues"
+    );
+
+    release.add_permits(1);
+    opening.await.unwrap();
+    assert_eq!(client.pending_count(), MAX_QUEUED_SENDS, "the cap holds");
     client.close().await;
 }
