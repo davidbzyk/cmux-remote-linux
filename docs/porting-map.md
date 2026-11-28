@@ -12,6 +12,7 @@ the port behaves differently on purpose.
 ## Status key
 
 - **done**: ported, with the Swift tests ported too
+- **partial (Mn)**: part of the file is ported in milestone *n*; the row names what is left
 - **planned (Mn)**: scheduled for milestone *n* (see the roadmap in `README.md`)
 - **not ported**: deliberately left out, with the reason
 
@@ -107,9 +108,11 @@ scheduled for the milestone that first needs it.
 | `Network/WSClient*.swift`, `URLSessionWebSocket*.swift`, `LiveRelaySession.swift`, `RPCClient.swift` | `crates/cmux-client` (tokio-tungstenite) | planned (M2) |
 | `Storage/Keychain.swift` | `crates/cmux-client` (Secret Service through `keyring`, `0600` file fallback) | planned (M2) |
 | `Stores/WorkspaceStore.swift`, `SurfaceStore.swift`, `HostStatusStore.swift`, `RPCDecoding.swift` | `crates/cmux-client` | planned (M2) |
-| `CmuxRemoteApp.swift`, `ContentView.swift`, `UI/CmuxTheme.swift`, `UI/SplashView.swift` | `crates/cmux-remote` | planned (M3) |
-| `Settings/SettingsView.swift`, `Workspace/WorkspaceListView.swift`, `Workspace/WorkspaceDrawer.swift` | `crates/cmux-remote` | planned (M3) |
-| `Demo/DemoContent.swift`, `Demo/DemoRPCDispatch.swift`, `OfflineRPCDispatch.swift`, `FakeRPCDispatch.swift` | `crates/cmux-remote` (`--demo`) | planned (M3) |
+| `UI/CmuxTheme.swift`, `UI/SplashView.swift` | `crates/cmux-remote` (`theme`, `fonts`, `views::splash`) | done (M3): every token and text style, splash timing; tests in `theme`, `views::splash`, `tests/shell.rs` |
+| `CmuxRemoteApp.swift`, `ContentView.swift` | `crates/cmux-remote` (`app`, `cli`, `views::tab_bar`, `layout`) | partial (M3): window, splash gate, floating tab bar, tab routing, badge cap, size classes; tests in `tests/shell.rs` (from `testTabsExistAfterConnect`). Store creation, notification routing (M5) and the ACTIVE screen (M4) are left |
+| `Settings/SettingsView.swift`, `Workspace/WorkspaceListView.swift`, `Workspace/WorkspaceDrawer.swift` | `crates/cmux-remote` (`views::settings`, `views::workspaces`, `views::dialogs`, `views::drawer`, `view_model`) | partial (M3): views render from `view_model` and emit `UiAction`; tests in `tests/shell.rs`. Wiring to the `cmux-client` stores and persisting settings are left |
+| `Demo/DemoContent.swift` | `crates/cmux-remote` (`sample`) | partial (M3): demo workspace and surface names, with a local reducer standing in for the stores |
+| `Demo/DemoRPCDispatch.swift`, `OfflineRPCDispatch.swift`, `FakeRPCDispatch.swift` | `crates/cmux-remote` (`--demo`) | planned (M3): the `--demo` flag is parsed but not yet wired to a demo dispatch |
 | `Workspace/WorkspaceView.swift`, `Terminal/TerminalView.swift`, `Keyboard/CommandComposer.swift` | `crates/cmux-remote` | planned (M4) |
 | `Stores/NotificationStore.swift`, `Notifications/NotificationCenterView.swift`, `Notifications/LocalNotificationPresenter.swift` | `crates/cmux-client` + `crates/cmux-remote` (D-Bus via `notify-rust`) | planned (M5) |
 | `Stores/Attachment*.swift`, `Workspace/Attachment*.swift`, `Workspace/ShellPathQuoter.swift`, `Stores/RemoteFileFeatureCoordinator.swift` | `crates/cmux-client` + `crates/cmux-remote` | planned (M6) |
@@ -118,6 +121,29 @@ scheduled for the milestone that first needs it.
 | `Security/HardeningCheck.swift` | not ported | iOS jailbreak and debugger checks |
 | `Terminal/SystemTerminalSelectionFeedback.swift` | not ported | haptics |
 | `Workspace/PhotoAttachButton.swift`, `AttachmentPhotoStaging.swift`, `FoundationAttachmentPhotoStager.swift` | replaced | desktop uses the file picker, drag and drop, and clipboard images |
+
+### Divergences in `cmux-remote`
+
+Each of these is on purpose; `docs/specs/0003-app-shell.md` has the details.
+
+- Copy that names iOS names the desktop: "DESKTOP NOTIFICATIONS", "desktop banners", and
+  "This computer and your Mac must be on the same tailnet." The App Review sentence in the demo
+  mode description is dropped.
+- The splash checks `rust runtime` and `secret service` instead of `swift runtime` and
+  `keychain`, and its version line reads `v<version>  linux`.
+- Pull to refresh becomes F5 or Ctrl+R, and the empty state says so.
+- Host and port are drafts in the view model until SAVE AND RECONNECT, whose action carries
+  both.
+- SF Symbols are replaced by painted vector icons in `icons`.
+- SwiftUI alerts and confirmation dialogs become themed egui modals; Escape or a click outside
+  cancels.
+- The surface drawer is a panel over the right side of a regular window and covers the whole
+  window in a compact one, instead of a sheet.
+- The tab bar keeps a 12 pt bottom margin, since a desktop window has no home indicator inset.
+- Text field placeholders use `MUTED_DIM`. The iOS system placeholder color measures close to
+  the field fill, so a token that stays readable is used instead.
+- Unread badges are accessibility status nodes, so they keep the iOS label ("3 unread inbox
+  notifications") as their name and the shown text ("3", "99+") as their value.
 
 ## Relay side
 

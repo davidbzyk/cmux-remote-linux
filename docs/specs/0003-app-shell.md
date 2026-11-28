@@ -45,6 +45,13 @@
     so.
   - Host and port are a draft until SAVE AND RECONNECT, which carries both values in its
     action. iOS writes each keystroke to user defaults.
+  - Painted vector icons stand in for SF Symbols, and themed egui modals stand in for SwiftUI
+    alerts and confirmation dialogs.
+  - The surface drawer is a right-side panel in regular windows and covers compact windows,
+    instead of a sheet. The tab bar keeps a 12 pt bottom margin in place of the home indicator
+    inset.
+  - Text field placeholders use `MUTED_DIM`; the iOS system placeholder color is nearly the
+    field fill. Unread badges are accessibility status nodes so their iOS label survives.
 - **Tests**: egui_kittest tests for tab switching, the badge text and its `99+` cap, the
   splash skip, the filter, the dialogs, and both size classes. PNG snapshots of each screen
   render through wgpu where a GPU or a software Vulkan driver exists; those tests are ignored by
