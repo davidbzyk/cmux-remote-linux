@@ -42,52 +42,70 @@ At upstream commit `87bf21f`, `ios/CmuxRemote/Terminal/`:
   the viewer's width when it starts at the projected column, fits within `cols`, and can be
   reconciled by shrinking wide or growing narrow cells; otherwise the viewer widths stand.
   Zero-width scalars join the previous run (same attributes) and the previous selection span.
-  Only width-1 cells merge into a run.
+  A width-1 cell joins the previous run when the attributes match, the previous run started
+  with a width-1 cell, and the cell does not itself start a producer span. A run whose first
+  cell starts a producer span still accepts later width-1 cells.
 - **Glyph text**: symbol-range scalars get U+FE0E appended and eight media-control symbols are
   substituted, as `TerminalGlyph` does. The plain text and selection spans keep the source
   scalars.
-- **Palette**: the eight named colors and indexed 0-15 resolve to theme tokens, 16-231 to the
-  xterm color cube, 232-255 to the gray ramp, `bright` to the same token as its base color.
-- **Grid**: `replace_row` grows the grid, `clear` blanks rows and keeps the count, and the
-  selection epoch changes only on a new grid or a clear. A `screen.full` rebuilds the grid only
-  when the column count, row count, or rows sent differ from the grid, as `SurfaceStore` does.
-- **Selection**: positions snap to the first column of a glyph, selected text joins rows with
-  `\n` and never trims or pads, and the reducer ignores events from a stale epoch.
+- **Palette**: the eight named colors and indexed 0-14 resolve to theme tokens, indexed 15 to
+  exact white, 16-231 to the xterm color cube, 232-255 to the gray ramp, and `bright` to the
+  same token as its base color.
+- **Grid**: a diff row past the end grows the grid, `clear` blanks rows and keeps the count, and
+  the selection epoch changes only on a new grid or a clear. A `screen.full` rebuilds the grid
+  only when the column count, row count, or rows sent differ from the grid, as `SurfaceStore`
+  does.
+- **Selection**: gesture paths snap positions to the first column of a glyph, selected text
+  joins rows with `\n` and never trims or pads, and the reducer ignores events from a
+  different epoch. The selected character count counts grapheme clusters, like Swift's
+  `String.count`. Copying returns the text and the `CopyCompleted` feedback iOS plays on every
+  copy.
+- **Geometry** is `f64`, like `CGFloat`. `max` and `min` follow Swift's definitions, NaN
+  included, and rectangle edges follow `CGRect`'s standardized edges for negative sizes. The M4
+  view converts to `f32` for egui.
+- **Epoch bridges (M4, planned).** The crate keeps the grid's epoch and the reducer's epoch as
+  two counters, as Swift does. M4 must port the three `onChange` bridges from
+  `TerminalView.swift:174-183`: a change of the grid's `selectionEpochID` calls
+  `advance_grid_epoch(reason)` with the grid's reason, a change of the subscribed surface calls
+  it with `SurfaceChanged`, and a change of `rev` calls `ordinary_revision_changed`.
 
 ### Changes on purpose
 
-- **Caps.** Columns are capped at `MAX_COLUMNS` (2,048) and rows at `cmux_proto::diff::MAX_ROWS`
-  (10,000) before anything allocates from them. A row parses at most `MAX_ROW_SCALARS` (8,192)
-  printable scalars; the rest are dropped from the render row but kept in the raw row, so the
-  checksum still matches the relay. Content-size arithmetic saturates, so a hostile cursor
-  value cannot overflow or size the canvas past the cap. The cursor itself is stored as sent,
-  because the checksum hashes it.
-- **Diffs are validated before they touch the grid**, with the same rules as
-  `cmux_proto::diff::apply`.
-- **Parsed cells are not stored.** iOS keeps the cells, the raw rows, and the render rows for
-  every row; only the raw and render rows are needed, and cells can be re-parsed on demand.
-- **Geometry uses `f32`**, egui's float type, where Swift uses `CGFloat` (`f64`).
-- **The grid epoch id is a process-wide counter**, not a UUID.
-- **The selected character count counts Unicode scalars**, where Swift counts grapheme
-  clusters. It only feeds an accessibility summary.
-- **No clipboard or haptics seams.** Copying returns the text for the app to put on the
-  clipboard, and the moments iOS marks with a haptic come back as `SelectionFeedback` values.
-  The accessibility copy action returns the copied text too.
-- **`Debug` output leaves terminal text out.** Every type that holds row text reports only its
-  size, so a stray `{:?}` in a log or an error cannot leak terminal contents.
-- **General categories come from `unicode-properties`**, where Swift asks the platform's ICU.
-  The two can disagree on scalars added in different Unicode versions; the relay's width
-  marker overrides the viewer's widths wherever it is sent.
+Every function computes what its Swift original computes. The differences are safety guards,
+platform differences, efficiency changes with identical output, and fixed Swift bugs. Each one
+is listed with its reason in `docs/porting-map.md` under "Divergences in `cmux-term`" and
+"Swift bugs fixed in the port". In short:
+
+- **Caps (safety guard).** Columns are capped at `MAX_COLUMNS` (2,048) and rows at
+  `cmux_proto::diff::MAX_ROWS` (10,000) before anything allocates from them. A row parses at
+  most `MAX_ROW_SCALARS` (8,192) scalars, counting every scalar outside an escape sequence,
+  control characters included; the rest are dropped from the render row but kept in the raw
+  row, so the checksum still matches the relay. A `screen.full` or `surface.read_text` above
+  the row cap is rejected whole with a `FullFrameError`, and the grid is left as it was. The
+  cursor is stored as sent, because the checksum hashes it.
+- **Diffs are validated before they touch the grid (safety guard)**, with the same rules as
+  `cmux_proto::diff::apply`. A bad batch is rejected whole so the caller can resync.
+- **Efficiency with identical output.** Parsed cells are not stored, a width map keeps the
+  widest row in O(log n), and a batch of many clears blanks only rows written since the last
+  clear.
+- **Platform.** No clipboard or haptics seams (a copy returns a `CopyOutcome`), a process-wide
+  counter for the epoch id, `Debug` output that leaves terminal text out, and general
+  categories from `unicode-properties` instead of ICU.
+- **Swift bugs fixed.** A zero-width scalar before a row's first glyph stays in the copy, a row
+  ending in a carriage return still counts as its own line, and a drag far below the text
+  selects the last row.
 
 ## Tests
 
 Ported: `ANSIParserTests`, `CellGridTests`, `TerminalCellWidthTests`, `TerminalGridLayoutTests`,
 `TerminalSelectionTests`, `TerminalSelectionGeometryTests`, `TerminalSelectionReducerTests`, and
 the logic parts of `TerminalViewTests` (layout policy, gesture policy, handle geometry, drag
-sessions, the epoch gate, the controller flows, overlay frames, cursor bounds). New: cap tests
-proptest robustness tests (arbitrary rows and diff batches never panic, stay within the caps,
-and leave the grid hashing exactly like `cmux_proto::diff::apply`), and a test that `Debug`
-output carries no row text.
+sessions, the epoch gate, the controller flows, overlay frames, cursor bounds, and the grid
+half of the truecolor canvas test). New: cap and boundary tests, a test for each fixed Swift
+bug, producer-span edge cases, and proptest robustness tests (arbitrary rows, full frames, and
+diff batches never panic, stay within the caps, leave a rejected grid untouched, and hash
+exactly like `cmux_proto::diff::apply`; a row without escapes copies verbatim; accepted
+producer spans set the columns), and a test that `Debug` output carries no row text.
 
 ## Out of scope
 
