@@ -83,6 +83,16 @@ pub const ACCENT_GREEN_BORDER: Color32 =
 pub const BATTERY_BADGE_FILL: Color32 =
     Color32::from_rgba_unmultiplied_const(0x29, 0x2E, 0x42, 184);
 
+/// The terminal history pill: raised surface at 92% (a desktop addition).
+pub const HISTORY_PILL_FILL: Color32 = Color32::from_rgba_unmultiplied_const(0x29, 0x2E, 0x42, 235);
+/// The terminal history pill's border: accent yellow at 45% (a desktop addition).
+pub const HISTORY_PILL_BORDER: Color32 =
+    Color32::from_rgba_unmultiplied_const(0xE0, 0xAF, 0x68, 115);
+/// The terminal history pill's HISTORY label (a desktop addition).
+pub const HISTORY_LABEL: Color32 = ACCENT_YELLOW;
+/// The terminal history pill's Back to live control (a desktop addition).
+pub const HISTORY_ACTION: Color32 = ACCENT_BLUE;
+
 /// Border of destructive buttons: accent red at 45% (`UNPAIR THIS DEVICE`).
 pub const DANGER_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(0xF7, 0x76, 0x8E, 115);
 /// Border of the inline error banner: accent red at 50%.

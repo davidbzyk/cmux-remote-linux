@@ -17,6 +17,8 @@ mod surface;
 mod workspace;
 
 #[cfg(test)]
+mod history_tests;
+#[cfg(test)]
 mod tests;
 
 pub use host_status::{HostBatteryState, HostStatusStore};
@@ -25,8 +27,8 @@ pub use notification::{
     NotificationStore,
 };
 pub use surface::{
-    DEFAULT_SUBSCRIPTION_LINES, EpochReason, InputStatus, SEND_STOPPED, SurfaceState, SurfaceStore,
-    TerminalScreen,
+    DEFAULT_SUBSCRIPTION_LINES, EpochReason, HISTORY_LINES, HistoryError, HistorySupport,
+    InputStatus, SEND_STOPPED, SurfaceState, SurfaceStore, TerminalScreen,
 };
 pub use workspace::{ConnectionState, WorkspaceAlertHandler, WorkspaceState, WorkspaceStore};
 

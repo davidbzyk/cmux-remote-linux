@@ -12,8 +12,11 @@
 use std::future::Future;
 
 use cmux_client::ChangeNotifier;
+use cmux_client::stores::HistoryError;
+use cmux_proto::history::TerminalHistoryResult;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
+use tokio::sync::oneshot::error::TryRecvError;
 
 use super::faults::{Faults, stopped, take_outcome};
 use crate::view_model::{TypedText, UiAction, ViewModel};
@@ -87,23 +90,81 @@ pub(super) fn spawn<F>(
 where
     F: Future<Output = CallResult> + Send + 'static,
 {
+    let result = spawn_reported(runtime, faults, notifier, job.what(), call);
+    ActivePending {
+        job,
+        appearance,
+        result,
+    }
+}
+
+/// Runs `call` on its own task and returns its result's receiver; the UI repaints when the
+/// result is sent. A call that panicked, or was cancelled at shutdown, raises the banner and
+/// drops the sender.
+fn spawn_reported<O, F>(
+    runtime: &Handle,
+    faults: &Faults,
+    notifier: &ChangeNotifier,
+    what: &'static str,
+    call: F,
+) -> oneshot::Receiver<O>
+where
+    O: Send + 'static,
+    F: Future<Output = O> + Send + 'static,
+{
     let (sender, result) = oneshot::channel();
     let task = runtime.spawn(call);
     let faults = faults.clone();
     let notifier = notifier.clone();
-    let what = job.what();
     drop(runtime.spawn(async move {
-        // A call that panicked, or was cancelled at shutdown, drops the sender, and its
-        // pending reads the banner's message.
         if let Some(outcome) = faults.watch(what, task).await {
             let _ = sender.send(outcome);
         }
         notifier.notify();
     }));
-    ActivePending {
-        job,
-        appearance,
-        result,
+    result
+}
+
+/// What a history read is, for the internal-error banner.
+const HISTORY_READ: &str = "a history read";
+
+/// What a history read returns.
+pub(super) type HistoryResult = Result<TerminalHistoryResult, HistoryError>;
+
+/// A `ReadHistory` whose result the view has not had yet (a desktop addition,
+/// `docs/specs/0008-terminal-history.md`).
+pub(super) struct HistoryPending {
+    /// The read's id, from [`UiAction::ReadHistory`].
+    pub(super) read_id: u64,
+    result: oneshot::Receiver<HistoryResult>,
+}
+
+impl HistoryPending {
+    /// The result, once the read has returned. One that ended without a result, because it
+    /// panicked (the banner says so) or the runtime is shutting down, failed as `stopped`.
+    pub(super) fn take(&mut self) -> Option<HistoryResult> {
+        match self.result.try_recv() {
+            Ok(outcome) => Some(outcome),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Closed) => Some(Err(HistoryError::Failed("stopped".to_owned()))),
+        }
+    }
+}
+
+/// Runs a history read on its own task, like an ACTIVE call.
+pub(super) fn spawn_history<F>(
+    runtime: &Handle,
+    faults: &Faults,
+    notifier: &ChangeNotifier,
+    read_id: u64,
+    read: F,
+) -> HistoryPending
+where
+    F: Future<Output = HistoryResult> + Send + 'static,
+{
+    HistoryPending {
+        read_id,
+        result: spawn_reported(runtime, faults, notifier, HISTORY_READ, read),
     }
 }
 
@@ -215,6 +276,34 @@ mod tests {
         assert_eq!(held.take(), None, "the held call is still out");
         release.send(()).unwrap();
         assert_eq!(result_of(&mut held), Ok(None));
+    }
+
+    /// A history read that panics raises the banner and fails as `stopped`, without quoting
+    /// its panic text.
+    #[test]
+    fn a_history_read_that_panicked_fails_as_stopped() {
+        let runtime = test_runtime();
+        let faults = Faults::new(ChangeNotifier::none());
+        let mut pending = spawn_history(
+            runtime.handle(),
+            &faults,
+            &ChangeNotifier::none(),
+            7,
+            async { panic!("secret row text") },
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = loop {
+            if let Some(outcome) = pending.take() {
+                break outcome;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for the read");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(outcome, Err(HistoryError::Failed("stopped".to_owned())));
+        assert_eq!(
+            faults.banner().as_deref(),
+            Some("internal error: a history read stopped unexpectedly. Restart cmux-remote.")
+        );
     }
 
     /// The store shows a refused subscribe itself; one that panicked has only its result, so

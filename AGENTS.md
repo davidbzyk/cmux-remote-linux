@@ -7,7 +7,9 @@ Instructions for AI coding agents working in this repository. Humans should read
 
 cmux Remote for Linux: a Rust and egui desktop app that reads and drives the terminals in
 cmux on a Mac, over Tailscale. It is a port of the iOS app cmux Remote and talks to the
-existing `cmux-relay` daemon. The relay is not changed. The project is pre-alpha.
+existing `cmux-relay` daemon. The relay needs no changes. One optional feature, terminal
+history, uses `surface.read_history`, which only the relay fork adds; without it that feature
+stays off. The project is pre-alpha.
 
 ## Commands
 

@@ -123,11 +123,12 @@ A response is a success when `ok` is absent or `true` and there is no `error`.
 
 | Method | Params | Result |
 |---|---|---|
-| `host.capabilities` | `{}` | `{"capabilities":["file.upload.v2","terminal.artifact.v1"]}` |
+| `host.capabilities` | `{}` | `{"capabilities":["file.upload.v2","terminal.artifact.v1"]}`; the relay fork adds `terminal.history.v1` |
 | `host.battery` | `{}` | `{"available","percent","state","is_charging","power_source"}`; every field after `available` may be `null` |
 | `surface.subscribe` | `{"workspace_id","surface_id","fps","lines"}` | `{}`; the relay then pushes `screen.full`. The clients send `fps: 15` and `lines: 120`, as iOS does; relay 1.1.4 ignores `fps`, and `lines` defaults to 200 |
 | `surface.unsubscribe` | `{"surface_id"}` | `{}` |
 | `surface.read_text` | `{"workspace_id","surface_id","lines"}` | `{}`; the relay pushes an authoritative `screen.full`. Relay 1.1.4 reads only `surface_id`; the clients also send `workspace_id` and `lines` (the screen's row count, at least 120), as iOS does |
+| `surface.read_history` | `{"workspace_id","surface_id","lines"}` | `{"surface_id","rows","cols","scrollback_rows"?,"truncated"}`, rows oldest first; plain text with no `scrollback_rows` when cmux's reply has no render grid. **Relay fork only** ([`davidbzyk/cmux-remote` PR #1](https://github.com/davidbzyk/cmux-remote/pull/1)); relay 1.1.4 answers `method_not_found`. `lines` is clamped to 1 to 2000, default 2000. See `crates/cmux-proto/src/history.rs` and `docs/specs/0008-terminal-history.md` |
 | `file.upload.begin/chunk/commit/cancel` | see `crates/cmux-proto/src/upload.rs` | |
 | `terminal.artifact.scan/stat/fetch/thumbnail` | see `crates/cmux-proto/src/artifact.rs` | |
 
@@ -231,7 +232,9 @@ The Linux client runs the same steps in the same order. Step 2 goes through its
 `RemoteFilesHook`, which is `NoRemoteFiles` until the remote-file features land in M6
 (planned), so it does not call `host.capabilities` on open yet. Separately, the Linux client
 sends `host.capabilities` every 30 s while the socket is open, as a liveness probe; a probe
-that times out forces a reconnect.
+that times out forces a reconnect. The terminal history view also calls `host.capabilities`
+before its first `surface.read_history` on a socket, to learn whether the relay serves it, and
+calls it again on the next read when that probe failed without an answer.
 
 Reconnects back off 1, 2, 4, 8, 16, then 30 seconds. Before each attempt, the client checks its
 credential with `GET /v1/devices/me`. Requests queued while disconnected are sent after the
@@ -248,6 +251,17 @@ dropped instead of being queued again.
 - **No offline notifications on Linux.** The relay pushes APNs to iOS only. Linux clients see
   notifications while they are connected.
 - **The 100 ms hello deadline** is tight on DERP-relayed Tailscale paths.
+- **Plain-text terminal history** (verified live 2026-11-28, the relay fork on cmux 0.65.2).
+  The fork reads history with one cmux `surface.read_text` call with `lines`; on cmux 0.65.2
+  that reply has no render grid, so `surface.read_history` returns plain text with no ANSI
+  attributes and a null `scrollback_rows`, and the history view is monochrome. Inside cmux,
+  `lines: 2000` returned 2000 lines; the full 2000 through the relay is not verified. A
+  full-screen app on the alternate screen has no scrollback, and the read returns only its
+  viewport. See `docs/specs/0008-terminal-history.md`, Limits.
+- **No mouse reporting.** The client never forwards the wheel as mouse sequences through
+  `surface.send_text`. `surface.send_text` delivers an Esc as a separate write (verified live
+  2026-11-28), so a full-screen app can read it as the Escape key; Claude Code stops its agent
+  on Escape.
 - **Large artifact fetches.** The relay reads up to 3 MiB per `terminal.artifact.fetch`, and the
   request has no length field. Any single response larger than the 2 MiB outbound queue closes
   the connection. So an artifact with more than about 1.5 MiB left after the requested offset

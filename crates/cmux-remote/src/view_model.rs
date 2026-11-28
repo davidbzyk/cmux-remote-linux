@@ -413,6 +413,17 @@ pub enum UiAction {
     },
     /// `hostStatusStore.refreshBattery()`. The badge reads the store.
     RefreshBattery,
+    /// A desktop addition that needs the relay fork: `surfaceStore.readHistory`, the
+    /// surface's scrollback for the history view. Report the result with
+    /// [`ActiveState::history_finished`] and the same `read_id`.
+    ReadHistory {
+        /// The surface's workspace.
+        workspace_id: String,
+        /// The surface.
+        surface_id: String,
+        /// Which read this is; the view shows only the answer it is waiting for.
+        read_id: u64,
+    },
     /// `workspaceStore.selectedId = workspaceId` alone, as `createSurface` does once the new
     /// surface exists. Unlike [`UiAction::SelectWorkspace`] it does not mark the workspace
     /// seen.

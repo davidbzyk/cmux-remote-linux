@@ -6,7 +6,8 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Relay-owned RPC methods for capabilities, uploads, and artifacts.
+/// Relay-owned RPC methods for capabilities, uploads, artifacts, and (from the relay fork)
+/// terminal history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RemoteRpcMethod {
     /// `host.capabilities`.
@@ -27,6 +28,9 @@ pub enum RemoteRpcMethod {
     ArtifactFetch,
     /// `terminal.artifact.thumbnail`.
     ArtifactThumbnail,
+    /// `surface.read_history`, from the relay fork: Swift keeps the name on
+    /// `TerminalHistoryRequest.method`.
+    TerminalHistory,
 }
 
 impl RemoteRpcMethod {
@@ -42,6 +46,7 @@ impl RemoteRpcMethod {
             RemoteRpcMethod::ArtifactStat => "terminal.artifact.stat",
             RemoteRpcMethod::ArtifactFetch => "terminal.artifact.fetch",
             RemoteRpcMethod::ArtifactThumbnail => "terminal.artifact.thumbnail",
+            RemoteRpcMethod::TerminalHistory => "surface.read_history",
         }
     }
 }
@@ -57,6 +62,9 @@ pub const CAPABILITY_CHUNK_UPLOAD_V2: &str = "file.upload.v2";
 
 /// Capability string for terminal artifacts (v1).
 pub const CAPABILITY_TERMINAL_ARTIFACTS_V1: &str = "terminal.artifact.v1";
+
+/// Capability string for `surface.read_history` scrollback reads (v1), from the relay fork.
+pub const CAPABILITY_TERMINAL_HISTORY_V1: &str = "terminal.history.v1";
 
 /// Parameters for `host.capabilities`: an empty object.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +90,13 @@ impl HostCapabilitiesResult {
         self.capabilities
             .iter()
             .any(|c| c == CAPABILITY_TERMINAL_ARTIFACTS_V1)
+    }
+
+    /// Whether the relay serves `surface.read_history`.
+    pub fn supports_terminal_history_v1(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_TERMINAL_HISTORY_V1)
     }
 }
 
@@ -220,6 +235,7 @@ remote_calls! {
     crate::artifact::TerminalArtifactStatRequest => ArtifactStat, crate::artifact::TerminalArtifactStatResult;
     crate::artifact::TerminalArtifactFetchRequest => ArtifactFetch, crate::artifact::TerminalArtifactFetchResult;
     crate::artifact::TerminalArtifactThumbnailRequest => ArtifactThumbnail, crate::artifact::TerminalArtifactThumbnailResult;
+    crate::history::TerminalHistoryRequest => TerminalHistory, crate::history::TerminalHistoryResult;
 }
 
 #[cfg(test)]
@@ -291,6 +307,22 @@ mod tests {
         };
         assert!(!empty.supports_chunk_upload_v2());
         assert!(!empty.supports_terminal_artifacts_v1());
+        assert!(!empty.supports_terminal_history_v1());
+    }
+
+    /// The relay fork's `terminal.history.v1` flag (see `docs/protocol.md`).
+    #[test]
+    fn the_history_flag_reads_its_own_capability() {
+        assert_eq!(CAPABILITY_TERMINAL_HISTORY_V1, "terminal.history.v1");
+        let result = HostCapabilitiesResult {
+            capabilities: vec![CAPABILITY_TERMINAL_HISTORY_V1.into()],
+        };
+        assert!(result.supports_terminal_history_v1());
+        assert!(!result.supports_terminal_artifacts_v1());
+        assert_eq!(
+            RemoteRpcMethod::TerminalHistory.as_str(),
+            "surface.read_history"
+        );
     }
 
     #[test]

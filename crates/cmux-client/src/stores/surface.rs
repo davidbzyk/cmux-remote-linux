@@ -16,13 +16,15 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use cmux_proto::diff::MAX_ROWS;
+use cmux_proto::history::{self, TerminalHistoryRequest, TerminalHistoryResult};
+use cmux_proto::remote::HostCapabilitiesRequest;
 use cmux_proto::{CursorPos, DiffOp, Key, PushFrame, RpcResponse, ScreenFull, hasher};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use crate::decoding::{decode_read_text, read_text_screen};
-use crate::rpc::{RpcCallError, RpcDispatch, require_ok, unwrap_result};
+use crate::rpc::{RpcCallError, RpcDispatch, call_remote, require_ok, unwrap_result};
 use crate::util::{BoxFuture, ChangeNotifier, lock};
 
 /// The status a send ends on when it stops before finishing: it panicked, or the runtime
@@ -33,6 +35,40 @@ pub const SEND_STOPPED: &str =
 
 /// How many lines of history a subscription asks for.
 pub const DEFAULT_SUBSCRIPTION_LINES: usize = 120;
+
+/// How many lines [`SurfaceStore::read_history`] asks for: the relay fork's default and
+/// largest count.
+pub const HISTORY_LINES: i64 = history::MAX_LINES;
+
+/// Whether the relay serves `surface.read_history`, as far as the store knows. A Linux addition
+/// that needs the relay fork (`docs/specs/0008-terminal-history.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistorySupport {
+    /// Not asked yet on this socket, or the last ask failed without an answer.
+    #[default]
+    Unknown,
+    /// `host.capabilities` lists `terminal.history.v1`.
+    Supported,
+    /// `host.capabilities` answered without `terminal.history.v1`, or the probe or the read
+    /// got `method_not_found`.
+    Unsupported,
+}
+
+/// Why [`SurfaceStore::read_history`] returned no history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryError {
+    /// The relay does not serve `surface.read_history`.
+    Unsupported,
+    /// The read failed. The text is the relay's error code or the kind of failure, never
+    /// payload text.
+    Failed(String),
+}
+
+impl HistoryError {
+    fn failed(error: &RpcCallError) -> Self {
+        HistoryError::Failed(error.rpc_code().unwrap_or(error.kind()).to_owned())
+    }
+}
 
 /// Why the current selection epoch began: Swift's `TerminalGridEpochChangeReason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,9 +205,21 @@ struct Internal {
     next_epoch: u64,
     /// Closes when the newest send's last input request has started, or the send ended.
     last_input: Option<oneshot::Receiver<()>>,
+    /// Whether the relay serves `surface.read_history`.
+    history_support: HistorySupport,
+    /// Counts resubscribes and resets: a history read records what it learned about the relay
+    /// only while this is what it was when the read started.
+    history_generation: u64,
 }
 
 impl Internal {
+    /// Forgets whether the relay serves history, and ends the generation that reads in flight
+    /// belong to.
+    fn forget_history_support(&mut self) {
+        self.history_support = HistorySupport::Unknown;
+        self.history_generation = self.history_generation.wrapping_add(1);
+    }
+
     fn initial() -> Self {
         Self {
             state: SurfaceState {
@@ -185,6 +233,8 @@ impl Internal {
             released_surface_id: None,
             next_epoch: 1,
             last_input: None,
+            history_support: HistorySupport::Unknown,
+            history_generation: 0,
         }
     }
 
@@ -342,8 +392,11 @@ impl SurfaceStore {
         })
     }
 
-    /// Subscribes the current selection again, after a reconnect.
+    /// Subscribes the current selection again, after a reconnect or a `cmux.reset`. Linux
+    /// addition: it also forgets whether the relay serves `surface.read_history`, since the
+    /// socket may now reach a relay restarted with another build.
     pub async fn resubscribe(&self) {
+        self.update(Internal::forget_history_support);
         let Some((workspace_id, surface_id)) = self.selection() else {
             return;
         };
@@ -620,6 +673,102 @@ impl SurfaceStore {
         self.inner.notifier.notify();
     }
 
+    /// Whether the relay serves `surface.read_history`, as far as the store knows.
+    pub fn history_support(&self) -> HistorySupport {
+        lock(&self.inner.internal).history_support
+    }
+
+    /// Reads up to [`HISTORY_LINES`] lines of `surface_id`'s scrollback with the relay fork's
+    /// `surface.read_history`. Linux addition (`docs/specs/0008-terminal-history.md`).
+    ///
+    /// While support is unknown, the read first asks `host.capabilities` for
+    /// `terminal.history.v1`. An answer without it, or `method_not_found` from the probe or the
+    /// read, records the relay as unsupported, and later reads on the socket return
+    /// [`HistoryError::Unsupported`] at once. Any other failure leaves support unknown, so the
+    /// next read asks again. What a read learns is recorded only if no resubscribe or reset
+    /// happened since it started. Safety guards: the result is validated on decode, at most
+    /// `MAX_ROWS` rows are kept, the newest, and a reply for another surface is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`HistoryError::Unsupported`] for a relay without the method, or
+    /// [`HistoryError::Failed`] with the error code or kind.
+    pub fn read_history(
+        &self,
+        workspace_id: &str,
+        surface_id: &str,
+    ) -> BoxFuture<'static, Result<TerminalHistoryResult, HistoryError>> {
+        let store = self.clone();
+        let generation = lock(&self.inner.internal).history_generation;
+        let request = TerminalHistoryRequest {
+            workspace_id: workspace_id.to_owned(),
+            surface_id: surface_id.to_owned(),
+            lines: Some(HISTORY_LINES),
+        };
+        Box::pin(async move {
+            match store.history_support() {
+                HistorySupport::Unsupported => return Err(HistoryError::Unsupported),
+                HistorySupport::Unknown => store.ask_history_support(generation).await?,
+                HistorySupport::Supported => {}
+            }
+            let result = call_remote(store.inner.rpc.as_ref(), &request).await;
+            let mut history = match result {
+                Ok(history) => history,
+                Err(error) if error.rpc_code() == Some("method_not_found") => {
+                    store.record_history_support(HistorySupport::Unsupported, generation);
+                    return Err(HistoryError::Unsupported);
+                }
+                Err(error) => return Err(HistoryError::failed(&error)),
+            };
+            if history.surface_id != request.surface_id {
+                return Err(HistoryError::Failed("unexpected result".to_owned()));
+            }
+            cap_history_rows(&mut history);
+            Ok(history)
+        })
+    }
+
+    /// Asks `host.capabilities` whether the relay serves `surface.read_history`, and records
+    /// the answer for `generation`. Only an answer without the capability, or
+    /// `method_not_found`, counts as unsupported. Swift's `RemoteFileFeatureCoordinator`
+    /// (`ios/CmuxRemote/Stores/RemoteFileFeatureCoordinator.swift:43-54`) reads any failure,
+    /// a lost connection included, as no capabilities; here other failures are logged by kind
+    /// and leave support unknown.
+    async fn ask_history_support(&self, generation: u64) -> Result<(), HistoryError> {
+        let support = match call_remote(self.inner.rpc.as_ref(), &HostCapabilitiesRequest {}).await
+        {
+            Ok(result) if result.supports_terminal_history_v1() => HistorySupport::Supported,
+            Ok(_) => HistorySupport::Unsupported,
+            Err(error) if error.rpc_code() == Some("method_not_found") => {
+                HistorySupport::Unsupported
+            }
+            Err(error) => {
+                log::info!("host.capabilities for history failed: {}", error.kind());
+                return Err(HistoryError::failed(&error));
+            }
+        };
+        self.record_history_support(support, generation);
+        match support {
+            HistorySupport::Supported => Ok(()),
+            _ => Err(HistoryError::Unsupported),
+        }
+    }
+
+    /// Records `support` unless a resubscribe or reset ended `generation`.
+    fn record_history_support(&self, support: HistorySupport, generation: u64) {
+        self.update(|internal| {
+            if internal.history_generation == generation {
+                internal.history_support = support;
+            }
+        });
+    }
+
+    /// Sets the support directly, for tests elsewhere in the crate.
+    #[cfg(test)]
+    pub(crate) fn set_history_support_for_test(&self, support: HistorySupport) {
+        self.update(|internal| internal.history_support = support);
+    }
+
     /// Sends text. The status reads `Sent <trimmed text>`, or `Sent text` when it is all
     /// whitespace. The status says Sending now, and the request starts now unless an
     /// earlier send's input has not gone out yet.
@@ -765,11 +914,28 @@ impl SurfaceStore {
     pub fn reset(&self) {
         self.update(|internal| {
             let next_epoch = internal.next_epoch;
+            let history_generation = internal.history_generation;
             *internal = Internal::initial();
             internal.next_epoch = next_epoch;
+            internal.history_generation = history_generation;
+            internal.forget_history_support();
             internal.blank_current();
         });
     }
+}
+
+/// Safety guard: keeps the newest `MAX_ROWS` rows of a history read, and recounts the
+/// scrollback rows left as the relay does when it drops rows for its byte budget.
+fn cap_history_rows(history: &mut TerminalHistoryResult) {
+    let Some(dropped) = history.rows.len().checked_sub(MAX_ROWS).filter(|n| *n > 0) else {
+        return;
+    };
+    history.rows.drain(..dropped);
+    history.truncated = true;
+    let dropped = i64::try_from(dropped).unwrap_or(i64::MAX);
+    history.scrollback_rows = history
+        .scrollback_rows
+        .map(|rows| rows.saturating_sub(dropped).max(0));
 }
 
 /// The request a subscribe starts at once.

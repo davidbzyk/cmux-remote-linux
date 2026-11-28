@@ -8,12 +8,15 @@
 //! through the matching method, which returns the next actions.
 
 use std::fmt;
+use std::time::Duration;
 
 use cmux_client::stores::{
-    EpochReason, HostBatteryState, InputStatus, SurfaceState, TerminalScreen,
+    EpochReason, HistoryError, HistorySupport, HostBatteryState, InputStatus, SurfaceState,
+    TerminalScreen,
 };
 use cmux_proto::diff::DiffApplyError;
-use cmux_proto::{CursorPos, DiffOp, Key};
+use cmux_proto::history::TerminalHistoryResult;
+use cmux_proto::{CursorPos, DiffOp, Key, Screen};
 use cmux_term::CellGrid;
 
 use crate::composer::{self, CommandComposer, LiveInputAction, TerminalInputMode};
@@ -24,6 +27,22 @@ const NO_ACTIVE_SURFACE: &str = "Select a workspace surface before sending input
 
 /// The error a close of the only surface gets.
 const LAST_SURFACE: &str = "Cannot close the last surface.";
+
+/// The status line after a history read found no scrollback: a full-screen app on the
+/// alternate screen, or a terminal with nothing scrolled off yet.
+pub const NO_SCROLLBACK: &str = "No scrollback for this terminal";
+
+/// How long after a history read that showed nothing, because it found no scrollback or
+/// failed, the same surface is not read again. Each wheel tick at the top of the live terminal
+/// asks for history, and a full-screen app redraws often, so without it every tick would read
+/// again.
+pub const HISTORY_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// An egui time (seconds since the app started) as a duration; a time that is not finite
+/// and positive counts as zero.
+fn egui_instant(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds).unwrap_or_default()
+}
 
 /// How the command deck is laid out (`WorkspaceAccessoryLayout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +295,97 @@ struct PendingClose {
     fallback_id: Option<String>,
 }
 
+/// The terminal's history view: a desktop addition that needs the relay fork
+/// (`docs/specs/0008-terminal-history.md`). `Debug` prints the row count, never the rows.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum HistoryView {
+    /// The live terminal.
+    #[default]
+    Live,
+    /// The live terminal, with a `surface.read_history` out for `surface_id`.
+    Loading {
+        /// The read's id; only its answer is shown.
+        read_id: u64,
+        /// The surface being read.
+        surface_id: String,
+        /// When the read was asked for, as egui time.
+        asked_at: Duration,
+    },
+    /// `surface_id`'s history, parsed, in place of the live terminal.
+    Showing {
+        /// The surface the history is of.
+        surface_id: String,
+        /// The history rows, oldest first, with no cursor.
+        grid: CellGrid,
+        /// Rows were cut from the oldest end, by the relay or the client's row cap.
+        truncated: bool,
+    },
+}
+
+impl fmt::Debug for HistoryView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HistoryView::Live => f.write_str("Live"),
+            HistoryView::Loading {
+                read_id,
+                surface_id,
+                asked_at,
+            } => f
+                .debug_struct("Loading")
+                .field("read_id", read_id)
+                .field("surface_id", surface_id)
+                .field("asked_at", asked_at)
+                .finish(),
+            HistoryView::Showing {
+                surface_id,
+                grid,
+                truncated,
+            } => f
+                .debug_struct("Showing")
+                .field("surface_id", surface_id)
+                .field("grid", &format_args!("<{} rows>", grid.row_count()))
+                .field("truncated", truncated)
+                .finish(),
+        }
+    }
+}
+
+/// A history read that showed nothing. Its surface is not read again until
+/// [`HISTORY_RETRY_COOLDOWN`] has passed since the read was asked for and, after a read that
+/// found no scrollback, until the surface has new output too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetryHold {
+    surface_id: String,
+    /// When the read was asked for, as egui time.
+    asked_at: Duration,
+    /// The surface's revision when a no-scrollback answer came; `None` after a failure.
+    rev: Option<i64>,
+}
+
+/// What the status line says about the last history read (a desktop addition).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryMessage {
+    /// The read failed; the full status text, which never quotes rows.
+    Failed(String),
+    /// The read found no scrollback ([`NO_SCROLLBACK`]).
+    NoScrollback,
+}
+
+impl HistoryMessage {
+    /// The status line text.
+    pub fn text(&self) -> &str {
+        match self {
+            HistoryMessage::Failed(text) => text,
+            HistoryMessage::NoScrollback => NO_SCROLLBACK,
+        }
+    }
+
+    /// Whether the status line shows it as an error.
+    pub fn is_error(&self) -> bool {
+        matches!(self, HistoryMessage::Failed(_))
+    }
+}
+
 /// `WorkspaceView`'s `@State` that store results update. It starts fresh each time ACTIVE
 /// appears ([`ActiveState::appear`]), as SwiftUI rebuilds the view.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -296,6 +406,12 @@ pub struct ActiveViewState {
     pub surface_action_in_flight: bool,
     /// `surfaceActionError`.
     pub surface_action_error: Option<String>,
+    /// The history view (a desktop addition).
+    pub history: HistoryView,
+    /// What the status line says about the last history read (a desktop addition).
+    pub history_message: Option<HistoryMessage>,
+    /// The last history read that showed nothing (a desktop addition).
+    retry_hold: Option<RetryHold>,
     /// The `selectedId` the last frame saw, for its `onChange`.
     observed_selected_id: Option<String>,
     /// The `preferredSurfaceId` the last frame saw, for its `onChange`.
@@ -324,6 +440,8 @@ impl fmt::Debug for ActiveViewState {
             .field("scroll_to_bottom_request", &self.scroll_to_bottom_request)
             .field("surface_action_in_flight", &self.surface_action_in_flight)
             .field("surface_action_error", &self.surface_action_error)
+            .field("history", &self.history)
+            .field("history_message", &self.history_message)
             .finish_non_exhaustive()
     }
 }
@@ -337,6 +455,11 @@ pub struct ActiveState {
     pub surface: TerminalSurface,
     /// From `HostStatusStore`, copied each frame.
     pub battery: HostBatteryState,
+    /// From `SurfaceStore`, copied each frame: whether the relay serves terminal history.
+    pub history_support: HistorySupport,
+    /// The id of the last history read asked for. It lives outside `view`, which starts
+    /// fresh each time ACTIVE appears, so an answer from an earlier appearance never matches.
+    history_read_id: u64,
     /// `ContentView.requestedSurfaceId`: a surface to show once ACTIVE has the workspace, set
     /// when a notification is opened (M5).
     pub preferred_surface_id: Option<String>,
@@ -416,9 +539,10 @@ impl ActiveState {
         actions
     }
 
-    /// A `SubscribeSurface` returned: pin the terminal to the bottom.
+    /// A `SubscribeSurface` returned: pin the terminal to the bottom. Linux: a history view
+    /// the user scrolled into stays; the live terminal is at the bottom when they return.
     pub fn subscribe_finished(&mut self) {
-        self.request_scroll_to_bottom();
+        self.pin_to_bottom();
         if std::mem::take(&mut self.view.release_on_subscribe) {
             self.release_when_done();
         }
@@ -439,9 +563,208 @@ impl ActiveState {
         }
     }
 
-    /// The scroll-to-bottom button (`scrollToBottomRequest &+= 1`).
+    /// The scroll-to-bottom button (`scrollToBottomRequest &+= 1`). Linux: it also leaves the
+    /// history view, since the bottom it scrolls to is the live terminal's.
     pub fn request_scroll_to_bottom(&mut self) {
+        self.view.history = HistoryView::Live;
+        self.pin_to_bottom();
+    }
+
+    /// `scrollToBottomRequest &+= 1`: the live terminal scrolls to its bottom.
+    fn pin_to_bottom(&mut self) {
         self.view.scroll_to_bottom_request = self.view.scroll_to_bottom_request.wrapping_add(1);
+    }
+
+    // MARK: history (a desktop addition, docs/specs/0008-terminal-history.md)
+
+    /// The user scrolled up past the top of the live terminal at `now` (egui seconds): read
+    /// the shown surface's history, unless the relay is known not to serve it, a read is out,
+    /// history is showing, or a [`RetryHold`] keeps the surface back.
+    pub fn request_history(&mut self, now: f64) -> Vec<UiAction> {
+        let now = egui_instant(now);
+        if self.history_support == HistorySupport::Unsupported
+            || self.view.history != HistoryView::Live
+        {
+            return Vec::new();
+        }
+        let (Some(workspace_id), Some(surface_id)) = (
+            self.view.active_workspace_id.clone(),
+            self.view.active_surface_id.clone(),
+        ) else {
+            return Vec::new();
+        };
+        if self.view.retry_hold.as_ref().is_some_and(|hold| {
+            hold.surface_id == surface_id
+                && (now.saturating_sub(hold.asked_at) < HISTORY_RETRY_COOLDOWN
+                    || hold.rev == Some(self.surface.rev))
+        }) {
+            return Vec::new();
+        }
+        self.history_read_id = self.history_read_id.wrapping_add(1);
+        self.view.history_message = None;
+        self.view.history = HistoryView::Loading {
+            read_id: self.history_read_id,
+            surface_id: surface_id.clone(),
+            asked_at: now,
+        };
+        vec![UiAction::ReadHistory {
+            workspace_id,
+            surface_id,
+            read_id: self.history_read_id,
+        }]
+    }
+
+    /// The `ReadHistory` with `read_id` returned. It counts only while that read is still the
+    /// one waited for. History shows when it holds rows beyond the live terminal's (see
+    /// [`ActiveState::has_scrollback`]); a read that found none leaves the terminal live with
+    /// [`NO_SCROLLBACK`], and a failed one with the reason, both behind a [`RetryHold`]. A
+    /// relay without history leaves the terminal live with no message.
+    pub fn history_finished(
+        &mut self,
+        read_id: u64,
+        result: Result<TerminalHistoryResult, HistoryError>,
+    ) {
+        let (surface_id, asked_at) = match &self.view.history {
+            HistoryView::Loading {
+                read_id: waiting,
+                surface_id,
+                asked_at,
+            } if *waiting == read_id => (surface_id.clone(), *asked_at),
+            _ => return,
+        };
+        self.view.history = HistoryView::Live;
+        let history = match result {
+            Ok(history) => history,
+            Err(HistoryError::Unsupported) => return,
+            Err(HistoryError::Failed(reason)) => {
+                self.history_failed(
+                    format!("Couldn't load history ({reason})"),
+                    surface_id,
+                    asked_at,
+                );
+                return;
+            }
+        };
+        match self.has_scrollback(&surface_id, &history) {
+            Some(true) => {}
+            Some(false) => {
+                self.view.history_message = Some(HistoryMessage::NoScrollback);
+                self.view.retry_hold = Some(RetryHold {
+                    surface_id,
+                    asked_at,
+                    rev: Some(self.surface.rev),
+                });
+                return;
+            }
+            None => return,
+        }
+        let screen = Screen {
+            rev: 0,
+            rows: history.rows,
+            cols: history.cols,
+            // A snapshot has no live cursor; `-1, -1` hides it.
+            cursor: CursorPos::new(-1, -1),
+        };
+        match CellGrid::from_screen(&screen) {
+            Ok(grid) => {
+                self.view.history = HistoryView::Showing {
+                    surface_id,
+                    grid,
+                    truncated: history.truncated,
+                };
+            }
+            Err(error) => {
+                log::warn!("the history grid refused the read: {error}");
+                self.history_failed(
+                    "Couldn't load history (unexpected result)".to_owned(),
+                    surface_id,
+                    asked_at,
+                );
+            }
+        }
+    }
+
+    /// Whether `history` holds rows beyond the live terminal's, or `None` when that cannot be
+    /// told yet. Rows cut from the oldest end mean yes. Otherwise the relay's scrollback count
+    /// decides; a plain-text answer has none (spec 0008, Limits), so its row count is compared
+    /// with the live terminal's, which needs the store's screen to be `surface_id`'s.
+    fn has_scrollback(&self, surface_id: &str, history: &TerminalHistoryResult) -> Option<bool> {
+        if history.truncated {
+            return Some(true);
+        }
+        match history.scrollback_rows {
+            Some(rows) => Some(rows > 0),
+            None if self.screen_shows(surface_id) => {
+                Some(history.rows.len() > self.surface.grid.row_count())
+            }
+            None => None,
+        }
+    }
+
+    /// Whether the store's screen is `surface_id`'s content: subscribed to it, and not the
+    /// blank grid a switch leaves until the first snapshot lands.
+    fn screen_shows(&self, surface_id: &str) -> bool {
+        self.surface.subscribed.as_deref() == Some(surface_id)
+            && self
+                .surface
+                .grid
+                .raw_rows()
+                .iter()
+                .any(|row| !row.is_empty())
+    }
+
+    /// A history read of `surface_id` asked for at `asked_at` failed with `message`.
+    fn history_failed(&mut self, message: String, surface_id: String, asked_at: Duration) {
+        self.view.history_message = Some(HistoryMessage::Failed(message));
+        self.view.retry_hold = Some(RetryHold {
+            surface_id,
+            asked_at,
+            rev: None,
+        });
+    }
+
+    /// Back to the live terminal, scrolled to the bottom. Does nothing when it is live.
+    pub fn leave_history(&mut self) {
+        if self.view.history != HistoryView::Live {
+            self.request_scroll_to_bottom();
+        }
+    }
+
+    /// Whether the view shows that history is loading: only while a read is out on a relay
+    /// known to serve history, so a relay without it shows nothing new.
+    pub fn history_loading(&self) -> bool {
+        matches!(self.view.history, HistoryView::Loading { .. })
+            && self.history_support == HistorySupport::Supported
+    }
+
+    /// The history grid, while the history view shows the active surface's history.
+    pub fn history_grid(&self) -> Option<&CellGrid> {
+        match &self.view.history {
+            HistoryView::Showing {
+                surface_id, grid, ..
+            } if self.view.active_surface_id.as_deref() == Some(surface_id.as_str()) => Some(grid),
+            _ => None,
+        }
+    }
+
+    /// Whether the shown history had rows cut from its oldest end.
+    pub fn history_truncated(&self) -> bool {
+        self.history_grid().is_some()
+            && matches!(
+                self.view.history,
+                HistoryView::Showing {
+                    truncated: true,
+                    ..
+                }
+            )
+    }
+
+    /// No surface is shown any more: clears the active surface id and ends the history view
+    /// and its message, which belong to the surface that went.
+    fn clear_active_surface(&mut self) -> Option<String> {
+        self.view.history = HistoryView::Live;
+        self.view.history_message = None;
+        self.view.active_surface_id.take()
     }
 
     // MARK: surfaces
@@ -572,7 +895,7 @@ impl ActiveState {
                 self.show(&close.workspace_id, &next.id, &mut actions);
                 self.view.release_on_subscribe = true;
             } else {
-                self.view.active_surface_id = None;
+                self.clear_active_surface();
             }
         }
         self.release_when_done();
@@ -609,7 +932,9 @@ impl ActiveState {
                 self.preferred_surface_id = None;
                 self.show(&close.workspace_id, &next.id, &mut actions);
             }
-            None => self.view.active_surface_id = None,
+            None => {
+                self.clear_active_surface();
+            }
         }
         actions
     }
@@ -628,6 +953,8 @@ impl ActiveState {
     /// `toggleInputMode`, the model half: returns the new mode. The view moves focus to the
     /// matching field.
     pub fn toggle_input_mode(&mut self) -> TerminalInputMode {
+        // Linux: the switch is input, so it leaves the history view.
+        self.leave_history();
         self.view.live_input_echo.clear();
         self.view.input_mode = match self.view.input_mode {
             TerminalInputMode::Command => {
@@ -742,24 +1069,32 @@ impl ActiveState {
     }
 
     /// The input status line: its text and whether it is an error (`inputFeedbackMessage`,
-    /// `inputFeedbackIsError`).
+    /// `inputFeedbackIsError`). Linux: the history note ranks below the errors and above a
+    /// plain input status; text and error flag always come from the same source.
     pub fn input_feedback(&self) -> Option<(&str, bool)> {
-        let message = self
+        let status = &self.surface.input_status;
+        let error = self
             .surface
             .subscription_error
             .as_deref()
             .or(self.view.composer.error_message.as_deref())
-            .or(self.surface.input_status.message())?;
-        let is_error = self.surface.subscription_error.is_some()
-            || self.view.composer.error_message.is_some()
-            || self.surface.input_status.is_error();
-        Some((message, is_error))
+            .or(status.message().filter(|_| status.is_error()));
+        if let Some(text) = error {
+            return Some((text, true));
+        }
+        if let Some(message) = &self.view.history_message {
+            return Some((message.text(), message.is_error()));
+        }
+        status.message().map(|text| (text, false))
     }
 
     // MARK: private flows
 
     /// `activeSurface()`: the target of a send, or the Swift error when nothing is shown.
     fn with_target(&mut self, make: impl FnOnce(String, String) -> UiAction) -> Vec<UiAction> {
+        // Linux: input returns to the live terminal (the history view's rule).
+        self.leave_history();
+        self.view.history_message = None;
         match (&self.view.active_workspace_id, &self.view.active_surface_id) {
             (Some(workspace_id), Some(surface_id)) => {
                 vec![make(workspace_id.clone(), surface_id.clone())]
@@ -773,6 +1108,9 @@ impl ActiveState {
 
     /// Sets the active ids and subscribes (`subscribeAndPinToBottom`).
     fn show(&mut self, workspace_id: &str, surface_id: &str, actions: &mut Vec<UiAction>) {
+        // Linux: a new surface starts live; its subscription pins it to the bottom.
+        self.view.history = HistoryView::Live;
+        self.view.history_message = None;
         self.view.active_workspace_id = Some(workspace_id.to_owned());
         self.view.active_surface_id = Some(surface_id.to_owned());
         actions.push(UiAction::SubscribeSurface {
@@ -860,7 +1198,7 @@ impl ActiveState {
 
     /// Unsubscribes the shown surface, if one is shown, and clears the active surface id.
     fn unsubscribe_active_surface(&mut self, actions: &mut Vec<UiAction>) {
-        if let Some(current) = self.view.active_surface_id.take() {
+        if let Some(current) = self.clear_active_surface() {
             actions.push(UiAction::UnsubscribeSurface {
                 surface_id: current,
             });
@@ -907,6 +1245,8 @@ fn current_workspace(workspaces: &WorkspacesState) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cmux_client::stores::HistoryError;
+    use cmux_proto::history::TerminalHistoryResult;
     use cmux_term::EpochChangeReason;
 
     /// Stores one workspace's surfaces sorted by index, as `refreshSurfaces` does.
@@ -1636,6 +1976,489 @@ mod tests {
         for secret in ["row-secret", "history-secret", "draft-secret", "hunter2"] {
             assert!(!debug.contains(secret), "{secret} in {debug}");
         }
+    }
+
+    // MARK: history (Linux addition, docs/specs/0008-terminal-history.md)
+
+    /// The read id of the one `ReadHistory` of `sf` in WS-A that `actions` holds.
+    fn reads(actions: Vec<UiAction>, sf: &str) -> u64 {
+        match actions.as_slice() {
+            [
+                UiAction::ReadHistory {
+                    workspace_id,
+                    surface_id,
+                    read_id,
+                },
+            ] if workspace_id == "WS-A" && surface_id == sf => *read_id,
+            other => panic!("expected one history read of {sf}, got {other:?}"),
+        }
+    }
+
+    /// A history answer that says one row came before the viewport.
+    fn history_of(sf: &str, rows: &[&str]) -> TerminalHistoryResult {
+        TerminalHistoryResult {
+            surface_id: sf.to_owned(),
+            rows: rows.iter().map(|row| (*row).to_owned()).collect(),
+            cols: 10,
+            scrollback_rows: Some(1),
+            truncated: false,
+        }
+    }
+
+    /// A plain-text history answer with no scrollback count, as cmux 0.65.2 gives (spec 0008,
+    /// Limits).
+    fn plain_history(sf: &str, rows: &[&str]) -> TerminalHistoryResult {
+        TerminalHistoryResult {
+            scrollback_rows: None,
+            ..history_of(sf, rows)
+        }
+    }
+
+    /// An ACTIVE state on A1 showing its history.
+    fn in_history(ws: &WorkspacesState) -> ActiveState {
+        let mut active = showing_a1(ws);
+        let read = reads(active.request_history(0.0), "A1");
+        active.history_finished(read, Ok(history_of("A1", &["old", "\u{1b}[31mnow"])));
+        active
+    }
+
+    /// WS-A and WS-B, plus WS-C with no surfaces.
+    fn workspaces_with_an_empty_one() -> WorkspacesState {
+        let mut ws = workspaces();
+        set_surfaces(&mut ws, "WS-C", Vec::new());
+        ws.workspaces.push(crate::view_model::WorkspaceRow {
+            id: "WS-C".to_owned(),
+            name: "ws-c".to_owned(),
+            index: 2,
+        });
+        ws
+    }
+
+    #[test]
+    fn a_history_read_once_answered_shows_its_rows_without_a_cursor() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        let read = reads(active.request_history(0.0), "A1");
+        assert!(active.history_grid().is_none(), "still live while loading");
+        assert_eq!(active.request_history(0.0), [], "one read at a time");
+
+        active.history_finished(read, Ok(history_of("A1", &["old", "\u{1b}[31mnow"])));
+        let grid = active.history_grid().unwrap();
+        assert_eq!(grid.raw_rows(), ["old", "\u{1b}[31mnow"]);
+        assert_eq!(grid.render_rows()[1].plain_text, "now");
+        assert_eq!(grid.cursor, CursorPos::new(-1, -1));
+        assert!(!active.history_truncated());
+        assert_eq!(active.request_history(0.0), [], "already showing");
+    }
+
+    #[test]
+    fn an_unsupported_relay_or_no_surface_reads_no_history() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.history_support = HistorySupport::Unsupported;
+        assert_eq!(active.request_history(0.0), []);
+        assert_eq!(ActiveState::default().request_history(0.0), []);
+    }
+
+    #[test]
+    fn an_unsupported_answer_stays_live_quietly_and_a_failure_says_why() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        let read = reads(active.request_history(0.0), "A1");
+        active.history_finished(read, Err(HistoryError::Unsupported));
+        assert!(active.history_grid().is_none());
+        assert_eq!(active.input_feedback(), None);
+
+        let read = reads(active.request_history(0.0), "A1");
+        active.history_finished(read, Err(HistoryError::Failed("not_found".to_owned())));
+        assert!(active.history_grid().is_none());
+        assert_eq!(
+            active.input_feedback(),
+            Some(("Couldn't load history (not_found)", true))
+        );
+        // A new read, once the cooldown has passed, clears the message.
+        reads(active.request_history(5.0), "A1");
+        assert_eq!(active.input_feedback(), None);
+    }
+
+    /// A failed read holds the surface back for the cooldown, with or without new output.
+    #[test]
+    fn a_failed_read_is_not_retried_within_the_cooldown() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        let read = reads(active.request_history(10.0), "A1");
+        active.history_finished(read, Err(HistoryError::Failed("timeout".to_owned())));
+        assert_eq!(active.request_history(11.0), []);
+        active
+            .surface
+            .sync(&store_state("A1", 1, 9, &["new output"]));
+        assert_eq!(
+            active.request_history(14.9),
+            [],
+            "new output does not lift it"
+        );
+        // Another surface is not held back.
+        active.select_surface("WS-A", "A2");
+        reads(active.request_history(12.0), "A2");
+        active.select_surface("WS-A", "A1");
+        reads(active.request_history(15.0), "A1");
+    }
+
+    /// A plain-text answer (no scrollback count) is compared with the live rows: a full-screen
+    /// app on the alternate screen gives back only what the live terminal shows (spec 0008,
+    /// Limits). The surface is read again only once it has new output and the cooldown has
+    /// passed.
+    #[test]
+    fn a_plain_read_with_no_more_rows_than_the_live_terminal_stays_live() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active
+            .surface
+            .sync(&store_state("A1", 1, 5, &["tui top", "tui bottom"]));
+        let read = reads(active.request_history(0.0), "A1");
+        active.history_finished(read, Ok(plain_history("A1", &["tui top", "tui bottom"])));
+        assert!(active.history_grid().is_none());
+        assert_eq!(active.input_feedback(), Some((NO_SCROLLBACK, false)));
+
+        assert_eq!(
+            active.request_history(1.0),
+            [],
+            "no new output, within the cooldown"
+        );
+        active
+            .surface
+            .sync(&store_state("A1", 1, 6, &["tui top", "tui changed"]));
+        assert_eq!(
+            active.request_history(4.9),
+            [],
+            "new output, within the cooldown"
+        );
+        let read = reads(active.request_history(5.0), "A1");
+        active.history_finished(
+            read,
+            Ok(plain_history(
+                "A1",
+                &["scrolled off", "tui top", "tui changed"],
+            )),
+        );
+        assert!(active.history_grid().is_some());
+        assert_eq!(active.input_feedback(), None);
+    }
+
+    /// The cooldown alone does not allow a read after no scrollback: the surface needs new
+    /// output too.
+    #[test]
+    fn a_surface_with_no_new_output_is_not_read_again_after_the_cooldown() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.surface.sync(&store_state("A1", 1, 5, &["only row"]));
+        let read = reads(active.request_history(0.0), "A1");
+        active.history_finished(read, Ok(plain_history("A1", &["only row"])));
+        assert_eq!(active.request_history(60.0), []);
+        // Another surface is not held back.
+        active.select_surface("WS-A", "A2");
+        reads(active.request_history(0.5), "A2");
+    }
+
+    /// A scrollback count from the relay decides on its own: 0 is no scrollback whatever the
+    /// row counts, and more than 0 shows the history.
+    #[test]
+    fn a_scrollback_count_decides_without_comparing_rows() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active
+            .surface
+            .sync(&store_state("A1", 1, 5, &["a", "b", "c"]));
+        let read = reads(active.request_history(0.0), "A1");
+        let none = TerminalHistoryResult {
+            scrollback_rows: Some(0),
+            ..history_of("A1", &["1", "2", "3", "4", "5"])
+        };
+        active.history_finished(read, Ok(none));
+        assert!(active.history_grid().is_none());
+        assert_eq!(active.input_feedback(), Some((NO_SCROLLBACK, false)));
+
+        active
+            .surface
+            .sync(&store_state("A1", 1, 6, &["a", "b", "c"]));
+        let read = reads(active.request_history(5.0), "A1");
+        active.history_finished(read, Ok(history_of("A1", &["x", "c"])));
+        assert_eq!(active.history_grid().unwrap().raw_rows(), ["x", "c"]);
+    }
+
+    /// Until the store's screen is the read surface's, a plain answer cannot be compared:
+    /// the terminal stays live with no message and no cooldown.
+    #[test]
+    fn a_plain_answer_before_the_surface_screen_arrives_stays_live_quietly() {
+        let ws = workspaces();
+        // The store is still on A1 while the view shows A2.
+        let mut active = showing_a1(&ws);
+        active
+            .surface
+            .sync(&store_state("A1", 1, 5, &["a1 row", "a1 row"]));
+        active.select_surface("WS-A", "A2");
+        let read = reads(active.request_history(0.0), "A2");
+        active.history_finished(read, Ok(plain_history("A2", &["a2 row"])));
+        assert!(active.history_grid().is_none());
+        assert_eq!(active.input_feedback(), None);
+        // The blank grid a switch leaves until the first snapshot.
+        active.surface.sync(&store_state("A2", 2, 5, &["", ""]));
+        let read = reads(active.request_history(0.1), "A2");
+        active.history_finished(read, Ok(plain_history("A2", &["a2 row"])));
+        assert!(active.history_grid().is_none());
+        assert_eq!(active.input_feedback(), None);
+        reads(active.request_history(0.2), "A2");
+    }
+
+    /// Rows cut from the oldest end mean there was more history: it shows, flagged.
+    #[test]
+    fn a_truncated_answer_shows_even_with_few_rows() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active
+            .surface
+            .sync(&store_state("A1", 1, 5, &["a", "b", "c"]));
+        let read = reads(active.request_history(0.0), "A1");
+        let cut = TerminalHistoryResult {
+            truncated: true,
+            ..plain_history("A1", &["b", "c"])
+        };
+        active.history_finished(read, Ok(cut));
+        assert_eq!(active.history_grid().unwrap().raw_rows(), ["b", "c"]);
+        assert!(active.history_truncated());
+    }
+
+    #[test]
+    fn history_loading_shows_only_on_a_relay_known_to_serve_it() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        let read = reads(active.request_history(0.0), "A1");
+        assert!(!active.history_loading(), "support unknown");
+        active.history_support = HistorySupport::Supported;
+        assert!(active.history_loading());
+        active.history_finished(read, Err(HistoryError::Unsupported));
+        assert!(!active.history_loading());
+    }
+
+    #[test]
+    fn an_answer_that_comes_after_input_left_its_read_is_dropped() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        let read = reads(active.request_history(0.0), "A1");
+        active.send_text("ls");
+        active.history_finished(read, Ok(history_of("A1", &["old"])));
+        assert!(active.history_grid().is_none());
+        assert_eq!(active.view.history, HistoryView::Live);
+    }
+
+    /// Each read has its own id: leaving and asking again on the same surface drops the
+    /// first answer.
+    #[test]
+    fn a_second_read_of_the_same_surface_drops_the_first_answer() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        let first = reads(active.request_history(0.0), "A1");
+        active.send_text("ls");
+        let second = reads(active.request_history(0.0), "A1");
+        assert_ne!(first, second);
+
+        active.history_finished(first, Ok(history_of("A1", &["stale", "x"])));
+        assert!(active.history_grid().is_none());
+        assert!(matches!(active.view.history, HistoryView::Loading { .. }));
+        active.history_finished(second, Ok(history_of("A1", &["fresh", "x"])));
+        assert_eq!(active.history_grid().unwrap().raw_rows(), ["fresh", "x"]);
+    }
+
+    #[test]
+    fn switching_surfaces_while_loading_drops_the_first_read() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        let first = reads(active.request_history(0.0), "A1");
+        active.select_surface("WS-A", "A2");
+        let second = reads(active.request_history(0.0), "A2");
+        active.history_finished(first, Ok(history_of("A1", &["a1", "x"])));
+        assert!(active.history_grid().is_none());
+        active.history_finished(second, Ok(history_of("A2", &["a2", "x"])));
+        assert_eq!(active.history_grid().unwrap().raw_rows(), ["a2", "x"]);
+    }
+
+    /// Read ids outlive the view's state, which starts fresh each time ACTIVE appears.
+    #[test]
+    fn a_read_from_an_earlier_appearance_is_dropped() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        let first = reads(active.request_history(0.0), "A1");
+        active.appear(&ws);
+        let second = reads(active.request_history(0.0), "A1");
+        assert!(second > first);
+        active.history_finished(first, Ok(history_of("A1", &["old", "x"])));
+        assert!(active.history_grid().is_none());
+    }
+
+    /// History never outlives its surface: a switch to a workspace with no surfaces, while
+    /// showing or loading, goes back to live, and a late answer is dropped.
+    #[test]
+    fn leaving_the_surface_for_none_ends_history() {
+        let mut ws = workspaces_with_an_empty_one();
+        let mut active = in_history(&ws);
+        ws.selected_id = Some("WS-C".to_owned());
+        active.observe(&ws);
+        assert_eq!(active.view.active_surface_id, None);
+        assert_eq!(active.view.history, HistoryView::Live);
+        assert!(active.history_grid().is_none());
+
+        let mut ws = workspaces_with_an_empty_one();
+        let mut active = showing_a1(&ws);
+        let read = reads(active.request_history(0.0), "A1");
+        ws.selected_id = Some("WS-C".to_owned());
+        active.observe(&ws);
+        assert_eq!(active.view.history, HistoryView::Live);
+        active.history_finished(read, Ok(history_of("A1", &["old", "x"])));
+        assert_eq!(active.view.history, HistoryView::Live, "the late answer");
+
+        // The message about the old surface goes too.
+        let mut ws = workspaces_with_an_empty_one();
+        let mut active = showing_a1(&ws);
+        let read = reads(active.request_history(0.0), "A1");
+        active.history_finished(read, Err(HistoryError::Failed("x".to_owned())));
+        assert!(active.input_feedback().is_some());
+        ws.selected_id = Some("WS-C".to_owned());
+        active.observe(&ws);
+        assert_eq!(active.input_feedback(), None);
+    }
+
+    #[test]
+    fn closing_the_shown_surface_with_no_fallback_ends_history() {
+        let mut ws = workspaces();
+        let mut active = in_history(&ws);
+        active.close_surface(&ws, "A1");
+        set_surfaces(&mut ws, "WS-A", Vec::new());
+        active.surface_closed(&ws, Ok(()));
+        assert_eq!(active.view.active_surface_id, None);
+        assert_eq!(active.view.history, HistoryView::Live);
+
+        // The same for a close that returns after ACTIVE appeared again.
+        let mut ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.close_surface(&ws, "A1");
+        active.appear(&ws);
+        assert_eq!(active.view.active_surface_id.as_deref(), Some("A2"));
+        let read = reads(active.request_history(0.0), "A2");
+        active.history_finished(read, Ok(history_of("A2", &["old", "x"])));
+        assert!(active.history_grid().is_some());
+        set_surfaces(&mut ws, "WS-A", Vec::new());
+        active.stale_close_finished(&ws, "A1", Ok(()));
+        assert_eq!(active.view.active_surface_id, None);
+        assert_eq!(active.view.history, HistoryView::Live);
+    }
+
+    /// A safety guard: a history grid shows only for the active surface.
+    #[test]
+    fn a_history_grid_shows_only_for_the_active_surface() {
+        let ws = workspaces();
+        let mut active = in_history(&ws);
+        active.view.active_surface_id = Some("A2".to_owned());
+        assert!(active.history_grid().is_none());
+    }
+
+    /// A subscription returning pins the live terminal to the bottom but does not end the
+    /// history view the user scrolled into.
+    #[test]
+    fn a_finished_subscription_keeps_history() {
+        let ws = workspaces();
+        let mut active = in_history(&ws);
+        let request = active.view.scroll_to_bottom_request;
+        active.subscribe_finished();
+        assert!(active.history_grid().is_some());
+        assert_eq!(
+            active.view.scroll_to_bottom_request,
+            request.wrapping_add(1)
+        );
+    }
+
+    /// The status line shows errors first, then the history note, then a plain input status.
+    #[test]
+    fn the_history_note_ranks_below_errors_and_above_input_status() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.surface.sync(&store_state("A1", 1, 5, &["only row"]));
+        let read = reads(active.request_history(0.0), "A1");
+        active.history_finished(read, Ok(plain_history("A1", &["only row"])));
+
+        active.surface.input_status = InputStatus::Sent("Sent ls".to_owned());
+        assert_eq!(active.input_feedback(), Some((NO_SCROLLBACK, false)));
+        active.surface.input_status = InputStatus::Failed("Send failed".to_owned());
+        assert_eq!(active.input_feedback(), Some(("Send failed", true)));
+        active.view.composer.error_message = Some("Composer".to_owned());
+        assert_eq!(active.input_feedback(), Some(("Composer", true)));
+        active.surface.subscription_error = Some("Subscription".to_owned());
+        assert_eq!(active.input_feedback(), Some(("Subscription", true)));
+
+        // A failed read is an error, still below the others.
+        let mut active = showing_a1(&ws);
+        let read = reads(active.request_history(0.0), "A1");
+        active.history_finished(read, Err(HistoryError::Failed("timeout".to_owned())));
+        active.surface.input_status = InputStatus::Sent("Sent ls".to_owned());
+        assert_eq!(
+            active.input_feedback(),
+            Some(("Couldn't load history (timeout)", true))
+        );
+        active.surface.input_status = InputStatus::Failed("Send failed".to_owned());
+        assert_eq!(active.input_feedback(), Some(("Send failed", true)));
+    }
+
+    #[test]
+    fn leaving_history_returns_to_live_at_the_bottom() {
+        let ws = workspaces();
+        let mut active = in_history(&ws);
+        let request = active.view.scroll_to_bottom_request;
+        active.leave_history();
+        assert!(active.history_grid().is_none());
+        assert_eq!(
+            active.view.scroll_to_bottom_request,
+            request.wrapping_add(1)
+        );
+        active.leave_history();
+        assert_eq!(
+            active.view.scroll_to_bottom_request,
+            request.wrapping_add(1),
+            "leaving the live view changes nothing"
+        );
+    }
+
+    /// Any input returns to live: a send, a submit, the mode switch, a new surface, and the
+    /// scroll-to-bottom button.
+    #[test]
+    fn input_and_surface_changes_leave_history() {
+        let ws = workspaces();
+        let leaves: [fn(&mut ActiveState) -> Vec<UiAction>; 6] = [
+            |a| a.send_text("x"),
+            |a| a.send_key(Key::Tab),
+            |a| a.submit_command(),
+            |a| {
+                a.toggle_input_mode();
+                Vec::new()
+            },
+            |a| a.select_surface("WS-A", "A2"),
+            |a| {
+                a.request_scroll_to_bottom();
+                Vec::new()
+            },
+        ];
+        for (index, leave) in leaves.iter().enumerate() {
+            let mut active = in_history(&ws);
+            leave(&mut active);
+            assert!(active.history_grid().is_none(), "case {index}");
+        }
+    }
+
+    #[test]
+    fn the_history_debug_output_has_no_rows() {
+        let ws = workspaces();
+        let active = in_history(&ws);
+        let debug = format!("{active:?}");
+        assert!(!debug.contains("old"), "{debug}");
+        assert!(debug.contains("<2 rows>"), "{debug}");
     }
 
     // MARK: surface store copy

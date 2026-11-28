@@ -78,7 +78,8 @@ fn harness_sized(
                     canvas.scroll_request,
                     &mut canvas.terminal,
                     true,
-                );
+                )
+                .clicked;
             },
             Canvas {
                 surface,

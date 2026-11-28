@@ -10,7 +10,9 @@ colors, with Departure Mono and Geist Mono type.
 
 It connects to the `cmux-relay` daemon that already runs on your Mac, on port 4399, as one
 more paired device. A phone and one or more Linux PCs can be connected at the same time.
-The relay needs no changes. The client reaches the relay over your Tailscale network, never
+The relay needs no changes. One optional feature, terminal history, uses
+`surface.read_history`, which only the relay fork adds; without it that feature stays off. The
+client reaches the relay over your Tailscale network, never
 the public internet. Note that the relay itself listens on all of the Mac's interfaces by
 default (`listen` in `relay.json`, default `0.0.0.0:4399`).
 
@@ -22,20 +24,10 @@ This is a community project. It is **not** built or endorsed by Manaflow, the ma
 
 ## Status
 
-**Pre-alpha. There is no usable app yet.**
-
-What exists today:
-
-- A Cargo workspace with four crates, a pinned toolchain (Rust 1.95.0, edition 2024), and CI.
-- `cmux-proto`, the wire contract, ported from the iOS app's SharedKit along with its Swift
-  tests, the relay's diff fixtures, and property tests for untrusted input.
-- `cmux-term`, `cmux-client`, and `cmux-remote` as empty skeletons. The `cmux-remote` binary
-  prints its version and exits.
-- Project documentation and licensing.
-
-What does not exist yet: the terminal parser, the relay connection, pairing, and every
-screen. The [Roadmap](#roadmap) lists the order they arrive in. Everything under
-[Features](#features) is planned.
+**Pre-alpha.** Built so far: the wire contract, the terminal parser, the relay connection
+with pairing and reconnect, the app shell with `--demo` mode, and the ACTIVE terminal view
+(M1 to M4), plus click-to-type and terminal history. INBOX and notifications, attachments and
+artifacts, and packaging (M5 to M7) are planned. The [Roadmap](#roadmap) lists the order.
 
 ---
 
@@ -313,10 +305,10 @@ A healthy relay start logs `starting cmux-relay on 0.0.0.0:4399`, then `listenin
 
 - [x] Baseline: Cargo workspace, pinned toolchain, CI, documentation
 - [x] `cmux-proto`: the wire contract, ported from the iOS app's SharedKit
-- [ ] M1: `cmux-term`, the ANSI row parser and cell grid
-- [ ] M2: `cmux-client`: pairing, WebSocket session, reconnect
-- [ ] M3: App shell: window, theme, tabs, Settings, Workspaces list, `--demo` mode
-- [ ] M4: ACTIVE terminal view: header, battery badge, surface chips, terminal canvas,
+- [x] M1: `cmux-term`, the ANSI row parser and cell grid
+- [x] M2: `cmux-client`: pairing, WebSocket session, reconnect
+- [x] M3: App shell: window, theme, tabs, Settings, Workspaces list, `--demo` mode
+- [x] M4: ACTIVE terminal view: header, battery badge, surface chips, terminal canvas,
       command composer, shortcut keys, keyboard passthrough
 - [ ] M5: INBOX and desktop notifications (D-Bus)
 - [ ] M6: Attachments (chunked upload) and terminal artifacts (image viewer)
