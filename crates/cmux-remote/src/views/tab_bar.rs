@@ -231,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn the_offset_never_leaves_the_screen() {
+    fn offset_is_clamped_to_the_inset() {
         // Swift bug: ContentView.swift:58 offsets 14 pt even with no bottom inset.
         assert_eq!(offset_y(34.0), 14.0);
         assert_eq!(offset_y(20.0), 14.0);

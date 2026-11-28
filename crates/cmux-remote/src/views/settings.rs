@@ -71,14 +71,13 @@ pub fn show(ui: &mut Ui, vm: &mut ViewModel, bottom_inset: f32, actions: &mut Ve
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            #[allow(clippy::cast_possible_truncation)]
-            let bottom = (40.0 + bottom_inset).round().clamp(0.0, 127.0) as i8;
+            ui.spacing_mut().item_spacing.y = 0.0;
             Frame::new()
                 .inner_margin(Margin {
                     left: 18,
                     right: 18,
                     top: 16,
-                    bottom,
+                    bottom: 40,
                 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -90,6 +89,8 @@ pub fn show(ui: &mut Ui, vm: &mut ViewModel, bottom_inset: f32, actions: &mut Ve
                     notifications_section(ui, vm, actions);
                     device_section(ui, actions);
                 });
+            // `.safeAreaInset(edge: .bottom)` for the floating tab bar.
+            ui.add_space(bottom_inset);
         });
 }
 
@@ -114,21 +115,22 @@ fn guide(ui: &mut Ui) {
 fn guide_step(ui: &mut Ui, number: usize, title: &str, detail: &str) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        Frame::new()
-            .fill(theme::SURFACE_SUNKEN)
-            .stroke(theme::hairline(theme::DIVIDER))
-            .corner_radius(theme::radius(theme::STEP_RADIUS))
-            .show(ui, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::hover());
-                widgets::display_mark(
-                    ui,
-                    rect.center(),
-                    &format!("{number:02}"),
-                    11.0,
-                    theme::ACCENT_GREEN,
-                );
-            });
+        widgets::bordered_frame(
+            theme::SURFACE_SUNKEN,
+            theme::DIVIDER,
+            theme::STEP_RADIUS,
+            Margin::ZERO,
+        )
+        .show(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::hover());
+            widgets::display_mark(
+                ui,
+                rect.center(),
+                &format!("{number:02}"),
+                11.0,
+                theme::ACCENT_GREEN,
+            );
+        });
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.add(
@@ -153,7 +155,9 @@ fn demo_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiAction>) {
         } else {
             (Icon::PlayRectangle, "[ TRY DEMO MODE ]", theme::ACCENT_BLUE)
         };
-        if widgets::action_button(ui, icon, label, ButtonColors::filled(fill), true).clicked() {
+        let button = widgets::action_button(ui, icon, label, ButtonColors::filled(fill), true);
+        widgets::accessibility_identifier(&button, "DemoModeToggle");
+        if button.clicked() {
             // `demoMode.toggle(); onReconnect()`.
             vm.settings.demo_mode = !on;
             actions.push(UiAction::SetDemoMode(!on));
@@ -202,15 +206,15 @@ fn connection_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiActio
                     .color(theme::MUTED),
             );
         });
-        if widgets::action_button(
+        let button = widgets::action_button(
             ui,
             Icon::ArrowClockwise,
             "[ SAVE AND RECONNECT ]",
             ButtonColors::filled(theme::ACCENT_GREEN),
             true,
-        )
-        .clicked()
-        {
+        );
+        widgets::accessibility_identifier(&button, "ReconnectButton");
+        if button.clicked() {
             // `onReconnect`: host and port are already stored.
             actions.push(UiAction::Reconnect);
         }
@@ -232,7 +236,9 @@ fn notifications_section(ui: &mut Ui, vm: &mut ViewModel, actions: &mut Vec<UiAc
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut on = vm.settings.local_notifications_enabled;
-                if widgets::toggle(ui, &mut on, "Local desktop notifications").changed() {
+                let toggle = widgets::toggle(ui, &mut on, "Local desktop notifications");
+                widgets::accessibility_identifier(&toggle, "LocalNotificationsEnabledToggle");
+                if toggle.changed() {
                     vm.settings.local_notifications_enabled = on;
                     actions.push(UiAction::SetLocalNotificationsEnabled(on));
                 }

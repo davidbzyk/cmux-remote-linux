@@ -3,7 +3,9 @@
 //! Both are under the SIL Open Font License 1.1; the license files sit next to the fonts in
 //! `assets/fonts/`. egui's own bundled fonts are not used. Characters these fonts lack, such
 //! as Korean, other CJK scripts, and emoji, come from the system font fallback that eframe
-//! installs at run time (its `system_fonts` feature).
+//! installs at run time (its `system_fonts` feature). Verified on Ubuntu with Noto CJK and
+//! DejaVu installed by the ignored test in `tests/fonts.rs`: Korean and Han came from Noto
+//! Sans CJK, and emoji from DejaVu Sans, in monochrome. Other systems are not verified.
 
 use std::sync::Arc;
 

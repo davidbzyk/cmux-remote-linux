@@ -21,11 +21,14 @@
     one to one from iOS points to egui points. iOS system colors (labels, fills, separator,
     system blue and red) are tokens too, for the system controls.
   - Fonts are bundled with `include_bytes!`. Characters they lack (Korean, CJK, emoji) come
-    from the system font fallback at run time. egui's own bundled fonts are not used.
+    from the system font fallback at run time. egui's own bundled fonts are not used. Verified
+    on Ubuntu by the ignored test in `tests/fonts.rs`: Korean and Han come from Noto Sans CJK,
+    emoji from DejaVu Sans in monochrome. Other systems are not verified.
   - SF Symbols have no Linux equivalent. Each icon the ported views use is drawn as a small
     vector shape in the theme colors.
-  - The splash reveals one line every 110 ms, waits 420 ms after READY, fades for 180 ms with
-    an ease-out curve, and blinks its caret every 380 ms. The screens build underneath it, so
+  - The splash reveals one line every 110 ms. After READY appears it holds for the 110 ms line
+    delay, then 420 ms, fades for 180 ms with an ease-out curve, and blinks its caret every
+    380 ms. The screens build underneath it, so
     the list's first refresh runs at launch. The content then fades in over 0.22 s.
     `--cmux-skip-splash` or `CMUX_SKIP_SPLASH=1` skips it.
   - The tab bar has four tabs (WORKSPACES, ACTIVE, INBOX, SETTINGS), shows the inbox unread
@@ -47,6 +50,12 @@
   - Layout by width: below 700 points the window is "compact" (phone), at or above it
     "regular" (iPad). The two lists keep the iOS single-column layout at both widths. The
     command deck for wide windows belongs to the ACTIVE view (M4).
+  - Both lists pad their content 40 pt at the bottom, then leave room for the floating tab
+    bar: the device inset, 8 pt, and the 70 pt bar (152 pt compact, 138 pt regular).
+  - A plain launch starts offline with demo mode off, as `cmux.demoMode` defaults to false;
+    `--demo` starts the demo sample.
+  - The three Settings controls carry the iOS accessibility identifiers (`DemoModeToggle`,
+    `ReconnectButton`, `LocalNotificationsEnabledToggle`) as AccessKit author ids.
   - Views never call the network. They push `UiAction` values; the caller drains them.
 - **Changed on purpose**: `docs/porting-map.md` lists every difference from Swift with its
   reason, and the Swift bugs the port fixes with their tests. In short:
@@ -63,7 +72,12 @@
     light appearance on the dark design, and the New Workspace name is cleared late.
 - **Tests**: egui_kittest tests for tab switching and its animation, the badge text and its
   `99+` cap, the splash, the filter, pull to refresh, the alerts, the action sheet in both size
-  classes, the sheet, and the Settings actions in Swift's order. PNG snapshots of each screen
+  classes, the sheet, and the Settings actions in Swift's order. Also: the launch defaults, the
+  empty state, the bottom padding of both lists in both size classes, a fresh list on
+  return, cancelling the action sheet, rename validation and its in-flight guard, the error
+  banner, the port stepper bounds, a 60-character name, the accessibility identifiers, and
+  the dark system colors as painted. `tests/fonts.rs` checks the system font fallback and is
+  ignored by default, since it needs installed fonts. PNG snapshots of each screen
   render through wgpu where a GPU or a software Vulkan driver exists; those tests are ignored by
   default.
 - **Out of scope**: wiring the `cmux-client` stores (after M2 merges), the ACTIVE view (M4),

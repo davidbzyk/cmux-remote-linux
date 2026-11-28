@@ -683,6 +683,7 @@ dependencies = [
  "cmux-term",
  "eframe",
  "egui_kittest",
+ "egui_system_font_provider",
  "log",
  "thiserror 2.0.21",
 ]

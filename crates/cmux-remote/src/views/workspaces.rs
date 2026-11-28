@@ -147,14 +147,14 @@ pub fn show(
     let output = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(pull_offset);
             Frame::new()
                 .inner_margin(Margin {
                     left: 18,
                     right: 18,
                     top: 16,
-                    // Content padding plus the floating tab bar.
-                    bottom: clamp_i8(40.0 + bottom_inset),
+                    bottom: 40,
                 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -169,6 +169,8 @@ pub fn show(
                         empty_state(ui);
                     }
                 });
+            // `.safeAreaInset(edge: .bottom)` for the floating tab bar.
+            ui.add_space(bottom_inset);
         });
 
     let viewport = output.inner_rect;
@@ -238,13 +240,6 @@ fn track_pull(
         pull.distance = 0.0;
         pull.release = Some((shown, now));
     }
-}
-
-fn clamp_i8(v: f32) -> i8 {
-    // Margins are small; anything larger saturates.
-    #[allow(clippy::cast_possible_truncation)]
-    let v = v.round().clamp(0.0, f32::from(i8::MAX)) as i8;
-    v
 }
 
 fn header(ui: &mut Ui, vm: &ViewModel, state: &mut WorkspacesUi) {
@@ -543,9 +538,18 @@ const SPACER_MIN: f32 = 8.0;
 /// The name's `.minimumScaleFactor(0.82)`.
 const NAME_MIN_SCALE: f32 = 0.82;
 
-/// The workspace name: 15 pt Geist Mono Medium on one line. Like SwiftUI's
-/// `.minimumScaleFactor(0.82)`, a name too wide for `max_width` first shrinks, down to 82%,
-/// and is then cut with `…`.
+/// `.minimumScaleFactor(0.82)`: the scale that fits text `natural_width` wide into
+/// `max_width`, never below 82%. Text that fits keeps its size.
+fn name_scale(natural_width: f32, max_width: f32) -> f32 {
+    if natural_width <= max_width {
+        1.0
+    } else {
+        (max_width / natural_width).max(NAME_MIN_SCALE)
+    }
+}
+
+/// The workspace name: 15 pt Geist Mono Medium on one line. A name too wide for `max_width`
+/// first shrinks by [`name_scale`] and is then cut with `…`.
 fn name_galley(ui: &Ui, name: &str, max_width: f32) -> std::sync::Arc<egui::Galley> {
     let natural = ui.fonts_mut(|f| {
         f.layout_no_wrap(
@@ -554,11 +558,10 @@ fn name_galley(ui: &Ui, name: &str, max_width: f32) -> std::sync::Arc<egui::Gall
             theme::INK,
         )
     });
-    let width = natural.size().x;
-    if width <= max_width {
+    let scale = name_scale(natural.size().x, max_width);
+    if scale >= 1.0 {
         return natural;
     }
-    let scale = (max_width / width).max(NAME_MIN_SCALE);
     ui.fonts_mut(|f| {
         let mut job = egui::text::LayoutJob::simple_singleline(
             name.to_owned(),
@@ -571,26 +574,27 @@ fn name_galley(ui: &Ui, name: &str, max_width: f32) -> std::sync::Arc<egui::Gall
 }
 
 fn error_banner(ui: &mut Ui, error: &str) {
-    Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(theme::hairline(theme::ERROR_BORDER))
-        .corner_radius(theme::radius(theme::ROW_RADIUS))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(theme::display("!", 11.0).color(theme::ACCENT_RED));
-                let mut job = egui::text::LayoutJob::simple(
-                    error.to_owned(),
-                    theme::mono_font(11.0, Weight::Regular),
-                    theme::ACCENT_RED,
-                    ui.available_width(),
-                );
-                job.wrap.max_rows = 3;
-                ui.label(job);
-            });
+    widgets::bordered_frame(
+        theme::SURFACE,
+        theme::ERROR_BORDER,
+        theme::ROW_RADIUS,
+        Margin::symmetric(12, 10),
+    )
+    .show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(theme::display("!", 11.0).color(theme::ACCENT_RED));
+            let mut job = egui::text::LayoutJob::simple(
+                error.to_owned(),
+                theme::mono_font(11.0, Weight::Regular),
+                theme::ACCENT_RED,
+                ui.available_width(),
+            );
+            job.wrap.max_rows = 3;
+            ui.label(job);
         });
+    });
 }
 
 fn empty_state(ui: &mut Ui) {
@@ -606,6 +610,8 @@ fn empty_state(ui: &mut Ui) {
             )
             .color(theme::MUTED),
         );
+        // `.padding(.vertical, 40)`: the 10 pt item spacing after the last line makes up the
+        // rest of the 40.
         ui.add_space(30.0);
     });
 }
@@ -717,6 +723,18 @@ mod tests {
         assert_eq!(names(" study "), ["Study-Bot"]);
         assert_eq!(names("-O"), ["infra-ops"]);
         assert!(names("zzz").is_empty());
+    }
+
+    #[test]
+    fn names_shrink_to_82_percent_at_most() {
+        // `.minimumScaleFactor(0.82)`: a name that fits keeps its size, a wider one scales
+        // down to fit, and one that would need less than 82% stops there.
+        assert_eq!(name_scale(100.0, 120.0), 1.0);
+        assert_eq!(name_scale(120.0, 120.0), 1.0);
+        assert!((name_scale(100.0, 90.0) - 0.9).abs() < 1e-6);
+        assert_eq!(name_scale(100.0, 82.0), NAME_MIN_SCALE);
+        assert_eq!(name_scale(600.0, 200.0), NAME_MIN_SCALE);
+        assert_eq!(name_scale(100.0, -5.0), NAME_MIN_SCALE);
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub fn show(ui: &mut Ui, vm: &ViewModel) {
                 ui.label(theme::display("[ inbox arrives in M5 ]", 13.0).color(theme::MUTED));
                 ui.label(
                     theme::mono(
-                        format!("{} unread", vm.inbox.unread_count),
+                        format!("{} unread", vm.inbox.unread_count()),
                         11.0,
                         Weight::Regular,
                     )

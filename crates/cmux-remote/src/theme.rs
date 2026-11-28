@@ -77,7 +77,7 @@ pub const TOGGLE_KNOB: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 /// The dimming UIKit puts behind alerts, action sheets, and sheets: black at about 40%.
 pub const BACKDROP: Color32 = Color32::from_black_alpha(102);
 
-// iOS system colors in the dark appearance, Apple's published values. The Swift app reaches
+// iOS system colors in the dark appearance. The Swift app reaches
 // them through system controls: alerts, action sheets, sheets, Stepper, Toggle, and the
 // refresh control. The port always uses the dark appearance; `docs/porting-map.md` explains
 // why (a Swift bug).
@@ -87,7 +87,7 @@ pub const SYSTEM_LABEL: Color32 = Color32::WHITE;
 /// `UIColor.secondaryLabel`: #EBEBF5 at 60%.
 pub const SYSTEM_SECONDARY_LABEL: Color32 =
     Color32::from_rgba_unmultiplied_const(0xEB, 0xEB, 0xF5, 153);
-/// `UIColor.tertiaryLabel`: #EBEBF5 at 30%. Disabled stepper segments.
+/// `UIColor.tertiaryLabel`: #EBEBF5 at 30%. Disabled stepper glyphs and the sheet grabber.
 pub const SYSTEM_TERTIARY_LABEL: Color32 =
     Color32::from_rgba_unmultiplied_const(0xEB, 0xEB, 0xF5, 77);
 /// `UIColor.placeholderText`: #EBEBF5 at 30%. Text field placeholders; the iPhone
@@ -99,8 +99,10 @@ pub const SYSTEM_BLUE: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
 pub const SYSTEM_RED: Color32 = Color32::from_rgb(0xFF, 0x45, 0x3A);
 /// `UIColor.systemGray`: the refresh control's spinner.
 pub const SYSTEM_GRAY: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x93);
-/// `UIColor.separator`: #545458 at 65%.
-pub const SYSTEM_SEPARATOR: Color32 = Color32::from_rgba_unmultiplied_const(0x54, 0x54, 0x58, 166);
+/// `UIColor.separator` in the dark appearance: #545458 at 60%. Apple publishes no numbers for
+/// it; this is the value Flutter's `CupertinoColors.separator` uses. Not measured from a
+/// capture.
+pub const SYSTEM_SEPARATOR: Color32 = Color32::from_rgba_unmultiplied_const(0x54, 0x54, 0x58, 153);
 /// `UIColor.systemFill`: #787880 at 36%. The off track of a switch.
 pub const SYSTEM_FILL: Color32 = Color32::from_rgba_unmultiplied_const(0x78, 0x78, 0x80, 92);
 /// `UIColor.quaternarySystemFill`: #767680 at 18%. The stepper background.
@@ -121,7 +123,8 @@ pub const HARD_SHADOW: Color32 = Color32::from_black_alpha(179);
 
 /// Corner radius of keycaps, buttons, inputs, and icon buttons.
 pub const KEYCAP_RADIUS: u8 = 6;
-/// Corner radius of workspace cards, the filter bar, and the error banner.
+/// Corner radius of workspace cards, the filter bar, the error banner, and the tab bar's
+/// selected-tab highlight.
 pub const ROW_RADIUS: u8 = 8;
 /// Corner radius of Settings sections.
 pub const SECTION_RADIUS: u8 = 10;
@@ -206,7 +209,8 @@ pub enum SystemWeight {
 }
 
 /// The stand-in for SF Pro, the iOS system font in alerts, action sheets, and sheet titles.
-/// SF Pro may not be shipped outside Apple platforms, so Geist Mono takes its place.
+/// Apple's license for SF Pro grants its use only for mock-ups of interfaces for Apple's own
+/// operating systems, so the app cannot ship it; Geist Mono takes its place.
 pub fn system_font(size: f32, weight: SystemWeight) -> FontId {
     match weight {
         SystemWeight::Regular => mono_font(size, Weight::Regular),

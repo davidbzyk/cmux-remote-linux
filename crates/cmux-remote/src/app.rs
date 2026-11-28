@@ -10,7 +10,7 @@ use crate::cli::Options;
 use crate::layout::SizeClass;
 use crate::sample;
 use crate::theme;
-use crate::view_model::{Tab, TestNotificationStatus, UiAction, ViewModel};
+use crate::view_model::{Tab, TestNotificationStatus, UiAction, ViewModel, WorkspaceActivity};
 use crate::views::active::{self, ActiveEvent};
 use crate::views::drawer::{self, Sheet};
 use crate::views::splash::SplashState;
@@ -81,6 +81,17 @@ impl CmuxApp {
         Self::new(sample::demo(), options, ActionMode::Local)
     }
 
+    /// The shell a launch opens. `cmux.demoMode` defaults to off (`CmuxRemoteApp.swift:18`),
+    /// so a plain launch starts offline with no workspaces; `--demo` starts the demo sample.
+    /// Both apply actions locally until the stores are wired in.
+    pub fn launch(options: &Options) -> Self {
+        if options.demo {
+            Self::sample(options)
+        } else {
+            Self::new(ViewModel::default(), options, ActionMode::Local)
+        }
+    }
+
     /// The selected tab.
     pub fn tab(&self) -> Tab {
         self.tab
@@ -102,6 +113,14 @@ impl CmuxApp {
     /// result if it has changed.
     pub fn settings_appearance(&self) -> u64 {
         self.appearance(Tab::Settings)
+    }
+
+    /// How many times Workspaces has appeared. The rename and close ids and the error banner
+    /// are `@State` on the Swift list, so a rename or close that finishes after the list was
+    /// left and reopened changes nothing there. Note this number when the action starts, and
+    /// drop its result if it has changed.
+    pub fn workspaces_appearance(&self) -> u64 {
+        self.appearance(Tab::Workspaces)
     }
 
     /// Takes the actions the views emitted since the last call.
@@ -195,7 +214,7 @@ impl CmuxApp {
                 &mut bar,
                 screen,
                 self.tab,
-                self.vm.inbox.unread_count,
+                self.vm.inbox.unread_count(),
                 switch,
                 hide,
             ) && tab != self.tab
@@ -227,7 +246,10 @@ impl CmuxApp {
         *self.appearances.entry(tab.title()).or_insert(0) += 1;
         match tab {
             Tab::Workspaces => {
+                // The list's `@State` starts over: the filter, the pending dialogs, the
+                // rename and close in flight, and the error banner.
                 self.workspaces_ui = WorkspacesUi::default();
+                self.vm.workspace_activity = WorkspaceActivity::default();
                 // `.task { await store.refresh() }`.
                 self.actions.push(UiAction::RefreshWorkspaces);
             }
@@ -333,9 +355,7 @@ pub fn run(options: Options) -> eframe::Result {
         native_options(),
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
-            let mut app = CmuxApp::sample(&options);
-            app.vm.settings.demo_mode = options.demo || app.vm.settings.demo_mode;
-            Ok(Box::new(app))
+            Ok(Box::new(CmuxApp::launch(&options)))
         }),
     )
 }

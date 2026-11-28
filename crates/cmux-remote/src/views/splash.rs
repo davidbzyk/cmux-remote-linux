@@ -1,7 +1,8 @@
 //! The boot splash, ported from `ios/CmuxRemote/UI/SplashView.swift`.
 //!
-//! A fake boot log reveals one line every 110 ms. After READY it waits 420 ms, fades out for
-//! 180 ms, and reports that it is done. The caret blinks every 380 ms.
+//! A fake boot log reveals one line every 110 ms. READY, the last line, is also followed by
+//! the 110 ms line delay; then the splash waits 420 ms more, fades out for 180 ms, and reports
+//! that it is done. The caret blinks every 380 ms.
 
 use eframe::egui::{self, Color32, Ui};
 
@@ -10,7 +11,7 @@ use crate::theme::{self, Weight};
 
 /// Delay between revealed lines, in seconds.
 pub const PER_LINE_DELAY: f64 = 0.110;
-/// Pause after the last line, in seconds.
+/// Pause after the line delay that follows READY, in seconds.
 pub const POST_READY_DELAY: f64 = 0.420;
 /// Fade-out before the splash reports it is done, in seconds.
 pub const CROSSFADE_DELAY: f64 = 0.180;

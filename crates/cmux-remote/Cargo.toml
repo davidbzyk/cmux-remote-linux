@@ -27,6 +27,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true
+egui_system_font_provider.workspace = true
 
 [lints]
 workspace = true

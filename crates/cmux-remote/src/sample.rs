@@ -84,9 +84,11 @@ pub fn demo() -> ViewModel {
         surfaces.insert(
             (*id).to_owned(),
             rows.iter()
-                .map(|(sid, title)| SurfaceRow {
+                .enumerate()
+                .map(|(index, (sid, title))| SurfaceRow {
                     id: (*sid).to_owned(),
                     title: (*title).to_owned(),
+                    index: i64::try_from(index).unwrap_or(i64::MAX),
                 })
                 .collect(),
         );
@@ -105,7 +107,6 @@ pub fn demo() -> ViewModel {
         },
         workspace_activity: WorkspaceActivity::default(),
         inbox: InboxSummary {
-            unread_count: DEMO_UNREAD.len(),
             unread_by_workspace,
         },
         settings: SettingsState {
@@ -167,7 +168,18 @@ pub fn apply(vm: &mut ViewModel, action: &UiAction) {
         UiAction::SetHost(host) => vm.settings.host.clone_from(host),
         UiAction::SetPort(port) => vm.settings.port = *port,
         // There is no session to tear down; the sample stays as it is.
-        UiAction::Reconnect => {}
+        UiAction::Reconnect => {
+            // `bootstrap()`: demo mode loads the demo; otherwise the relay would be dialed,
+            // and until the stores are wired in there is none.
+            let fresh = if vm.settings.demo_mode {
+                demo()
+            } else {
+                ViewModel::default()
+            };
+            vm.workspaces = fresh.workspaces;
+            vm.workspace_activity = fresh.workspace_activity;
+            vm.inbox = fresh.inbox;
+        }
         UiAction::SetLocalNotificationsEnabled(on) => {
             vm.settings.local_notifications_enabled = *on;
         }
@@ -188,9 +200,7 @@ pub fn apply(vm: &mut ViewModel, action: &UiAction) {
 
 /// `NotificationStore.markWorkspaceSeen`: clears one workspace's unread count.
 fn mark_workspace_seen(inbox: &mut InboxSummary, workspace_id: &str) {
-    if let Some(count) = inbox.unread_by_workspace.remove(workspace_id) {
-        inbox.unread_count = inbox.unread_count.saturating_sub(count);
-    }
+    inbox.unread_by_workspace.remove(workspace_id);
 }
 
 #[cfg(test)]
@@ -219,7 +229,7 @@ mod tests {
             ]
         );
         assert_eq!(vm.workspaces.surface_count("WS-DEMO-1"), 3);
-        assert_eq!(vm.inbox.unread_count, 3);
+        assert_eq!(vm.inbox.unread_count(), 3);
         assert_eq!(vm.workspaces.connection, ConnectionState::Connected);
     }
 
@@ -233,7 +243,7 @@ mod tests {
             },
         );
         assert_eq!(vm.workspaces.selected_id.as_deref(), Some("WS-DEMO-1"));
-        assert_eq!(vm.inbox.unread_count, 2);
+        assert_eq!(vm.inbox.unread_count(), 2);
         assert!(!vm.inbox.unread_by_workspace.contains_key("WS-DEMO-1"));
     }
 
@@ -266,5 +276,37 @@ mod tests {
             },
         );
         assert_eq!(vm.workspaces.workspaces.len(), 7);
+    }
+
+    #[test]
+    fn reconnect_bootstraps_demo_mode_or_goes_offline() {
+        // `bootstrap()` loads the demo when `cmux.demoMode` is on (CmuxRemoteApp.swift:123).
+        // With it off there is no relay to reach until the stores are wired in.
+        let mut vm = ViewModel::default();
+        vm.settings.host = "my-mac".to_owned();
+        apply(&mut vm, &UiAction::SetDemoMode(true));
+        apply(&mut vm, &UiAction::Reconnect);
+        assert_eq!(vm.workspaces, demo().workspaces);
+        assert_eq!(vm.inbox, demo().inbox);
+        assert_eq!(vm.settings.host, "my-mac");
+        assert!(vm.settings.demo_mode);
+
+        apply(&mut vm, &UiAction::SetDemoMode(false));
+        apply(&mut vm, &UiAction::Reconnect);
+        assert_eq!(vm.workspaces, WorkspacesState::default());
+        assert_eq!(vm.inbox, InboxSummary::default());
+        assert_eq!(vm.settings.host, "my-mac");
+    }
+
+    #[test]
+    fn demo_surfaces_carry_their_cmux_index() {
+        let vm = demo();
+        let indexes: Vec<_> = vm
+            .workspaces
+            .surfaces("WS-DEMO-1")
+            .iter()
+            .map(|s| s.index)
+            .collect();
+        assert_eq!(indexes, [0, 1, 2]);
     }
 }

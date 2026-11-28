@@ -3,10 +3,14 @@
 
 use cmux_remote::app::{ActionMode, CmuxApp};
 use cmux_remote::cli::{self, Command, Options};
-use cmux_remote::view_model::{Tab, UiAction};
-use cmux_remote::views::splash;
+use cmux_remote::layout::SizeClass;
+use cmux_remote::view_model::{ConnectionState, Tab, UiAction, WorkspaceActivity, WorkspaceRow};
+use cmux_remote::views::{splash, tab_bar};
 use cmux_remote::{sample, theme};
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, accesskit::Role, pos2};
+use eframe::egui::{
+    Color32, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect,
+    Shape, TouchPhase, accesskit::Role, pos2, vec2,
+};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -21,8 +25,12 @@ fn skip_splash() -> Options {
 }
 
 fn harness_with(app: CmuxApp, width: f32) -> Harness<'static, CmuxApp> {
+    harness_sized(app, width, 860.0)
+}
+
+fn harness_sized(app: CmuxApp, width: f32, height: f32) -> Harness<'static, CmuxApp> {
     Harness::builder()
-        .with_size([width, 860.0])
+        .with_size([width, height])
         // Two simulated seconds: sheet presentations take about 0.6 s each way.
         .with_max_steps(8)
         .with_context_setup(theme::install)
@@ -135,7 +143,7 @@ fn the_tab_bar_hides_on_active_and_back_returns() {
     assert!(harness.query_by_label("Settings").is_none());
     assert!(harness.query_by_label_contains("unread inbox").is_none());
     // Selecting marks the workspace seen in the local reducer.
-    assert_eq!(harness.state().vm.inbox.unread_count, 2);
+    assert_eq!(harness.state().vm.inbox.unread_count(), 2);
 
     harness.get_by_label("Back").click();
     harness.run();
@@ -196,13 +204,20 @@ fn the_inbox_badge_shows_the_unread_count() {
 #[test]
 fn the_inbox_badge_caps_at_99_plus() {
     let mut vm = sample::demo();
-    vm.inbox.unread_count = 150;
+    vm.inbox
+        .unread_by_workspace
+        .insert("WS-DEMO-1".to_owned(), 148);
     let mut harness = harness_with(CmuxApp::new(vm, &skip_splash(), ActionMode::Queue), WIDE);
     harness.run();
     let badge = harness.get_by_label("150 unread inbox notifications");
     assert_eq!(badge.value().as_deref(), Some("99+"));
 
-    harness.state_mut().vm.inbox.unread_count = 99;
+    harness
+        .state_mut()
+        .vm
+        .inbox
+        .unread_by_workspace
+        .insert("WS-DEMO-1".to_owned(), 97);
     harness.run();
     let badge = harness.get_by_label("99 unread inbox notifications");
     assert_eq!(badge.value().as_deref(), Some("99"));
@@ -211,7 +226,7 @@ fn the_inbox_badge_caps_at_99_plus() {
 #[test]
 fn the_inbox_badge_is_hidden_without_unread() {
     let mut vm = sample::demo();
-    vm.inbox.unread_count = 0;
+    vm.inbox.unread_by_workspace.clear();
     let mut harness = harness_with(CmuxApp::new(vm, &skip_splash(), ActionMode::Queue), WIDE);
     harness.run();
     assert!(harness.query_by_label_contains("unread inbox").is_none());
@@ -565,6 +580,390 @@ fn the_test_notification_reports_both_paths() {
     click_scrolled(&mut harness, "[ SEND TEST NOTIFICATION ]");
     harness.get_by_label("local: sent, arriving in Inbox shortly");
     harness.get_by_label("round-trip: failed: relay disconnected");
+}
+
+#[test]
+fn a_plain_launch_is_offline_and_demo_starts_the_sample() {
+    // `@AppStorage("cmux.demoMode")` defaults to false (CmuxRemoteApp.swift:18).
+    let plain = CmuxApp::launch(&skip_splash());
+    assert!(!plain.vm.settings.demo_mode);
+    assert_eq!(
+        plain.vm.workspaces.connection,
+        ConnectionState::Disconnected
+    );
+    assert!(plain.vm.workspaces.workspaces.is_empty());
+
+    let demo = CmuxApp::launch(&Options {
+        demo: true,
+        skip_splash: true,
+    });
+    assert!(demo.vm.settings.demo_mode);
+    assert_eq!(demo.vm.workspaces.connection, ConnectionState::Connected);
+    assert_eq!(demo.vm.workspaces, sample::demo().workspaces);
+}
+
+#[test]
+fn an_empty_list_shows_the_empty_state() {
+    let mut vm = sample::demo();
+    vm.workspaces.workspaces.clear();
+    let mut harness = harness_with(CmuxApp::new(vm, &skip_splash(), ActionMode::Queue), NARROW);
+    harness.run();
+    harness.get_by_label("[ no workspaces ]");
+    harness.get_by_label("pull to refresh; check relay connection");
+}
+
+/// Scrolls whatever is under `at` to its end with the mouse wheel.
+fn scroll_to_end(harness: &mut Harness<'_, CmuxApp>, at: Pos2) {
+    harness.event(Event::PointerMoved(at));
+    harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0.0, -100_000.0),
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run();
+}
+
+#[test]
+fn the_lists_end_40_pt_above_the_tab_bar_inset() {
+    // Both lists pad their content 40 pt at the bottom (WorkspaceListView.swift:84,
+    // SettingsView.swift:185), and ContentView insets them for the floating bar: the device
+    // inset, 8 pt, and the 70 pt bar (ContentView.swift:52-61). That is 152 pt in a compact
+    // window and 138 pt in a regular one, more than an egui margin can hold.
+    const HEIGHT: f32 = 400.0;
+    for (width, size_class) in [(NARROW, SizeClass::Compact), (WIDE, SizeClass::Regular)] {
+        let reserved = tab_bar::reserved_height(size_class);
+        let mut vm = sample::demo();
+        vm.workspaces.workspaces.clear();
+        let app = CmuxApp::new(vm, &skip_splash(), ActionMode::Queue);
+        let mut harness = harness_sized(app, width, HEIGHT);
+        harness.run();
+        scroll_to_end(&mut harness, pos2(width / 2.0, 120.0));
+        // The empty state's own 40 pt of vertical padding (WorkspaceListView.swift:79) comes
+        // first.
+        let text = harness.get_by_label("pull to refresh; check relay connection");
+        let gap = HEIGHT - text.rect().bottom();
+        assert!(
+            (gap - (40.0 + 40.0 + reserved)).abs() < 1.0,
+            "workspaces, width {width}: {gap}"
+        );
+
+        harness.get_by_label("Settings").click();
+        harness.run();
+        scroll_to_end(&mut harness, pos2(width / 2.0, 120.0));
+        // The device section's 14 pt padding comes first.
+        let button = harness.get_by_label("[ UNPAIR THIS DEVICE ]");
+        let gap = HEIGHT - button.rect().bottom();
+        assert!(
+            (gap - (14.0 + 40.0 + reserved)).abs() < 1.0,
+            "settings, width {width}: {gap}"
+        );
+    }
+}
+
+#[test]
+fn returning_to_workspaces_starts_the_list_fresh() {
+    // ContentView rebuilds WorkspaceListView on every tab switch, so its `@State` (the filter,
+    // the rename and close ids, and the error) starts over, and its `.task` refreshes once.
+    let mut harness = queued(WIDE);
+    harness.get_by_label("Filter workspaces").click();
+    harness.run();
+    harness.get_by_label("Filter workspaces").type_text("agent");
+    harness.run();
+    harness.state_mut().vm.workspace_activity = WorkspaceActivity {
+        renaming_workspace_id: Some("WS-DEMO-1".to_owned()),
+        closing_workspace_id: Some("WS-DEMO-2".to_owned()),
+        action_error: Some("rename failed".to_owned()),
+    };
+    let before = harness.state().workspaces_appearance();
+    harness.get_by_label("Settings").click();
+    // The busy card spins until the crossfade has shown Settings.
+    harness.run_steps(8);
+    harness.run();
+    assert!(harness.state_mut().drain_actions().is_empty());
+
+    harness.get_by_label("Workspaces").click();
+    harness.run();
+    assert_eq!(
+        harness.state_mut().drain_actions(),
+        [UiAction::RefreshWorkspaces]
+    );
+    assert_eq!(harness.state().workspaces_appearance(), before + 1);
+    assert_eq!(
+        harness.state().vm.workspace_activity,
+        WorkspaceActivity::default()
+    );
+    let filter = harness.get_by_label("Filter workspaces");
+    assert_eq!(filter.value().unwrap_or_default(), "");
+    harness.get_by_label("study-bot");
+    assert!(harness.query_by_label("rename failed").is_none());
+}
+
+#[test]
+fn cancelling_the_close_sheet_emits_nothing() {
+    // Cancel exists only in a compact window; Escape works in both.
+    for (width, how) in [(NARROW, "Cancel"), (NARROW, "Escape"), (WIDE, "Escape")] {
+        let mut harness = queued(width);
+        harness.get_by_label("Close workspace study-bot").click();
+        harness.run();
+        if how == "Cancel" {
+            harness.get_by_label("Cancel").click();
+        } else {
+            harness.key_press(Key::Escape);
+        }
+        harness.run();
+        assert!(
+            harness.query_by_label("Close study-bot").is_none(),
+            "{how} at {width}"
+        );
+        assert!(
+            harness.state_mut().drain_actions().is_empty(),
+            "{how} at {width}"
+        );
+        assert_eq!(
+            harness.state().vm.workspace_activity.closing_workspace_id,
+            None,
+            "{how} at {width}"
+        );
+    }
+}
+
+/// Opens Rename for `name`, replaces the field with `title`, and taps Rename.
+fn rename(harness: &mut Harness<'_, CmuxApp>, name: &str, title: &str) {
+    harness
+        .get_by_label(&format!("Rename workspace {name}"))
+        .click();
+    harness.run_steps(4);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.run_steps(1);
+    if title.is_empty() {
+        harness.key_press(Key::Backspace);
+    } else {
+        harness
+            .get_by_role_and_label(Role::TextInput, "Rename Workspace")
+            .type_text(title);
+    }
+    harness.run_steps(1);
+    harness.get_by_label("Rename").click();
+    harness.run_steps(2);
+}
+
+#[test]
+fn a_blank_rename_emits_nothing() {
+    for title in ["", "   "] {
+        let mut harness = queued(WIDE);
+        rename(&mut harness, "agent-lab", title);
+        harness.run();
+        assert!(harness.query_by_label("Rename").is_none(), "{title:?}");
+        assert!(harness.state_mut().drain_actions().is_empty(), "{title:?}");
+        assert_eq!(
+            harness.state().vm.workspace_activity.renaming_workspace_id,
+            None
+        );
+    }
+}
+
+#[test]
+fn a_padded_rename_is_trimmed() {
+    let mut harness = queued(WIDE);
+    rename(&mut harness, "agent-lab", "  agents  ");
+    assert_eq!(
+        harness.state_mut().drain_actions(),
+        [UiAction::RenameWorkspace {
+            workspace_id: "WS-DEMO-1".to_owned(),
+            title: "agents".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn a_second_rename_while_one_runs_is_dropped() {
+    // `guard renamingWorkspaceId == nil else { return }` (WorkspaceListView.swift:224).
+    let mut harness = queued(WIDE);
+    rename(&mut harness, "agent-lab", "agents");
+    assert_eq!(harness.state_mut().drain_actions().len(), 1);
+    rename(&mut harness, "study-bot", "bots");
+    assert!(harness.state_mut().drain_actions().is_empty());
+    assert_eq!(
+        harness
+            .state()
+            .vm
+            .workspace_activity
+            .renaming_workspace_id
+            .as_deref(),
+        Some("WS-DEMO-1")
+    );
+}
+
+#[test]
+fn a_new_rename_clears_the_action_error() {
+    // `workspaceActionError = nil` before the rename starts (WorkspaceListView.swift:225).
+    let mut harness = queued(WIDE);
+    harness.state_mut().vm.workspace_activity.action_error =
+        Some("rename failed: timed out".to_owned());
+    harness.run();
+    harness.get_by_label("rename failed: timed out");
+    rename(&mut harness, "agent-lab", "agents");
+    assert_eq!(harness.state().vm.workspace_activity.action_error, None);
+    assert!(harness.query_by_label("rename failed: timed out").is_none());
+}
+
+#[test]
+fn the_port_stepper_stops_at_its_bounds() {
+    // `Stepper(value: $port, in: 1024...65535)` (SettingsView.swift:70).
+    for (port, minus, plus) in [
+        (1024, true, false),
+        (65535, false, true),
+        (4399, false, false),
+    ] {
+        let mut vm = sample::demo();
+        vm.settings.port = port;
+        let mut harness = harness_with(CmuxApp::new(vm, &skip_splash(), ActionMode::Queue), WIDE);
+        harness.run();
+        harness.get_by_label("Settings").click();
+        harness.run();
+        harness.get_by_label("Increment port").scroll_to_me();
+        harness.run();
+        let disabled = |label: &str| harness.get_by_label(label).accesskit_node().is_disabled();
+        assert_eq!(disabled("Decrement port"), minus, "port {port}");
+        assert_eq!(disabled("Increment port"), plus, "port {port}");
+    }
+}
+
+#[test]
+fn a_60_character_name_stays_inside_its_card() {
+    let long = "release-candidate-build-pipeline-for-the-linux-desktop-port-";
+    assert_eq!(long.chars().count(), 60);
+    let mut vm = sample::demo();
+    vm.workspaces.workspaces.insert(
+        0,
+        WorkspaceRow {
+            id: "WS-LONG".to_owned(),
+            name: long.to_owned(),
+            index: 0,
+        },
+    );
+    let mut harness = harness_with(CmuxApp::new(vm, &skip_splash(), ActionMode::Queue), NARROW);
+    harness.run();
+    let row = harness.get_by_label(long).rect();
+    let rename = harness
+        .get_by_label(&format!("Rename workspace {long}"))
+        .rect();
+    assert!((row.width() - card_width(&harness)).abs() < 1.0, "{row:?}");
+    assert!(
+        row.right() + 10.0 <= rename.left() + 0.5,
+        "{row:?} {rename:?}"
+    );
+}
+
+#[test]
+fn settings_carry_the_ios_accessibility_identifiers() {
+    let mut harness = local(WIDE);
+    harness.get_by_label("Settings").click();
+    harness.run();
+    for (id, label) in [
+        ("DemoModeToggle", "[ EXIT DEMO MODE ]"),
+        ("ReconnectButton", "[ SAVE AND RECONNECT ]"),
+        (
+            "LocalNotificationsEnabledToggle",
+            "Local desktop notifications",
+        ),
+    ] {
+        let node = harness.get_by(move |node| node.author_id() == Some(id));
+        assert_eq!(
+            node.accesskit_node().label().as_deref(),
+            Some(label),
+            "{id}"
+        );
+    }
+}
+
+/// Every shape painted in the last frame, with nested lists flattened.
+fn painted(harness: &Harness<'_, CmuxApp>) -> Vec<Shape> {
+    fn flatten(shape: &Shape, out: &mut Vec<Shape>) {
+        if let Shape::Vec(shapes) = shape {
+            for s in shapes {
+                flatten(s, out);
+            }
+        } else {
+            out.push(shape.clone());
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &harness.output().shapes {
+        flatten(&clipped.shape, &mut out);
+    }
+    out
+}
+
+fn has_fill(shapes: &[Shape], rect: Rect, fill: Color32) -> bool {
+    shapes.iter().any(|s| match s {
+        Shape::Rect(r) => r.fill == fill && r.rect.distance_to_pos(rect.center()) == 0.0,
+        _ => false,
+    })
+}
+
+fn text_color(shapes: &[Shape], text: &str) -> Option<Color32> {
+    shapes.iter().find_map(|s| match s {
+        Shape::Text(t) if t.galley.text() == text => t
+            .galley
+            .job
+            .sections
+            .first()
+            .map(|section| section.format.color),
+        _ => None,
+    })
+}
+
+#[test]
+fn system_controls_paint_in_the_dark_appearance() {
+    // Swift bug (SettingsView.swift:55, :70, :106): system controls follow the device
+    // appearance. The port paints them with the dark values whatever the desktop theme.
+    let mut harness = local(WIDE);
+    harness.get_by_label("Settings").click();
+    harness.run();
+    harness
+        .get_by_label("Local desktop notifications")
+        .scroll_to_me();
+    harness.run();
+    let switch = harness.get_by_label("Local desktop notifications").rect();
+    assert!(has_fill(&painted(&harness), switch, theme::SYSTEM_FILL));
+
+    let mut harness = queued(WIDE);
+    harness.get_by_label("New workspace").click();
+    harness.run();
+    let field = harness
+        .get_by_role_and_label(Role::TextInput, "New Workspace")
+        .rect();
+    let shapes = painted(&harness);
+    assert!(has_fill(&shapes, field, theme::SYSTEM_ALERT_FILL));
+    assert_eq!(
+        text_color(&shapes, "New Workspace"),
+        Some(theme::SYSTEM_LABEL)
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    harness.get_by_label("Close workspace study-bot").click();
+    harness.run();
+    let destructive = harness.get_by_label("Close study-bot").rect();
+    assert!(has_fill(
+        &painted(&harness),
+        destructive,
+        theme::SYSTEM_ALERT_FILL
+    ));
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    harness.get_by_label("study-bot").click();
+    harness.run();
+    harness.get_by_label("Surfaces").click();
+    harness.run();
+    assert_eq!(
+        text_color(&painted(&harness), "surfaces"),
+        Some(theme::SYSTEM_LABEL)
+    );
 }
 
 /// Scrolls the node with `label` into view, then clicks it.

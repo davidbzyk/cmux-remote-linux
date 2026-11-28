@@ -16,6 +16,14 @@ fn describe(response: &Response, kind: Role, label: &str, enabled: bool) {
     response.widget_info(move || WidgetInfo::labeled(kind, enabled, label.clone()));
 }
 
+/// Gives a widget the identifier the iOS view sets with `.accessibilityIdentifier`, so UI
+/// tests can find it by the same name. AccessKit carries it as the node's author id.
+pub fn accessibility_identifier(response: &Response, identifier: &'static str) {
+    response
+        .ctx
+        .accesskit_node_builder(response.id, |node| node.set_author_id(identifier));
+}
+
 /// Lays out one line of text that is cut with `…` when it is wider than `max_width`, the way
 /// SwiftUI's `lineLimit(1)` truncates.
 fn one_line(
@@ -108,13 +116,30 @@ pub fn section<R>(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui) -
         .inner
 }
 
+/// The hairline width as a margin, in whole points.
+const HAIRLINE_MARGIN: i8 = 1;
+
+/// A frame with a hairline border drawn inside its `padding`, as SwiftUI draws
+/// `.padding(p).overlay(RoundedRectangle(…).strokeBorder(…, lineWidth: 1))`: the content sits
+/// `padding` from the outer edge. egui adds the stroke outside the inner margin, so the margin
+/// is the padding less the hairline. A zero padding gives a negative margin, which draws the
+/// border over the content's outer point, like `.frame(…).overlay(strokeBorder)`.
+pub fn bordered_frame(fill: Color32, border: Color32, corner: u8, padding: Margin) -> Frame {
+    Frame::new()
+        .fill(fill)
+        .stroke(theme::hairline(border))
+        .corner_radius(theme::radius(corner))
+        .inner_margin(Margin {
+            left: padding.left - HAIRLINE_MARGIN,
+            right: padding.right - HAIRLINE_MARGIN,
+            top: padding.top - HAIRLINE_MARGIN,
+            bottom: padding.bottom - HAIRLINE_MARGIN,
+        })
+}
+
 /// A surface panel with a hairline border, 14 pt padding, and the given corner radius.
 pub fn panel_frame(corner: u8) -> Frame {
-    Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(theme::hairline(theme::DIVIDER))
-        .corner_radius(theme::radius(corner))
-        .inner_margin(Margin::same(14))
+    bordered_frame(theme::SURFACE, theme::DIVIDER, corner, Margin::same(14))
 }
 
 /// `cmuxCard`: a surface card with a hairline border and a soft shadow.
@@ -421,34 +446,34 @@ pub fn text_field(
     style: &FieldStyle,
     leading: Option<(&str, Color32)>,
 ) -> Response {
-    Frame::new()
-        .fill(style.fill)
-        .stroke(theme::hairline(style.border))
-        .corner_radius(theme::radius(style.corner))
-        .inner_margin(Margin::symmetric(style.padding_x, 0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_height(style.height);
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if let Some((prefix, color)) = leading {
-                    ui.label(theme::display(prefix, 14.0).color(color));
-                }
-                let edit = TextEdit::singleline(text)
-                    .hint_text(RichText::new(style.hint.clone()).font(style.font.clone()))
-                    .font(style.font.clone())
-                    .text_color(style.text)
-                    .frame(Frame::NONE)
-                    .desired_width(f32::INFINITY);
-                let response = ui.add(edit);
-                let label = style.label.clone();
-                response
-                    .widget_info(move || WidgetInfo::labeled(Role::TextInput, true, label.clone()));
-                response
-            })
-            .inner
+    bordered_frame(
+        style.fill,
+        style.border,
+        style.corner,
+        Margin::symmetric(style.padding_x, 0),
+    )
+    .show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.set_height(style.height);
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if let Some((prefix, color)) = leading {
+                ui.label(theme::display(prefix, 14.0).color(color));
+            }
+            let edit = TextEdit::singleline(text)
+                .hint_text(RichText::new(style.hint.clone()).font(style.font.clone()))
+                .font(style.font.clone())
+                .text_color(style.text)
+                .frame(Frame::NONE)
+                .desired_width(f32::INFINITY);
+            let response = ui.add(edit);
+            let label = style.label.clone();
+            response.widget_info(move || WidgetInfo::labeled(Role::TextInput, true, label.clone()));
+            response
         })
         .inner
+    })
+    .inner
 }
 
 /// Size of a switch, measured from the iOS 26 switch in
@@ -683,6 +708,23 @@ pub fn divider_stroke() -> Stroke {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bordered_frames_keep_the_border_inside_the_padding() {
+        // `.padding(14).overlay(strokeBorder(lineWidth: 1))` is 14 pt from edge to content.
+        assert_eq!(f32::from(HAIRLINE_MARGIN), theme::HAIRLINE_WIDTH);
+        let frame = bordered_frame(
+            theme::SURFACE,
+            theme::DIVIDER,
+            theme::SECTION_RADIUS,
+            Margin::symmetric(12, 10),
+        );
+        let total = frame.total_margin();
+        assert_eq!((total.left, total.right), (12.0, 12.0));
+        assert_eq!((total.top, total.bottom), (10.0, 10.0));
+        let flush = bordered_frame(theme::SURFACE, theme::DIVIDER, 4, Margin::ZERO);
+        assert_eq!(flush.total_margin().sum(), Vec2::ZERO);
+    }
 
     #[test]
     fn badge_caps_at_99_plus() {

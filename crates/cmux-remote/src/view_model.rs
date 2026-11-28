@@ -41,6 +41,8 @@ pub struct SurfaceRow {
     pub id: String,
     /// Display title.
     pub title: String,
+    /// Zero-based position in its workspace; the list is kept sorted on it.
+    pub index: i64,
 }
 
 /// What the Workspaces list and the drawer read from `WorkspaceStore`.
@@ -71,6 +73,13 @@ impl WorkspacesState {
     pub fn surface_count(&self, workspace_id: &str) -> usize {
         self.surfaces(workspace_id).len()
     }
+
+    /// Stores one workspace's surfaces sorted by `index`, as `refreshSurfaces` does.
+    pub fn set_surfaces(&mut self, workspace_id: &str, mut surfaces: Vec<SurfaceRow>) {
+        surfaces.sort_by_key(|s| s.index);
+        self.surfaces_by_workspace_id
+            .insert(workspace_id.to_owned(), surfaces);
+    }
 }
 
 /// Workspace actions in flight, and the last failure.
@@ -91,10 +100,16 @@ pub struct WorkspaceActivity {
 /// What the views read from `NotificationStore`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InboxSummary {
-    /// `unreadCount`: the tab bar badge.
-    pub unread_count: usize,
     /// `unreadByWorkspace`: the badge on each workspace card.
     pub unread_by_workspace: BTreeMap<String, usize>,
+}
+
+impl InboxSummary {
+    /// `unreadCount`, the tab bar badge: the sum of the per-workspace counts, as
+    /// `NotificationStore` computes it.
+    pub fn unread_count(&self) -> usize {
+        self.unread_by_workspace.values().sum()
+    }
 }
 
 /// The state of one test-notification line in Settings.
@@ -357,5 +372,35 @@ mod tests {
     fn surface_count_is_zero_for_unknown_workspaces() {
         let state = WorkspacesState::default();
         assert_eq!(state.surface_count("nope"), 0);
+    }
+
+    fn surface(id: &str, index: i64) -> SurfaceRow {
+        SurfaceRow {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            index,
+        }
+    }
+
+    #[test]
+    fn surfaces_are_kept_in_cmux_order() {
+        // `refreshSurfaces` stores `payload.surfaces.sorted { $0.index < $1.index }`.
+        let mut state = WorkspacesState::default();
+        state.set_surfaces(
+            "WS",
+            vec![surface("c", 2), surface("a", 0), surface("b", 1)],
+        );
+        let ids: Vec<_> = state.surfaces("WS").iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_unread_count_is_the_sum_of_the_workspace_counts() {
+        // `unreadCount = unreadByWorkspace.values.reduce(0, +)` (NotificationStore.swift:53).
+        let mut inbox = InboxSummary::default();
+        assert_eq!(inbox.unread_count(), 0);
+        inbox.unread_by_workspace.insert("WS-1".to_owned(), 2);
+        inbox.unread_by_workspace.insert("WS-2".to_owned(), 3);
+        assert_eq!(inbox.unread_count(), 5);
     }
 }
