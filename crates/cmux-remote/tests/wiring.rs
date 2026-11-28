@@ -223,9 +223,11 @@ fn configured_relay() -> Setup<'static> {
 }
 
 #[test]
-fn a_plain_launch_ends_in_swifts_no_host_error() {
-    // `bootstrapOnce` sets the missing-host error (CmuxRemoteApp.swift:153), then the
-    // list's first refresh fails on the offline dispatch and its error is what stays.
+fn a_plain_launch_ends_in_the_offline_error() {
+    // `bootstrapOnce` sets the missing-host error (CmuxRemoteApp.swift:153-155), then the
+    // list's first refresh fails on the offline dispatch and overwrites it
+    // (WorkspaceStore.swift:40-41). Swift prints that error as `rpc(code: "offline", …)`;
+    // Linux prints `offline: …` (cmux-client divergence 9).
     let mut wired = Wired::start(Setup::default());
     wired.wait_until("the offline error", |w| {
         w.connection() == ConnectionState::Error(OFFLINE.to_owned())

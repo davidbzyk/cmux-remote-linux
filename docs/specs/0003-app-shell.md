@@ -53,10 +53,12 @@
   - Both lists pad their content 40 pt at the bottom, then leave room for the floating tab
     bar: the device inset, 8 pt, and the 70 pt bar (152 pt compact, 138 pt regular).
   - Demo mode is off on a plain launch, as `cmux.demoMode` defaults to false. With no host
-    saved, the launch ends where Swift's does: `bootstrapOnce` sets the missing-host error,
-    then the list's first refresh fails on the offline dispatch, so Settings shows
+    saved, the launch ends in the offline error, as Swift's does: `bootstrapOnce` sets the
+    missing-host error, then the list's first refresh fails on the offline dispatch and
+    overwrites it (`WorkspaceStore.swift:40-41`). Settings shows
     `error: offline: Configure Mac host in Settings` and the Workspaces header says
-    `needs attention`. `--demo` starts demo mode on the demo dispatch. Both were settled
+    `needs attention`. Swift prints the same error as `rpc(code: "offline", message: …)`
+    (`cmux-client` row 9 in the porting map). `--demo` starts demo mode on the demo dispatch. Both were settled
     when the stores were wired in (`docs/specs/0005-wiring.md`).
   - The three Settings controls carry the iOS accessibility identifiers (`DemoModeToggle`,
     `ReconnectButton`, `LocalNotificationsEnabledToggle`) as AccessKit author ids.

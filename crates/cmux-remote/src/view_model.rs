@@ -30,7 +30,8 @@ pub type WorkspacesState = cmux_client::stores::WorkspaceState;
 ///
 /// In Swift these are `@State` on `WorkspaceListView`, cleared when the awaited store call
 /// returns. Here the view sets the id when it emits the action; the caller clears it and sets
-/// `action_error` (`String(describing: error)`) when the call finishes.
+/// `action_error` to the error's `Display` text when the call finishes, where Swift shows
+/// `String(describing: error)` (see `docs/porting-map.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkspaceActivity {
     /// The workspace whose rename is running.
@@ -183,8 +184,8 @@ impl SettingsState {
         };
     }
 
-    /// The round trip's task finished: `Ok` when cmux accepted it, or the error text
-    /// (`String(describing: error)`).
+    /// The round trip's task finished: `Ok` when cmux accepted it, or the error's `Display`
+    /// text, where Swift shows `String(describing: error)`.
     pub fn finish_round_trip(&mut self, outcome: Result<(), String>) {
         self.round_trip_status = match outcome {
             Ok(()) => TestNotificationStatus::Sent,

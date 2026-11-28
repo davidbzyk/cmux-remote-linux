@@ -520,9 +520,9 @@ impl AppController {
 
 impl AppInner {
     /// Clears the session and resets the stores, the synchronous half of Swift's `reconnect`
-    /// and `disconnect`, then installs fresh offline stores. Also starts a new generation and stops the old session preparing
-    /// credentials at once, so neither a queued bootstrap nor a registration in flight can
-    /// pair again behind an unpair. Returns the new generation.
+    /// and `disconnect`, then installs fresh offline stores. Also starts a new generation and
+    /// stops the old session preparing credentials at once, so neither a queued bootstrap nor
+    /// a registration in flight can pair again behind an unpair. Returns the new generation.
     fn forget_session(&self) -> (Option<LiveRelaySession>, u64) {
         let mut state = lock(&self.state);
         state.generation = state.generation.wrapping_add(1);
