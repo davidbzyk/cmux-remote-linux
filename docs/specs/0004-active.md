@@ -27,7 +27,8 @@
     the view's `@State` that store results update (active workspace and surface, composer,
     input mode, live echo, scroll request, surface action in flight and its error). The
     `@State` part starts fresh each time ACTIVE appears, as SwiftUI rebuilds the view.
-    Focus, zoom, scroll offset and the selection controller live in the egui view.
+    Focus, zoom, scroll offset and the selection controller live in the egui view. Since
+    0006 the store-owned part is a per-frame copy of the `cmux-client` stores.
   - Store calls are new `UiAction` variants appended to the enum. Methods on `ActiveState`
     take store results and return the follow-up actions, so the flows (subscribe the first
     surface, consume the preferred surface, create, close, switch workspace) stay testable.
@@ -40,7 +41,8 @@
     the 14-key deck needs a window at least 700 pt wide and wider than tall.
   - Demo mode answers as `DemoRPCDispatch` does: sends succeed and show `› Sent …`, and the
     grid does not echo typed text. Demo screens drop personal data (`you@my-mac`,
-    `100.x.y.z`).
+    `100.x.y.z`). Since 0006 the answers come from `cmux-client`'s `DemoRpcDispatch`
+    through the stores.
 - **Changed on purpose** (each row is in `docs/porting-map.md`):
   - No software keyboard: the keyboard height is 0, and focus no longer moves the terminal
     insets. On iOS focus moves only the terminal's insets; the header and the chips stay.
@@ -67,4 +69,5 @@
   LIVE mode, are ignored by default.
 - **Out of scope**: the artifact control slot and attachments (M6; placeholders sit where
   Swift puts them), the inbox and notification opens that set the preferred surface (M5), the
-  UIKit gesture arbitration, and wiring the M2 stores.
+  UIKit gesture arbitration, and wiring the M2 stores (done in
+  [0006](0006-active-wiring.md)).

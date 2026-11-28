@@ -65,9 +65,12 @@
     line, and nothing echoes into the grid.
 - **Changed on purpose** (each in `docs/porting-map.md`): the one ACTIVE lane serializes
   calls that Swift lets overlap after they reach the relay in order; the grid is a parsed
-  copy of the store's raw rows, kept current with row diffs.
+  copy of the store's raw rows, kept current with row diffs. Swift bug fixed: a create or
+  close that returns after ACTIVE appeared again no longer subscribes the store, which left
+  the terminal showing one surface under another's chip.
 - **Tests**: wired tests on `cmux_client::testing::FakeRelay`, which gains `push` (with a
-  test) to send a frame to the app:
+  test) to send a frame to the app, and now follows only an accepted `surface.subscribe`
+  with the demo screen:
   - opening ACTIVE subscribes and the `screen.full` push paints the rows;
   - a CMD submit records `surface.send_text` then `surface.send_key`;
   - a LIVE key records `surface.send_key`;
@@ -75,7 +78,9 @@
   - closing the active surface falls back to the next one through the store;
   - the battery badge shows the store's battery;
   - the status line goes Sending…, then Sent, then the failure text;
-  - a checksum mismatch asks for `surface.read_text`.
+  - a checksum mismatch asks for `surface.read_text`;
+  - a refused subscribe shows the store's error over a blank terminal;
+  - a create that returns after ACTIVE appeared again changes nothing.
   - `tests/active.rs` runs on the wired `--demo` app, or on the plain shell where a test
     only checks the queued actions. Unit tests cover the grid sync (rebuild on a new epoch
     or store, a diff that keeps the epoch, no work on an unchanged store) and the battery
