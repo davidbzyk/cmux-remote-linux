@@ -28,6 +28,7 @@ const HOST: &str = "127.0.0.1";
 const CONFIGURED: &str = "host = \"127.0.0.1\"\nport = 4399\n";
 const OFFLINE: &str = "offline: Configure Mac host in Settings";
 const DENIED: &str = "This Tailscale account is not allowed by the Mac relay.";
+const MISSING_HOST: &str = "Enter the Mac Tailscale address in Settings.";
 
 /// A directory under the system temp dir, removed on drop.
 struct TempDir(PathBuf);
@@ -114,6 +115,10 @@ impl Wired {
     fn saved(&mut self) -> AppConfig {
         self.wait_until("the settings writer", |w| w.app().settings_written());
         AppConfig::load(&self.config_path()).unwrap()
+    }
+
+    fn activity(&self) -> &cmux_remote::view_model::WorkspaceActivity {
+        &self.app().shell().vm.workspace_activity
     }
 
     fn connection(&self) -> ConnectionState {
@@ -375,7 +380,23 @@ fn save_and_reconnect_persists_and_reconnects() {
     assert_eq!(wired.saved().host, HOST);
     assert_eq!(wired.app().controller().options().host, HOST);
     wired.wait_for_demo_workspaces();
-    assert_eq!(wired.relay.requests(), ["POST /v1/devices/me/register"]);
+    // Pairing comes first, then the socket's first call lists the workspaces.
+    let requests = wired.relay.requests();
+    assert_eq!(
+        requests.first().map(String::as_str),
+        Some("POST /v1/devices/me/register")
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.as_str() == "POST /v1/devices/me/register")
+            .count(),
+        1
+    );
+    assert_eq!(
+        wired.relay.methods().first().map(String::as_str),
+        Some("workspace.list")
+    );
 }
 
 #[test]
@@ -394,6 +415,29 @@ fn try_demo_mode_writes_the_flag() {
     wired.click_scrolled("[ TRY DEMO MODE ]");
     assert!(wired.saved().demo_mode);
     wired.wait_for_demo_workspaces();
+}
+
+#[test]
+fn leaving_demo_with_no_host_shows_no_workspaces() {
+    // The demo stores used to stay behind (a Swift bug, CmuxRemoteApp.swift:284-297), so the
+    // next refresh listed the demo workspaces as a connected Mac.
+    let mut wired = Wired::start(Setup {
+        config: Some("demo_mode = true\n"),
+        ..Setup::default()
+    });
+    wired.wait_for_demo_workspaces();
+    wired.open_settings();
+    wired.click_scrolled("[ EXIT DEMO MODE ]");
+    wired.wait_until("the missing-host error", |w| {
+        w.connection() == ConnectionState::Error(MISSING_HOST.to_owned())
+    });
+    wired.open_workspaces();
+    wired.wait_until("the offline error", |w| {
+        w.connection() == ConnectionState::Error(OFFLINE.to_owned())
+    });
+    wired.wait_until("every action to report", |w| w.app().pending_actions() == 0);
+    assert!(wired.workspace_names().is_empty());
+    assert!(!wired.has_label("relay connected"));
 }
 
 #[test]
@@ -656,5 +700,117 @@ fn with_local_banners_off_the_test_requests_none() {
             .stores()
             .notifications
             .read(|n| n.items.iter().any(|r| r.title == "cmux test notification"))
+    );
+}
+
+#[test]
+fn a_close_removes_the_workspace() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    wired.click("Close workspace study-bot");
+    wired.click("Close study-bot");
+    wired.wait_until("study-bot gone", |w| {
+        !w.workspace_names().contains(&"study-bot".to_owned())
+            && w.activity().closing_workspace_id.is_none()
+    });
+    assert_eq!(wired.activity().action_error, None);
+    assert!(
+        wired
+            .relay
+            .methods()
+            .contains(&"workspace.close".to_owned())
+    );
+}
+
+#[test]
+fn a_close_failure_shows_the_banner_and_clears_the_id() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    wired.relay.fail("workspace.close", "busy", "try later");
+    wired.click("Close workspace study-bot");
+    wired.click("Close study-bot");
+    wired.wait_until("the close to fail", |w| w.activity().action_error.is_some());
+    assert_eq!(wired.activity().closing_workspace_id, None);
+    assert_eq!(
+        wired.activity().action_error.as_deref(),
+        Some("busy: try later")
+    );
+    assert!(wired.has_label("busy: try later"));
+    assert!(wired.workspace_names().contains(&"study-bot".to_owned()));
+}
+
+#[test]
+fn an_older_refresh_does_not_end_the_spinner_of_a_newer_one() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    wired.wait_until("every action to report", |w| w.app().pending_actions() == 0);
+    let first = wired.relay.hold_next("workspace.list");
+    let second = wired.relay.hold_next("workspace.list");
+    wired.harness.key_press(Key::F5);
+    wired.wait_until("the first held refresh", |_| first.started());
+    wired.harness.key_press(Key::F5);
+    wired.wait_until("the second held refresh", |_| second.started());
+    assert!(wired.activity().refreshing);
+
+    first.release();
+    wired.wait_until("the first refresh to report", |w| {
+        w.app().pending_actions() == 1
+    });
+    assert!(wired.activity().refreshing, "the newer refresh still runs");
+
+    second.release();
+    wired.wait_until("the second refresh to report", |w| {
+        w.app().pending_actions() == 0
+    });
+    assert!(!wired.activity().refreshing);
+}
+
+#[test]
+fn a_stale_rename_does_not_clobber_a_newer_one() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    let first = wired.relay.hold_next("workspace.rename");
+    let second = wired.relay.hold_next("workspace.rename");
+    wired.rename("agent-lab", "agents");
+    wired.wait_until("the first held rename", |_| first.started());
+
+    wired.open_settings();
+    wired.open_workspaces();
+    wired.rename("study-bot", "bots");
+    wired.wait_until("the second held rename", |_| second.started());
+    first.release();
+    wired.wait_until("the first rename to report", |w| {
+        w.app().pending_actions() <= 1
+    });
+    wired.harness.run_steps(2);
+    assert_eq!(
+        wired.activity().renaming_workspace_id.as_deref(),
+        Some("WS-DEMO-2")
+    );
+    second.release();
+    wired.wait_until("the second rename to finish", |w| {
+        w.activity().renaming_workspace_id.is_none() && w.has_label("bots")
+    });
+}
+
+#[test]
+fn a_create_adds_the_typed_workspace() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    wired.click("New workspace");
+    wired
+        .harness
+        .get_by_role_and_label(Role::TextInput, "New Workspace")
+        .type_text("scratch");
+    wired.harness.run_steps(1);
+    wired.click("Create");
+    wired.wait_until("scratch listed", |w| {
+        w.workspace_names().contains(&"scratch".to_owned())
+    });
+    assert!(
+        wired
+            .relay
+            .methods()
+            .contains(&"workspace.create".to_owned())
     );
 }
