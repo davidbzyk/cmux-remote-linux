@@ -32,6 +32,7 @@ use active::{ActiveJob, ActivePending, CallResult};
 use faults::{Faults, StartupGate, stopped};
 use writer::{ConfigWriter, SaveReport};
 
+use crate::active_state::TerminalSurface;
 use crate::app::CmuxApp;
 use crate::cli::Options;
 use crate::view_model::{
@@ -278,16 +279,11 @@ impl Wiring {
             .workspace
             .read(|state| vm.workspaces.clone_from(state));
         stores.notifications.read(|state| vm.inbox.copy_from(state));
-        // ACTIVE: the terminal parses the store's rows only when its screen changed.
-        if !self
-            .synced_surface
-            .as_ref()
-            .is_some_and(|synced| synced.same_store(&stores.surface))
-        {
-            vm.active.surface.invalidate();
-            self.synced_surface = Some(stores.surface.clone());
-        }
-        stores.surface.read(|state| vm.active.surface.sync(state));
+        copy_surface(
+            &mut self.synced_surface,
+            &stores.surface,
+            &mut vm.active.surface,
+        );
         vm.active.battery = stores.host_status.battery();
         vm.settings.credential_status = self
             .controller
@@ -687,6 +683,24 @@ impl Wiring {
     }
 }
 
+/// Copies `store` into ACTIVE's terminal, which parses the store's rows only when its screen
+/// changed. A store other than `synced`, the one last copied, starts its epochs over, so the
+/// grid is rebuilt from it.
+fn copy_surface(
+    synced: &mut Option<SurfaceStore>,
+    store: &SurfaceStore,
+    surface: &mut TerminalSurface,
+) {
+    if !synced
+        .as_ref()
+        .is_some_and(|synced| synced.same_store(store))
+    {
+        surface.invalidate();
+        *synced = Some(store.clone());
+    }
+    store.read(|state| surface.sync(state));
+}
+
 /// An input send's result, as ACTIVE takes it.
 async fn input(
     send: impl Future<Output = Result<(), cmux_client::rpc::RpcCallError>>,
@@ -770,6 +784,34 @@ fn test_runtime() -> tokio::runtime::Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reconnect or the demo installs a new surface store, whose epochs start over: even
+    /// with the same screen showing, the grid is rebuilt and the selection dropped.
+    #[test]
+    fn a_new_surface_store_rebuilds_the_grid_even_with_the_same_screen() {
+        let store = || {
+            SurfaceStore::new(
+                Arc::new(cmux_client::dispatch::OfflineRpcDispatch::new()),
+                ChangeNotifier::none(),
+            )
+        };
+        let (first, second) = (store(), store());
+        assert_eq!(
+            first.snapshot(),
+            second.snapshot(),
+            "the same-looking screen"
+        );
+        let mut synced = None;
+        let mut vm = ViewModel::default();
+        copy_surface(&mut synced, &first, &mut vm.active.surface);
+        let epoch = vm.active.surface.grid.selection_epoch_id();
+        copy_surface(&mut synced, &first, &mut vm.active.surface);
+        assert_eq!(vm.active.surface.grid.selection_epoch_id(), epoch);
+
+        copy_surface(&mut synced, &second, &mut vm.active.surface);
+        assert_ne!(vm.active.surface.grid.selection_epoch_id(), epoch);
+        assert!(synced.is_some_and(|synced| synced.same_store(&second)));
+    }
 
     #[test]
     fn an_unset_port_shows_the_default() {
