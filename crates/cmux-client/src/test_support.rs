@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::{AuthCredentials, AuthError, CredentialPreparer};
 use crate::retrier::SleepFn;
@@ -62,12 +62,12 @@ impl CredentialPreparer for ScriptedPreparer {
 }
 
 /// `CredentialRetryGate` / `WSClientReconnectGate`: records each requested delay and holds
-/// the sleeper until the test releases it.
+/// the sleeper until the test releases it. A release with no live sleeper does nothing.
 #[derive(Clone)]
 pub(crate) struct SleepGate {
     waits_tx: mpsc::UnboundedSender<Duration>,
     waits_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Duration>>>,
-    releases: Arc<Semaphore>,
+    sleepers: Arc<Mutex<VecDeque<oneshot::Sender<()>>>>,
 }
 
 impl SleepGate {
@@ -76,19 +76,18 @@ impl SleepGate {
         Self {
             waits_tx,
             waits_rx: Arc::new(tokio::sync::Mutex::new(waits_rx)),
-            releases: Arc::new(Semaphore::new(0)),
+            sleepers: Arc::default(),
         }
     }
 
     pub(crate) fn sleep_fn(&self) -> SleepFn {
         let gate = self.clone();
         Arc::new(move |delay| {
-            let gate = gate.clone();
+            let (tx, rx) = oneshot::channel();
+            lock(&gate.sleepers).push_back(tx);
+            let _ = gate.waits_tx.send(delay);
             Box::pin(async move {
-                let _ = gate.waits_tx.send(delay);
-                if let Ok(permit) = gate.releases.acquire().await {
-                    permit.forget();
-                }
+                let _ = rx.await;
             })
         })
     }
@@ -105,7 +104,12 @@ impl SleepGate {
     }
 
     pub(crate) fn release(&self) {
-        self.releases.add_permits(1);
+        let mut sleepers = lock(&self.sleepers);
+        while let Some(sleeper) = sleepers.pop_front() {
+            if sleeper.send(()).is_ok() {
+                return;
+            }
+        }
     }
 }
 

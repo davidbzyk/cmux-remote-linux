@@ -11,7 +11,9 @@ pub mod credentials;
 pub mod endpoint;
 pub mod http;
 pub mod retrier;
+pub mod rpc;
 mod util;
+pub mod ws;
 
 #[cfg(test)]
 mod test_support;
