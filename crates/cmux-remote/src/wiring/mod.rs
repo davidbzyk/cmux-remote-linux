@@ -29,7 +29,7 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use active::{ActiveJob, ActiveLane, ActivePending, CallResult};
-use faults::{Faults, INTERNAL_ERROR, StartupGate};
+use faults::{Faults, StartupGate, stopped};
 use writer::{ConfigWriter, SaveReport};
 
 use crate::app::CmuxApp;
@@ -318,7 +318,7 @@ impl Wiring {
                     continue;
                 }
                 // The reporting task ended without a result: the runtime is shutting down.
-                Err(TryRecvError::Closed) => Err(INTERNAL_ERROR.to_owned()),
+                Err(TryRecvError::Closed) => Err(stopped(pending.kind.what())),
             };
             self.finish(shell, pending.kind, pending.appearance, outcome);
         }
@@ -371,7 +371,7 @@ impl Wiring {
             }
             ActiveJob::Create { workspace_id } => vm.active.surface_created(
                 &workspace_id,
-                outcome.and_then(|id| id.ok_or_else(|| INTERNAL_ERROR.to_owned())),
+                outcome.and_then(|id| id.ok_or_else(|| stopped(ActiveJob::CREATE))),
             ),
             ActiveJob::Close => vm.active.surface_closed(&vm.workspaces, outcome.map(drop)),
         };

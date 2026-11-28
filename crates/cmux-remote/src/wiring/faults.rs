@@ -14,7 +14,13 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// The text that starts every internal-error message.
-pub const INTERNAL_ERROR: &str = "internal error";
+const INTERNAL_ERROR: &str = "internal error";
+
+/// The internal-error message for `what`, which stopped by panicking or at shutdown: the
+/// banner's words, which a screen also shows for its own call.
+pub(crate) fn stopped(what: &str) -> String {
+    format!("{INTERNAL_ERROR}: {what} stopped unexpectedly. Restart cmux-remote.")
+}
 
 /// Records background tasks that panicked, for the internal-error banner. Cheap to clone.
 #[derive(Clone)]
@@ -39,9 +45,7 @@ impl Faults {
     /// Logs that `what` panicked and raises the banner.
     pub(crate) fn report(&self, what: &str) {
         log::error!("{what} panicked");
-        self.banner.send_replace(Some(format!(
-            "{INTERNAL_ERROR}: {what} stopped unexpectedly. Restart cmux-remote."
-        )));
+        self.banner.send_replace(Some(stopped(what)));
         self.notifier.notify();
     }
 
@@ -60,7 +64,7 @@ impl Faults {
     }
 
     /// Waits for an action's task and gives the text the shell shows for its result. A panic
-    /// is reported and becomes an internal error.
+    /// is reported and becomes the banner's message.
     pub(crate) async fn outcome<E: ToString>(
         &self,
         what: &str,
@@ -68,7 +72,7 @@ impl Faults {
     ) -> Result<(), String> {
         match self.watch(what, task).await {
             Some(result) => result.map_err(|error| error.to_string()),
-            None => Err(INTERNAL_ERROR.to_owned()),
+            None => Err(stopped(what)),
         }
     }
 
@@ -86,7 +90,7 @@ impl Faults {
         match self.watch("a workspace refresh", task).await {
             Some(()) => Ok(()),
             None => {
-                let message = format!("{INTERNAL_ERROR}: the refresh stopped");
+                let message = stopped("a workspace refresh");
                 workspace.set_connection(ConnectionState::Error(message.clone()));
                 Err(message)
             }
@@ -193,6 +197,23 @@ mod tests {
         }
     }
 
+    /// A call that panics reports the banner's words to its screen too.
+    #[test]
+    fn an_action_that_panics_reports_the_banners_words() {
+        let runtime = test_runtime();
+        let handle = runtime.handle().clone();
+        let faults = Faults::new(ChangeNotifier::none());
+        let task = handle.spawn(async { panic!("secret row text") });
+
+        let outcome: Result<(), String> =
+            runtime.block_on(faults.outcome::<String>("a workspace rename", task));
+
+        let message =
+            "internal error: a workspace rename stopped unexpectedly. Restart cmux-remote.";
+        assert_eq!(outcome, Err(message.to_owned()));
+        assert_eq!(faults.banner().as_deref(), Some(message));
+    }
+
     #[test]
     fn a_refresh_that_panics_leaves_an_error_not_connecting() {
         let runtime = test_runtime();
@@ -202,7 +223,9 @@ mod tests {
 
         let outcome = runtime.block_on(faults.refresh(&handle, workspace.clone()));
 
-        let message = "internal error: the refresh stopped".to_owned();
+        let message =
+            "internal error: a workspace refresh stopped unexpectedly. Restart cmux-remote."
+                .to_owned();
         assert_eq!(outcome, Err(message.clone()));
         assert_eq!(workspace.connection(), ConnectionState::Error(message));
         assert!(faults.banner().is_some());

@@ -14,7 +14,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 
-use super::faults::{Faults, INTERNAL_ERROR};
+use super::faults::{Faults, stopped};
 use crate::view_model::TypedText;
 
 /// What an ACTIVE call returns: the new surface's id for a create, nothing for the others.
@@ -40,6 +40,9 @@ pub(super) enum ActiveJob {
 }
 
 impl ActiveJob {
+    /// What a create is, for the internal-error banner.
+    pub(super) const CREATE: &'static str = "a surface create";
+
     /// What the call is, for the internal-error banner.
     fn what(&self) -> &'static str {
         match self {
@@ -48,7 +51,7 @@ impl ActiveJob {
             ActiveJob::RefreshSurfaces { .. } => "a surface list refresh",
             ActiveJob::Input => "a terminal send",
             ActiveJob::Submit { .. } => "a command submit",
-            ActiveJob::Create { .. } => "a surface create",
+            ActiveJob::Create { .. } => Self::CREATE,
             ActiveJob::Close => "a surface close",
         }
     }
@@ -64,12 +67,12 @@ pub(super) struct ActivePending {
 
 impl ActivePending {
     /// The result, once the call has returned. A call that ended without one, because it
-    /// panicked or the runtime is shutting down, reports an internal error.
+    /// panicked or the runtime is shutting down, reports the banner's message.
     pub(super) fn take(&mut self) -> Option<CallResult> {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Closed) => Some(Err(INTERNAL_ERROR.to_owned())),
+            Err(TryRecvError::Closed) => Some(Err(stopped(self.job.what()))),
         }
     }
 }

@@ -18,7 +18,7 @@ use cmux_client::config::{AppConfig, ConfigError};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use super::faults::INTERNAL_ERROR;
+use super::faults::stopped;
 
 /// What the writer has done so far.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -109,7 +109,7 @@ impl ConfigWriter {
                     let outcome = match saved {
                         Ok(Ok(moved)) => Ok(moved),
                         Ok(Err(error)) => Err(error.to_string()),
-                        Err(_) => Err(format!("{INTERNAL_ERROR}: the settings save stopped")),
+                        Err(_) => Err(stopped("the settings save")),
                     };
                     reports.send_modify(|report| {
                         report.written = version;
