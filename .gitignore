@@ -1,0 +1,17 @@
+# Build output
+/target/
+**/*.rs.bk
+
+# Worktrees live inside the repo but are never committed
+/.worktrees/
+
+# Local agent and editor state
+/.claude/
+/.idea/
+/.vscode/
+*.swp
+.DS_Store
+
+# Local verification artifacts
+/evidence/
+/plans/

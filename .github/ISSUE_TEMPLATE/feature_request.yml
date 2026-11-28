@@ -1,0 +1,38 @@
+name: Feature request
+description: Suggest a change or an addition.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This project is a port of the iOS app cmux Remote, so features that the iOS app
+        already has come first. Larger ideas, such as a new transport or auth model, work
+        best as a design doc under `docs/specs/`.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: What would you like to see?
+    validations:
+      required: true
+  - type: dropdown
+    id: ios-parity
+    attributes:
+      label: Does the iOS app have this?
+      options:
+        - Yes, and this ports it
+        - No, this is Linux-specific
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

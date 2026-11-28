@@ -1,0 +1,16 @@
+[package]
+name = "cmux-client"
+description = "Relay connection, pairing, session, and state stores for cmux Remote."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+cmux-proto.workspace = true
+
+[lints]
+workspace = true

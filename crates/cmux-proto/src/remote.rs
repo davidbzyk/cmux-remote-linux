@@ -1,0 +1,287 @@
+//! Capability negotiation, relay-owned method names, and remote-file error codes.
+//!
+//! Ported from `SharedKit/RemoteCapabilities.swift`.
+
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Relay-owned RPC methods for capabilities, uploads, and artifacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RemoteRpcMethod {
+    /// `host.capabilities`.
+    HostCapabilities,
+    /// `file.upload.begin`.
+    UploadBegin,
+    /// `file.upload.chunk`.
+    UploadChunk,
+    /// `file.upload.commit`.
+    UploadCommit,
+    /// `file.upload.cancel`.
+    UploadCancel,
+    /// `terminal.artifact.scan`.
+    ArtifactScan,
+    /// `terminal.artifact.stat`.
+    ArtifactStat,
+    /// `terminal.artifact.fetch`.
+    ArtifactFetch,
+    /// `terminal.artifact.thumbnail`.
+    ArtifactThumbnail,
+}
+
+impl RemoteRpcMethod {
+    /// The wire method name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteRpcMethod::HostCapabilities => "host.capabilities",
+            RemoteRpcMethod::UploadBegin => "file.upload.begin",
+            RemoteRpcMethod::UploadChunk => "file.upload.chunk",
+            RemoteRpcMethod::UploadCommit => "file.upload.commit",
+            RemoteRpcMethod::UploadCancel => "file.upload.cancel",
+            RemoteRpcMethod::ArtifactScan => "terminal.artifact.scan",
+            RemoteRpcMethod::ArtifactStat => "terminal.artifact.stat",
+            RemoteRpcMethod::ArtifactFetch => "terminal.artifact.fetch",
+            RemoteRpcMethod::ArtifactThumbnail => "terminal.artifact.thumbnail",
+        }
+    }
+}
+
+impl fmt::Display for RemoteRpcMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Capability string for chunked uploads (v2).
+pub const CAPABILITY_CHUNK_UPLOAD_V2: &str = "file.upload.v2";
+
+/// Capability string for terminal artifacts (v1).
+pub const CAPABILITY_TERMINAL_ARTIFACTS_V1: &str = "terminal.artifact.v1";
+
+/// Parameters for `host.capabilities`: an empty object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCapabilitiesRequest {}
+
+/// Result of `host.capabilities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCapabilitiesResult {
+    /// Capability strings the relay supports.
+    pub capabilities: Vec<String>,
+}
+
+impl HostCapabilitiesResult {
+    /// Whether the relay supports chunked uploads.
+    pub fn supports_chunk_upload_v2(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_CHUNK_UPLOAD_V2)
+    }
+
+    /// Whether the relay supports terminal artifacts.
+    pub fn supports_terminal_artifacts_v1(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_TERMINAL_ARTIFACTS_V1)
+    }
+}
+
+/// Error codes the relay uses for remote-file methods. Unrecognized codes are kept verbatim
+/// in [`RemoteErrorCode::Unknown`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RemoteErrorCode {
+    /// `invalid_request`.
+    InvalidRequest,
+    /// `missing_field`.
+    MissingField,
+    /// `invalid_field`.
+    InvalidField,
+    /// `invalid_offset`.
+    InvalidOffset,
+    /// `chunk_too_large`.
+    ChunkTooLarge,
+    /// `size_limit_exceeded`.
+    SizeLimitExceeded,
+    /// `hash_mismatch`.
+    HashMismatch,
+    /// `forbidden`.
+    Forbidden,
+    /// `file_changed`.
+    FileChanged,
+    /// `not_found`.
+    NotFound,
+    /// `method_not_found`.
+    MethodNotFound,
+    /// `upload_conflict`.
+    UploadConflict,
+    /// `upload_not_found`.
+    UploadNotFound,
+    /// `invalid_base64`.
+    InvalidBase64,
+    /// `invalid_hash`.
+    InvalidHash,
+    /// `expired`.
+    Expired,
+    /// `unsupported_media`.
+    UnsupportedMedia,
+    /// Any other code.
+    Unknown(String),
+}
+
+impl RemoteErrorCode {
+    /// The wire string for this code.
+    pub fn as_str(&self) -> &str {
+        match self {
+            RemoteErrorCode::InvalidRequest => "invalid_request",
+            RemoteErrorCode::MissingField => "missing_field",
+            RemoteErrorCode::InvalidField => "invalid_field",
+            RemoteErrorCode::InvalidOffset => "invalid_offset",
+            RemoteErrorCode::ChunkTooLarge => "chunk_too_large",
+            RemoteErrorCode::SizeLimitExceeded => "size_limit_exceeded",
+            RemoteErrorCode::HashMismatch => "hash_mismatch",
+            RemoteErrorCode::Forbidden => "forbidden",
+            RemoteErrorCode::FileChanged => "file_changed",
+            RemoteErrorCode::NotFound => "not_found",
+            RemoteErrorCode::MethodNotFound => "method_not_found",
+            RemoteErrorCode::UploadConflict => "upload_conflict",
+            RemoteErrorCode::UploadNotFound => "upload_not_found",
+            RemoteErrorCode::InvalidBase64 => "invalid_base64",
+            RemoteErrorCode::InvalidHash => "invalid_hash",
+            RemoteErrorCode::Expired => "expired",
+            RemoteErrorCode::UnsupportedMedia => "unsupported_media",
+            RemoteErrorCode::Unknown(raw) => raw,
+        }
+    }
+
+    /// Parses a wire code, keeping unknown codes verbatim.
+    pub fn from_wire(raw: &str) -> Self {
+        match raw {
+            "invalid_request" => RemoteErrorCode::InvalidRequest,
+            "missing_field" => RemoteErrorCode::MissingField,
+            "invalid_field" => RemoteErrorCode::InvalidField,
+            "invalid_offset" => RemoteErrorCode::InvalidOffset,
+            "chunk_too_large" => RemoteErrorCode::ChunkTooLarge,
+            "size_limit_exceeded" => RemoteErrorCode::SizeLimitExceeded,
+            "hash_mismatch" => RemoteErrorCode::HashMismatch,
+            "forbidden" => RemoteErrorCode::Forbidden,
+            "file_changed" => RemoteErrorCode::FileChanged,
+            "not_found" => RemoteErrorCode::NotFound,
+            "method_not_found" => RemoteErrorCode::MethodNotFound,
+            "upload_conflict" => RemoteErrorCode::UploadConflict,
+            "upload_not_found" => RemoteErrorCode::UploadNotFound,
+            "invalid_base64" => RemoteErrorCode::InvalidBase64,
+            "invalid_hash" => RemoteErrorCode::InvalidHash,
+            "expired" => RemoteErrorCode::Expired,
+            "unsupported_media" => RemoteErrorCode::UnsupportedMedia,
+            other => RemoteErrorCode::Unknown(other.to_owned()),
+        }
+    }
+}
+
+impl fmt::Display for RemoteErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for RemoteErrorCode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RemoteErrorCode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(RemoteErrorCode::from_wire(&raw))
+    }
+}
+
+crate::rpc::serde_wire_decode!(HostCapabilitiesRequest, HostCapabilitiesResult);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::RpcResponse;
+    use serde_json::json;
+
+    #[test]
+    fn method_names_match_the_relay() {
+        assert_eq!(
+            RemoteRpcMethod::HostCapabilities.as_str(),
+            "host.capabilities"
+        );
+        assert_eq!(RemoteRpcMethod::UploadBegin.as_str(), "file.upload.begin");
+        assert_eq!(RemoteRpcMethod::UploadChunk.as_str(), "file.upload.chunk");
+        assert_eq!(RemoteRpcMethod::UploadCommit.as_str(), "file.upload.commit");
+        assert_eq!(RemoteRpcMethod::UploadCancel.as_str(), "file.upload.cancel");
+        assert_eq!(
+            RemoteRpcMethod::ArtifactScan.as_str(),
+            "terminal.artifact.scan"
+        );
+        assert_eq!(
+            RemoteRpcMethod::ArtifactStat.as_str(),
+            "terminal.artifact.stat"
+        );
+        assert_eq!(
+            RemoteRpcMethod::ArtifactFetch.as_str(),
+            "terminal.artifact.fetch"
+        );
+        assert_eq!(
+            RemoteRpcMethod::ArtifactThumbnail.as_str(),
+            "terminal.artifact.thumbnail"
+        );
+    }
+
+    #[test]
+    fn capabilities_request_encodes_as_empty_object() {
+        assert_eq!(
+            serde_json::to_string(&HostCapabilitiesRequest {}).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn capability_flags() {
+        let result = HostCapabilitiesResult {
+            capabilities: vec![
+                CAPABILITY_CHUNK_UPLOAD_V2.into(),
+                CAPABILITY_TERMINAL_ARTIFACTS_V1.into(),
+            ],
+        };
+        assert!(result.supports_chunk_upload_v2());
+        assert!(result.supports_terminal_artifacts_v1());
+        let empty = HostCapabilitiesResult {
+            capabilities: vec![],
+        };
+        assert!(!empty.supports_chunk_upload_v2());
+        assert!(!empty.supports_terminal_artifacts_v1());
+    }
+
+    #[test]
+    fn decode_result_reads_capabilities() {
+        let resp: RpcResponse = serde_json::from_value(json!({
+            "id": "1", "ok": true, "result": {"capabilities": ["file.upload.v2"]}
+        }))
+        .unwrap();
+        let result: HostCapabilitiesResult = resp.decode_result().unwrap();
+        assert!(result.supports_chunk_upload_v2());
+        assert!(!result.supports_terminal_artifacts_v1());
+    }
+
+    #[test]
+    fn error_codes_round_trip_and_keep_unknown() {
+        for raw in [
+            "invalid_request",
+            "hash_mismatch",
+            "unsupported_media",
+            "method_not_found",
+        ] {
+            let code = RemoteErrorCode::from_wire(raw);
+            assert!(!matches!(code, RemoteErrorCode::Unknown(_)), "{raw}");
+            assert_eq!(code.as_str(), raw);
+        }
+        let unknown: RemoteErrorCode = serde_json::from_str(r#""future_code""#).unwrap();
+        assert_eq!(unknown, RemoteErrorCode::Unknown("future_code".into()));
+        assert_eq!(serde_json::to_string(&unknown).unwrap(), r#""future_code""#);
+    }
+}

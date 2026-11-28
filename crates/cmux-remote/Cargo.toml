@@ -1,0 +1,22 @@
+[package]
+name = "cmux-remote"
+description = "cmux Remote for Linux: a native desktop remote for cmux terminals on your Mac, over Tailscale."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cmux-remote"
+path = "src/main.rs"
+
+[dependencies]
+cmux-proto.workspace = true
+cmux-term.workspace = true
+cmux-client.workspace = true
+
+[lints]
+workspace = true

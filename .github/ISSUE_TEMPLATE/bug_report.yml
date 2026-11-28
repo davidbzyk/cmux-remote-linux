@@ -1,0 +1,77 @@
+name: Bug report
+description: Something does not behave the way it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Do not report security problems here. Use the private
+        form on the repository's Security tab instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Describe what you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Linux distribution and version
+      placeholder: Arch Linux (rolling), Ubuntu 24.04
+    validations:
+      required: true
+  - type: dropdown
+    id: desktop
+    attributes:
+      label: Desktop
+      options:
+        - Hyprland
+        - GNOME
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version or commit
+      description: The version, or the output of `git rev-parse --short HEAD` if you built from source.
+    validations:
+      required: true
+  - type: input
+    id: cmux-version
+    attributes:
+      label: cmux version
+      description: The output of `cmux --version` on the Mac.
+    validations:
+      required: true
+  - type: textarea
+    id: relay-log
+    attributes:
+      label: Relay log lines
+      description: |
+        Lines from `~/.cmuxremote/log/stderr.log` on the Mac around the time of the problem.
+        Redact tailnet IPs, hostnames, emails, and bearer tokens before you paste them.
+      render: text
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed tailnet IPs, hostnames, emails, and tokens from everything I pasted.
+          required: true

@@ -1,0 +1,41 @@
+cmux Remote for Linux
+Copyright (c) 2026 cmux Remote contributors
+
+This project is released under the MIT License (see LICENSE). It includes
+work from, and credits, the projects below.
+
+cmux Remote (iOS app and Mac relay)
+-----------------------------------
+This is a Rust port of cmux Remote:
+
+  https://github.com/NewTurn2017/cmux-remote
+  MIT License, Copyright (c) 2026 cmux Remote contributors
+
+The protocol types, terminal parsing rules, and client behavior are ported
+from that project's Swift source. The test fixtures in
+crates/cmux-proto/tests/fixtures/diff/ are copied from that project.
+
+Fonts
+-----
+The fonts in assets/fonts/ are bundled with the app. Each family keeps its
+own license text next to the font files:
+
+  Geist Mono
+    Copyright (c) 2023 Vercel, in collaboration with basement.studio
+    Licensed under the SIL Open Font License, Version 1.1
+    License text: assets/fonts/LICENSE-GeistMono.txt
+
+  Departure Mono
+    https://departuremono.com
+    License text and copyright holders: assets/fonts/LICENSE-DepartureMono.txt
+
+cmux
+----
+cmux is copyright Manaflow, Inc. This project is not affiliated with,
+sponsored by, or endorsed by Manaflow, Inc. It contains no cmux source code.
+It talks to cmux-relay, the Mac daemon from cmux Remote, which talks to cmux.
+
+Rust dependencies
+-----------------
+Rust crates pulled in through Cargo keep their own licenses. The allowed
+licenses are listed in deny.toml and checked in CI with cargo-deny.

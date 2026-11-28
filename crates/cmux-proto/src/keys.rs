@@ -1,0 +1,224 @@
+//! Key names for `surface.send_key`.
+//!
+//! Ported from `SharedKit/KeyEncoder.swift`. A key is encoded as its modifiers in canonical
+//! order (`ctrl`, `alt`, `shift`, `cmd`) followed by the key name, joined with `+`, for
+//! example `ctrl+shift+c`. Page keys are `pgup` and `pgdn`.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+/// A modifier key. The derived ordering is the canonical encoding order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyModifier {
+    /// Control.
+    Ctrl,
+    /// Alt / Option.
+    Alt,
+    /// Shift.
+    Shift,
+    /// Command (Super on Linux keyboards).
+    Cmd,
+}
+
+impl KeyModifier {
+    /// The wire name of this modifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyModifier::Ctrl => "ctrl",
+            KeyModifier::Alt => "alt",
+            KeyModifier::Shift => "shift",
+            KeyModifier::Cmd => "cmd",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw {
+            "ctrl" => Some(KeyModifier::Ctrl),
+            "alt" => Some(KeyModifier::Alt),
+            "shift" => Some(KeyModifier::Shift),
+            "cmd" => Some(KeyModifier::Cmd),
+            _ => None,
+        }
+    }
+}
+
+/// A key the relay can send to a terminal surface.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// Return.
+    Enter,
+    /// Tab.
+    Tab,
+    /// Escape.
+    Esc,
+    /// Arrow up.
+    Up,
+    /// Arrow down.
+    Down,
+    /// Arrow left.
+    Left,
+    /// Arrow right.
+    Right,
+    /// Home.
+    Home,
+    /// End.
+    End,
+    /// Page up (`pgup`).
+    PageUp,
+    /// Page down (`pgdn`).
+    PageDown,
+    /// Backspace.
+    Backspace,
+    /// Forward delete.
+    Delete,
+    /// Any other key name, optionally with modifiers (for example `ctrl+c`).
+    Named {
+        /// Key name, such as `c` or `[`.
+        name: String,
+        /// Held modifiers.
+        modifiers: BTreeSet<KeyModifier>,
+    },
+}
+
+impl Key {
+    /// A named key with the given modifiers.
+    pub fn named(
+        name: impl Into<String>,
+        modifiers: impl IntoIterator<Item = KeyModifier>,
+    ) -> Self {
+        Key::Named {
+            name: name.into(),
+            modifiers: modifiers.into_iter().collect(),
+        }
+    }
+
+    fn raw_name(&self) -> &str {
+        match self {
+            Key::Enter => "enter",
+            Key::Tab => "tab",
+            Key::Esc => "esc",
+            Key::Up => "up",
+            Key::Down => "down",
+            Key::Left => "left",
+            Key::Right => "right",
+            Key::Home => "home",
+            Key::End => "end",
+            Key::PageUp => "pgup",
+            Key::PageDown => "pgdn",
+            Key::Backspace => "backspace",
+            Key::Delete => "delete",
+            Key::Named { name, .. } => name,
+        }
+    }
+
+    /// Encodes the key for the wire.
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        if let Key::Named { modifiers, .. } = self {
+            for modifier in modifiers {
+                out.push_str(modifier.as_str());
+                out.push('+');
+            }
+        }
+        out.push_str(self.raw_name());
+        out
+    }
+
+    /// Decodes a wire key string.
+    ///
+    /// Returns `None` for an empty string or an unknown modifier. Empty segments are skipped,
+    /// as Swift's `split(separator:)` does, so `ctrl+` decodes as the named key `ctrl`.
+    /// A modified key always decodes as [`Key::Named`].
+    pub fn decode(raw: &str) -> Option<Self> {
+        let mut parts: Vec<&str> = raw.split('+').filter(|p| !p.is_empty()).collect();
+        let name = parts.pop()?;
+        let mut modifiers = BTreeSet::new();
+        for part in parts {
+            modifiers.insert(KeyModifier::from_wire(part)?);
+        }
+        if !modifiers.is_empty() {
+            return Some(Key::Named {
+                name: name.to_owned(),
+                modifiers,
+            });
+        }
+        Some(match name {
+            "enter" => Key::Enter,
+            "tab" => Key::Tab,
+            "esc" => Key::Esc,
+            "up" => Key::Up,
+            "down" => Key::Down,
+            "left" => Key::Left,
+            "right" => Key::Right,
+            "home" => Key::Home,
+            "end" => Key::End,
+            "pgup" => Key::PageUp,
+            "pgdn" => Key::PageDown,
+            "backspace" => Key::Backspace,
+            "delete" => Key::Delete,
+            other => Key::named(other, []),
+        })
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.encode())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use KeyModifier::{Alt, Ctrl, Shift};
+
+    #[test]
+    fn plain_keys_encode() {
+        assert_eq!(Key::Enter.encode(), "enter");
+        assert_eq!(Key::Tab.encode(), "tab");
+        assert_eq!(Key::Up.encode(), "up");
+        assert_eq!(Key::Esc.encode(), "esc");
+        assert_eq!(Key::PageUp.encode(), "pgup");
+        assert_eq!(Key::PageDown.encode(), "pgdn");
+    }
+
+    #[test]
+    fn modifiers_encode_in_canonical_order() {
+        assert_eq!(Key::named("c", [Ctrl]).encode(), "ctrl+c");
+        assert_eq!(Key::named("c", [Shift, Ctrl]).encode(), "ctrl+shift+c");
+        assert_eq!(Key::named("[", [Alt]).encode(), "alt+[");
+        assert_eq!(Key::named("up", [Shift]).encode(), "shift+up");
+    }
+
+    #[test]
+    fn decode_round_trips() {
+        for key in [
+            Key::Enter,
+            Key::Backspace,
+            Key::PageDown,
+            Key::named("c", [Ctrl]),
+            Key::named("c", [Ctrl, Shift]),
+            Key::named("x", []),
+        ] {
+            assert_eq!(Key::decode(&key.encode()), Some(key));
+        }
+    }
+
+    #[test]
+    fn decode_rejects_empty_and_unknown_modifiers() {
+        assert_eq!(Key::decode(""), None);
+        assert_eq!(Key::decode("+"), None);
+        assert_eq!(Key::decode("hyper+c"), None);
+    }
+
+    #[test]
+    fn decode_skips_empty_segments_like_swift_split() {
+        assert_eq!(Key::decode("ctrl+"), Some(Key::named("ctrl", [])));
+        assert_eq!(Key::decode("ctrl++c"), Some(Key::named("c", [Ctrl])));
+    }
+
+    #[test]
+    fn modified_known_name_decodes_as_named() {
+        assert_eq!(Key::decode("shift+up"), Some(Key::named("up", [Shift])));
+    }
+}

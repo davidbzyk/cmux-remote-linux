@@ -1,0 +1,231 @@
+# Relay protocol
+
+This document describes the contract between a client and `cmux-relay`, as implemented at commit
+`87bf21f` (1.1.4) of the cmux Remote fork this app is ported from. It was written from the code,
+not from older design notes. File references are to that Swift source tree.
+
+The relay runs on the Mac next to cmux, listens on port **4399**, and speaks to cmux over its
+Unix socket. Clients reach it over Tailscale. The iOS app and this Linux app are both ordinary
+clients, and any number of them can be paired at once.
+
+## Transport
+
+- Plain HTTP/1.1 and WebSocket. Tailscale (WireGuard) provides encryption and peer identity.
+- Every HTTP request uses its own connection (`Connection: close`). Query strings are not
+  supported on HTTP routes.
+- The relay rejects any request that carries an `Origin` header. Clients must never send one.
+- The `Host` must be a tailnet address: a `100.64.0.0/10` IP, a MagicDNS short name, a
+  `*.ts.net` name, `localhost`, or an IPv6 literal.
+
+The client applies the same rule before connecting (port of `Network/EndpointPolicy.swift`). It
+only dials `localhost`, `127.0.0.1`, `*.ts.net` names, MagicDNS short names, and
+`100.64.0.0/10` addresses.
+
+## HTTP routes
+
+| Route | Auth | Response |
+|---|---|---|
+| `GET /v1/health` | none | `{"ok":true}` |
+| `POST /v1/devices/me/register` | Tailscale identity of the caller | `{"device_id":"<64 hex>","token":"<64 hex>"}` |
+| `GET /v1/devices/me` | bearer | `{"device_id":"…"}`; `401` means the pairing was removed |
+| `GET /v1/state` | bearer | `{"snippets":[…],"default_fps":15}` |
+| `POST /v1/devices/me/apns` | bearer | APNs registration (iOS only; this client never calls it) |
+| `DELETE /v1/devices/me` | bearer | `204`; revokes this device |
+
+### Pairing
+
+`POST /v1/devices/me/register` takes no body. The relay asks Tailscale who the caller is
+(`whois` on the source address) and accepts the request when:
+
+- the caller's Tailscale login is the same as the Mac's, or
+- the login is listed in `allow_login` in `~/.cmuxremote/relay.json`.
+
+A tagged node has no user login, so it always needs an `allow_login` entry. A denied request gets
+`403`. When the relay cannot reach Tailscale it answers `503` with
+`{"error":"tailscale_identity_unavailable","retry_after_seconds":5}` and a `Retry-After: 5`
+header. Clients clamp `Retry-After` to 1-60 seconds and use 5 when it is missing or invalid.
+
+The device id is the hex SHA-256 of the caller's Tailscale node key. A token only works from the
+node that registered it. Registering again from the same node replaces that node's token and
+leaves every other device alone. The relay caches `whois` results, including failures, for five
+seconds.
+
+Bearer tokens travel in `Authorization: Bearer <token>`.
+
+## WebSocket session
+
+Connect to `ws://<host>:4399/v1/ws` with:
+
+- `Authorization: Bearer <token>`, and
+- `Sec-WebSocket-Protocol: cmuxremote.v1`. If the bearer header cannot be set, offer
+  `bearer.<token>` as a second subprotocol instead.
+
+Close codes the client handles: `4401` (pairing removed), `4403` (denied), `4500` (invalid
+request).
+
+### Hello
+
+The first frame must be a hello, sent **within 100 ms** of the upgrade, or the relay closes the
+socket. Its keys are camelCase:
+
+```json
+{"appVersion":"0.1.0","deviceId":"<device id>","protocolVersion":1}
+```
+
+### Frames
+
+Every message is one unfragmented text frame holding one JSON object. The relay never sends ping,
+pong, or close replies, so the client checks liveness itself with a cheap request such as
+`host.capabilities`.
+
+**Requests** use cmux's envelope, not JSON-RPC 2.0:
+
+```json
+{"id":"7","method":"surface.send_text","params":{"surface_id":"…","text":"ls"}}
+```
+
+`id` must be a string and `params` must be present (use `{}`). The relay sends **no reply** to a
+request it cannot decode.
+
+**Responses** carry the request id:
+
+```json
+{"id":"7","ok":true,"result":{}}
+{"id":"7","ok":false,"error":{"code":"method_not_found","message":"…","data":{}}}
+```
+
+A response is a success when `ok` is absent or `true` and there is no `error`.
+
+**Push frames** carry a `type` and no `id`; see below.
+
+### Limits
+
+- At most 64 outstanding requests per connection. The relay processes them one at a time, in
+  order.
+- The relay's outbound queue holds 2 MiB or 1,024 frames. Under backpressure it replaces a
+  surface's queued terminal updates with the newest `screen.full`. When that is not enough, it
+  closes the connection.
+- The Linux client will refuse inbound messages larger than 4 MiB (planned for M2).
+
+## Methods
+
+### Owned by the relay
+
+| Method | Params | Result |
+|---|---|---|
+| `host.capabilities` | `{}` | `{"capabilities":["file.upload.v2","terminal.artifact.v1"]}` |
+| `host.battery` | `{}` | `{"available","percent","state","is_charging","power_source"}`; every field after `available` may be `null` |
+| `surface.subscribe` | `{"workspace_id","surface_id","lines"}` | `{}`; the relay then pushes `screen.full`. `lines` defaults to 200 (the iOS app sends 120) |
+| `surface.unsubscribe` | `{"surface_id"}` | `{}` |
+| `surface.read_text` | `{"surface_id"}` | `{}`; the relay pushes an authoritative `screen.full` |
+| `file.upload.begin/chunk/commit/cancel` | see `crates/cmux-proto/src/upload.rs` | |
+| `terminal.artifact.scan/stat/fetch/thumbnail` | see `crates/cmux-proto/src/artifact.rs` | |
+
+Missing required params get an error with code `invalid_params`.
+
+`is_charging` is true when `state` is `charging`, `charged`, or `finishing charge`.
+
+### Passed through to cmux
+
+`workspace.list`, `workspace.create`, `workspace.rename`, `workspace.select`, `workspace.close`,
+`surface.list`, `surface.create`, `surface.close`, `surface.focus`, `surface.send_text`,
+`surface.send_key`, and `notification.create`.
+
+`surface.send_text` takes `{"workspace_id","surface_id","text"}` and `surface.send_key` takes
+`{"workspace_id","surface_id","key"}`. `surface.send_key` needs cmux focus, so a client sends
+`surface.focus` before every key. Two
+clients typing at the same moment take focus from each other.
+
+**Never call `events.stream`.** It switches the relay's shared cmux connection into push-only
+mode for every client.
+
+## Push frames
+
+### `screen.full`
+
+```json
+{"type":"screen.full","surface_id":"…","rev":12,"rows":["…"],"cols":120,"rowsCount":40,
+ "cursor":{"x":3,"y":39}}
+```
+
+Note the mixed key casing (`surface_id` next to `rowsCount`). A `screen.full` replaces the
+client's screen. The relay sends one on subscribe, on `surface.read_text`, and whenever the row
+or column count changes.
+
+### `screen.diff`
+
+```json
+{"type":"screen.diff","surface_id":"…","rev":13,"ops":[
+  {"op":"row","y":4,"text":"…"},{"op":"cursor","x":0,"y":5},{"op":"clear"}]}
+```
+
+`clear` blanks every row and keeps the row count. A `row` op past the end grows the screen.
+Diffs never change geometry.
+
+### `screen.checksum`
+
+```json
+{"type":"screen.checksum","surface_id":"…","rev":13,"hash":"c82d4c69d2206773"}
+```
+
+The hash is SHA-256 over each row's UTF-8 bytes followed by `0x0A`, then a single `0xFF` byte,
+then the cursor `x` and `y` as little-endian 64-bit signed integers. It is the lowercase hex of
+the first 8 digest bytes. A client whose own hash differs calls `surface.read_text` to resync.
+The relay sends at most one checksum every five seconds per surface.
+
+Test vectors:
+
+| Rows | Cursor | Hash |
+|---|---|---|
+| `["a","b"]` | (0, 0) | `c82d4c69d2206773` |
+| `[]` | (0, 0) | `35d00b1d70cd91cb` |
+| `["\e[38;5;202mhot\e[0m","plain"]` | (1, 0) | `7326c9e46608aab3` |
+| `["x"]` | (-1, -1) | `0488e194d680a50b` |
+
+### `event`
+
+```json
+{"type":"event","category":"notification","name":"notification.created","payload":{…}}
+```
+
+Categories: `workspace`, `surface`, `notification`, `system`, `agent`, `hook`. Unknown
+categories must be tolerated. The system event `cmux.reset` means the relay reconnected to cmux;
+clients resubscribe their surfaces.
+
+## Rows
+
+Each row is a string of styled text: truecolor SGR sequences (`ESC[38;2;r;g;b;48;2;r;g;bm`),
+the relay's private width marker `ESC[?2026;<col>;<width>;<count>z` before wide or
+width-ambiguous runs, and a trailing `ESC[0m`. `crates/cmux-term` parses them.
+
+## Keys
+
+The `key` param of `surface.send_key` is modifiers in canonical order
+(`ctrl`, `alt`, `shift`, `cmd`) and a key name, joined with `+`, for example `ctrl+c`. Named keys:
+`enter`, `tab`, `esc`, `up`, `down`, `left`, `right`, `home`, `end`, `pgup`, `pgdn`,
+`backspace`, `delete`.
+
+## Open sequence
+
+On every connect and reconnect, the client:
+
+1. sends the hello,
+2. calls `host.capabilities`,
+3. resubscribes the active surface (`surface.subscribe`, `surface.focus`, `surface.read_text`),
+4. calls `workspace.list`, then `surface.list` for each workspace,
+5. calls `host.battery`.
+
+Reconnects back off 1, 2, 4, 8, 16, then 30 seconds. Before each attempt, the client checks its
+credential with `GET /v1/devices/me`. Requests queued while disconnected are sent after the
+reconnect.
+
+## Known relay limits
+
+- **Focus contention.** `surface.send_key` needs cmux focus, so simultaneous typing from two
+  devices steals focus back and forth.
+- **No offline notifications on Linux.** The relay pushes APNs to iOS only. Linux clients see
+  notifications while they are connected.
+- **The 100 ms hello deadline** is tight on DERP-relayed Tailscale paths.
+- **Large artifact fetches.** A 3 MiB fetch chunk becomes about 4 MiB of base64, which exceeds the
+  relay's 2 MiB outbound queue, so the relay may drop the socket. The client requests smaller
+  ranges and treats a drop during a fetch as a retryable failure.

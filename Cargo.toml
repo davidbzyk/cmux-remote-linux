@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/davidbzyk/cmux-remote-linux"
+authors = ["cmux Remote contributors"]
+publish = false
+
+[workspace.dependencies]
+cmux-proto = { path = "crates/cmux-proto" }
+cmux-term = { path = "crates/cmux-term" }
+cmux-client = { path = "crates/cmux-client" }
+
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+base64 = "0.23.1"
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v4"] }
+proptest = "1.12.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
