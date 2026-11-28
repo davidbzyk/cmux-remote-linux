@@ -466,6 +466,18 @@ async fn unsubscribe_clears_screen_and_drops_released_surface_frames() {
 }
 
 #[test]
+fn a_surface_store_is_the_same_store_only_as_its_clones() {
+    let rpc: Arc<dyn RpcDispatch> = Arc::new(StubRpc::new());
+    let store = surface_store(rpc.clone());
+    let clone = store.clone();
+    let other = surface_store(rpc);
+
+    assert!(store.same_store(&clone));
+    assert!(clone.same_store(&store));
+    assert!(!store.same_store(&other));
+}
+
+#[test]
 fn surface_store_same_geometry_full_refresh_preserves_selection_epoch() {
     let store = surface_store(Arc::new(StubRpc::new()));
     let frame = |rev, rows: [&str; 2], cursor| {

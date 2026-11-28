@@ -9,7 +9,7 @@
 //! answered with an error, as the relay does (`invalid_params`), so a test sees a wrong call
 //! instead of a quiet success. A test can make a method fail, hold a method, one call, or the
 //! registration or the revoke until it releases it, have the relay refuse registration with
-//! `403`, or refuse the revoke.
+//! `403`, refuse the revoke, or push a frame to every open socket.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +90,8 @@ struct Relay {
     next_holds: Mutex<HashMap<String, VecDeque<Hold>>>,
     methods: Mutex<Vec<String>>,
     requests: Mutex<Vec<String>>,
+    /// The inbound side of every socket opened so far.
+    sockets: Mutex<Vec<mpsc::UnboundedSender<String>>>,
 }
 
 impl std::fmt::Debug for FakeRelay {
@@ -173,6 +175,14 @@ impl FakeRelay {
         hold
     }
 
+    /// Sends `frame` to every socket still open, as the relay pushes screens and events.
+    pub fn push(&self, frame: &PushFrame) {
+        let Ok(text) = serde_json::to_string(frame) else {
+            return;
+        };
+        lock(&self.inner.sockets).retain(|socket| socket.send(text.clone()).is_ok());
+    }
+
     /// The RPC methods received so far, in order.
     pub fn methods(&self) -> Vec<String> {
         lock(&self.inner.methods).clone()
@@ -238,6 +248,7 @@ impl WsConnectionFactory for FakeRelay {
         _on_close: CloseCallback,
     ) -> BoxFuture<'_, Arc<dyn WsConnection>> {
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        lock(&self.inner.sockets).push(incoming_tx.clone());
         let connection: Arc<dyn WsConnection> = Arc::new(MemoryConnection {
             relay: self.inner.clone(),
             on_open,
@@ -564,6 +575,34 @@ mod tests {
         )
         .await;
         assert_eq!(fine["ok"], json!(true));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pushed_frame_reaches_the_stores() {
+        let relay = FakeRelay::new();
+        let app = controller(&relay);
+        within("bootstrap", app.bootstrap()).await.unwrap();
+        eventually("connected", || {
+            app.connection() == ConnectionState::Connected
+        })
+        .await;
+        let surface = app.stores().surface;
+        within("subscribe", surface.subscribe("WS-DEMO-1", "SF-DEMO-1A")).await;
+        eventually("the screen", || surface.read(|s| s.rev > 0)).await;
+
+        relay.push(&PushFrame::ScreenFull(cmux_proto::ScreenFull {
+            surface_id: "SF-DEMO-1A".to_owned(),
+            rev: 99,
+            rows: vec!["pushed".to_owned()],
+            cols: 6,
+            rows_count: 1,
+            cursor: cmux_proto::CursorPos::new(0, 0),
+        }));
+
+        eventually("the pushed screen", || {
+            surface.read(|s| s.rev == 99 && s.screen.rows == ["pushed"])
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

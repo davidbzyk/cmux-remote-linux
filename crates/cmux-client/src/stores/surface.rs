@@ -237,6 +237,13 @@ impl SurfaceStore {
         lock(&self.inner.internal).state.clone()
     }
 
+    /// Whether `other` is this store or one of its clones. A new store's epochs start over,
+    /// so a reader that copies the screen tells a replaced store from the old one by this.
+    /// Linux addition: Swift's views observe the one store they were given.
+    pub fn same_store(&self, other: &SurfaceStore) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Reads the state without copying it.
     pub fn read<R>(&self, f: impl FnOnce(&SurfaceState) -> R) -> R {
         f(&lock(&self.inner.internal).state)
