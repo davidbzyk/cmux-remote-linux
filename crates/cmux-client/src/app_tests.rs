@@ -521,10 +521,20 @@ async fn a_failed_revoke_still_wipes_resets_and_is_reported() {
         .unwrap()
         .unwrap_err();
 
-    assert_eq!(error.step, UnpairStep::Revoke);
+    assert_eq!(error.steps(), [UnpairStep::Revoke]);
     assert!(
-        matches!(error.error, AuthError::RelayUnavailable { status: 500, .. }),
+        matches!(
+            error.failures[0].error,
+            AuthError::RelayUnavailable { status: 500, .. }
+        ),
         "{error:?}"
+    );
+    assert!(error.wiped());
+    assert!(
+        error
+            .to_string()
+            .ends_with("The pairing on this computer is already gone."),
+        "{error}"
     );
     assert!(fixture.store.keys().is_empty(), "the pairing is wiped");
     assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
@@ -550,8 +560,10 @@ async fn a_failed_wipe_is_reported_and_the_ui_still_resets() {
         .unwrap()
         .unwrap_err();
 
-    assert_eq!(error.step, UnpairStep::Wipe);
+    assert_eq!(error.steps(), [UnpairStep::Wipe]);
+    assert!(!error.wiped());
     assert!(error.to_string().contains("locked"), "{error}");
+    assert!(!error.to_string().contains("already gone"), "{error}");
     assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
     assert!(
         fixture
@@ -570,6 +582,31 @@ async fn a_failed_wipe_is_reported_and_the_ui_still_resets() {
 }
 
 #[tokio::test]
+async fn every_failed_unpair_step_is_reported() {
+    let fixture = fixture(options(HOST, false));
+    fixture.connect_live().await;
+    fixture.credentials.fail_wipe.store(true, Ordering::SeqCst);
+    *lock(&fixture.http.delete_status) = 500;
+
+    let error = within("unpair", fixture.app.disconnect())
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(error.steps(), [UnpairStep::Wipe, UnpairStep::Revoke]);
+    let text = error.to_string();
+    assert!(
+        text.starts_with("unpair: deleting the saved pairing failed: "),
+        "{text}"
+    );
+    assert!(
+        text.contains("; revoking the pairing on the Mac failed: "),
+        "{text}"
+    );
+    assert!(!text.contains("tok-1"), "{text}");
+}
+
+#[tokio::test]
 async fn a_failed_read_skips_the_revoke_and_still_wipes() {
     let fixture = fixture(options(HOST, false));
     fixture.connect_live().await;
@@ -580,7 +617,7 @@ async fn a_failed_read_skips_the_revoke_and_still_wipes() {
         .unwrap()
         .unwrap_err();
 
-    assert_eq!(error.step, UnpairStep::Read);
+    assert_eq!(error.steps(), [UnpairStep::Read]);
     assert!(fixture.store.keys().is_empty(), "the pairing is wiped");
     assert!(
         !fixture

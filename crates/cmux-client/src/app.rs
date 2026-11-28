@@ -183,17 +183,59 @@ impl fmt::Display for UnpairStep {
     }
 }
 
-/// An unpair that did not finish every step. New for Linux: Swift ignores a failed wipe
-/// (`try?`). When several steps fail, the wipe failure is the one returned, because it leaves
-/// the pairing on this machine; every failure is logged.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[error("unpair: {step} failed: {error}")]
-pub struct UnpairError {
-    /// The step that failed.
+/// One unpair step that failed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnpairFailure {
+    /// The step.
     pub step: UnpairStep,
-    /// Why.
+    /// Why it failed.
     pub error: AuthError,
 }
+
+impl fmt::Display for UnpairFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} failed: {}", self.step, self.error)
+    }
+}
+
+/// An unpair that did not finish every step. New for Linux: Swift ignores a failed wipe
+/// (`try?`). Every failed step is kept, in the order the steps ran, and when the wipe worked
+/// the text says the pairing on this computer is already gone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnpairError {
+    /// The steps that failed, never empty.
+    pub failures: Vec<UnpairFailure>,
+}
+
+impl UnpairError {
+    /// The steps that failed, in order.
+    pub fn steps(&self) -> Vec<UnpairStep> {
+        self.failures.iter().map(|failure| failure.step).collect()
+    }
+
+    /// Whether the pairing on this computer was deleted.
+    pub fn wiped(&self) -> bool {
+        !self.steps().contains(&UnpairStep::Wipe)
+    }
+}
+
+impl fmt::Display for UnpairError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unpair: ")?;
+        for (index, failure) in self.failures.iter().enumerate() {
+            if index > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "{failure}")?;
+        }
+        if self.wiped() {
+            f.write_str(". The pairing on this computer is already gone.")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnpairError {}
 
 struct AppState {
     options: AppOptions,
@@ -379,14 +421,14 @@ impl AppController {
             let auth = AuthClient::new(host, port, deps.credentials.clone(), deps.http.clone());
             let mut failures = Vec::new();
             let captured = auth.stored_credentials().await.unwrap_or_else(|error| {
-                failures.push(UnpairError {
+                failures.push(UnpairFailure {
                     step: UnpairStep::Read,
                     error,
                 });
                 None
             });
             if let Err(error) = deps.credentials.wipe().await {
-                failures.push(UnpairError {
+                failures.push(UnpairFailure {
                     step: UnpairStep::Wipe,
                     error: error.into(),
                 });
@@ -401,17 +443,18 @@ impl AppController {
             if let Some(credentials) = captured
                 && let Err(error) = auth.unregister(&credentials).await
             {
-                failures.push(UnpairError {
+                failures.push(UnpairFailure {
                     step: UnpairStep::Revoke,
                     error,
                 });
             }
             for failure in &failures {
-                log::warn!("{failure}");
+                log::warn!("unpair: {failure}");
             }
-            match failures.iter().position(|f| f.step == UnpairStep::Wipe) {
-                Some(index) => Err(failures.swap_remove(index)),
-                None => failures.into_iter().next().map_or(Ok(()), Err),
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(UnpairError { failures })
             }
         })
     }
