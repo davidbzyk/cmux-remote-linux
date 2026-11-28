@@ -77,9 +77,11 @@ impl RelayCredentialRetrier {
         while alive() {
             // Linux: a cancelled preparation drops the request in flight, as Swift's task
             // cancellation does to URLSession, so a late registration is never stored.
+            // Biased so a cancellation wins even when the response is ready in the same poll.
             let attempt = tokio::select! {
-                result = auth.prepare_credentials() => result,
+                biased;
                 () = cancel.cancelled() => return Err(PrepareError::Cancelled),
+                result = auth.prepare_credentials() => result,
             };
             let error = match attempt {
                 Ok(credentials) if alive() => return Ok(credentials),
