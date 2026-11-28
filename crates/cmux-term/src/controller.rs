@@ -104,6 +104,11 @@ impl SelectionController {
         self.reducer.epoch()
     }
 
+    /// The relay revision the selection was last told about.
+    pub fn revision(&self) -> i64 {
+        self.reducer.revision()
+    }
+
     /// The current phase.
     pub fn phase(&self) -> SelectionPhase {
         self.reducer.phase()

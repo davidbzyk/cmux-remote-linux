@@ -925,6 +925,36 @@ mod tests {
         assert!(ui_state.controller.epoch() > before);
     }
 
+    /// One frame that replaces the grid, changes the surface, and moves the revision fires
+    /// the bridges in Swift's order (`TerminalView.swift:174-183`): both epoch advances, then
+    /// the revision. In another order the epoch change would reset the revision to 0.
+    #[test]
+    fn epoch_bridges_fire_in_swifts_order() {
+        let mut shown = surface(&["hello"]);
+        let mut ui_state = TerminalUi::new(&shown, false, 0);
+        let before = ui_state.controller.epoch();
+        let grid_epoch = shown.grid.selection_epoch_id();
+
+        shown.begin_subscribe("WS", "OTHER");
+        shown.apply_screen_full(
+            "OTHER",
+            9,
+            30,
+            1,
+            &["world".to_owned()],
+            CursorPos::new(0, 0),
+        );
+        assert_ne!(shown.grid.selection_epoch_id(), grid_epoch);
+        assert_eq!(shown.rev, 9);
+        ui_state.bridge_epochs(&shown);
+
+        assert_eq!(ui_state.controller.revision(), 9);
+        assert_eq!(
+            before.next().and_then(GridEpoch::next),
+            Some(ui_state.controller.epoch())
+        );
+    }
+
     #[test]
     fn zoom_is_clamped_and_dismisses_the_selection() {
         let shown = surface(&["hello"]);
