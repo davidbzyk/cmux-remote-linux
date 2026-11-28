@@ -26,7 +26,7 @@ pub struct HelloFrame {
 }
 
 /// A complete screen snapshot for one surface.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenFull {
     /// Surface the snapshot belongs to.
     pub surface_id: String,
@@ -101,7 +101,7 @@ pub enum ScreenFrameError {
 }
 
 /// Incremental row changes for one surface.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenDiff {
     /// Surface the diff applies to.
     pub surface_id: String,

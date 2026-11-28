@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::error::ProtoError;
 
 /// A request sent to the relay.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcRequest {
     /// Correlation identifier, echoed by the response. Must be a string on the wire.
     pub id: String,
@@ -41,7 +41,7 @@ impl RpcRequest {
     /// # Errors
     ///
     /// Returns a serialization error when the payload cannot be represented as JSON.
-    pub fn with_payload<P: Serialize>(
+    pub fn with_payload<P: Serialize + ?Sized>(
         id: impl Into<String>,
         method: impl Into<String>,
         payload: &P,
@@ -71,7 +71,7 @@ impl fmt::Display for RpcError {
 impl std::error::Error for RpcError {}
 
 /// A response from the relay.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcResponse {
     /// Correlation identifier of the request this answers.
     pub id: String,
@@ -130,6 +130,26 @@ pub trait WireDecode: Sized {
     ///
     /// Returns a decoding or validation error when the payload does not match.
     fn from_wire(value: Value) -> Result<Self, ProtoError>;
+}
+
+/// A request type tied to its method name and its result type.
+///
+/// Building a request from a `RemoteCall` value means the method string and the decoder can
+/// never disagree. Implemented for the relay-owned capability, upload, and artifact methods.
+pub trait RemoteCall: Serialize {
+    /// The method this request is sent as.
+    const METHOD: crate::remote::RemoteRpcMethod;
+    /// The type the result decodes into.
+    type Output: WireDecode;
+
+    /// Builds the request envelope with the given id.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serialization error when the payload cannot be represented as JSON.
+    fn to_request(&self, id: impl Into<String>) -> Result<RpcRequest, serde_json::Error> {
+        RpcRequest::with_payload(id, Self::METHOD.as_str(), self)
+    }
 }
 
 /// Implements [`WireDecode`] through plain serde deserialization.

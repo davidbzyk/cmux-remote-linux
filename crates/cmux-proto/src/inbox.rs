@@ -6,6 +6,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::lenient::{int_value, string_value};
 use crate::models::{EventCategory, NotificationRecord};
 use crate::wire::EventFrame;
 
@@ -250,13 +251,6 @@ fn append_string_leaves<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
 }
 
 /// The value for `key` when it is a non-empty string.
-fn string_value<'v>(payload: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
-    payload
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-}
-
 fn first_string<'v>(payload: &'v Map<String, Value>, keys: &[&str]) -> Option<&'v str> {
     keys.iter().find_map(|key| string_value(payload, key))
 }
@@ -269,26 +263,6 @@ fn nested_string<'v>(payload: &'v Map<String, Value>, path: &[&str]) -> Option<&
         current = current.get(*key)?.as_object()?;
     }
     string_value(current, last)
-}
-
-/// Swift's `intValue(for:)`: an integer, a float truncated toward zero, or a decimal string.
-///
-/// A value outside the `i64` range gives `None` (the caller then uses the current time).
-/// Swift traps on an out-of-range float instead.
-fn int_value(value: Option<&Value>) -> Option<i64> {
-    // 2^63 is exactly representable as an f64; every truncated float in [-2^63, 2^63) fits.
-    const BOUND: f64 = 9_223_372_036_854_775_808.0;
-    match value? {
-        Value::Number(n) => n.as_i64().or_else(|| {
-            let truncated = n.as_f64()?.trunc();
-            #[allow(clippy::cast_possible_truncation)] // range checked on the line above
-            (-BOUND..BOUND)
-                .contains(&truncated)
-                .then_some(truncated as i64)
-        }),
-        Value::String(s) => s.parse().ok(),
-        _ => None,
-    }
 }
 
 /// A stable id for a needs-input event that carries none, so repeats de-duplicate.
