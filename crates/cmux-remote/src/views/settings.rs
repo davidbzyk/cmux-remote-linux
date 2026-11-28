@@ -303,7 +303,8 @@ fn device_section(ui: &mut Ui, vm: &ViewModel, actions: &mut Vec<UiAction>) {
         {
             actions.push(UiAction::Unpair);
         }
-        // Linux: the unpair step that failed.
+        // Linux: every unpair step that failed, in order, and whether the pairing on this
+        // computer is already gone.
         if let Some(error) = &vm.settings.unpair_error {
             wrapped(ui, error, 11.0, theme::ACCENT_RED);
         }

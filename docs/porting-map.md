@@ -268,7 +268,7 @@ lenient payload decoding and checksum reconcile.
 | # | Difference | Reason | Where |
 |---|---|---|---|
 | 1 | Inbound messages up to 8 MiB (`cmux_proto::MAX_INBOUND_MESSAGE_BYTES`) are accepted. URLSession's WebSocket default is 1 MB, which a large legal response can exceed. | Linux addition | `ws` |
-| 2 | Unpair also sends `DELETE /v1/devices/me` with the bearer read before the local wipe, so the relay forgets the device too. The result names the step that failed (read, wipe or revoke, `app::UnpairError`) and every failure is logged; the stores reset whatever fails. iOS only wipes the Keychain, and ignores a failed wipe (`try?`). | Linux addition | `auth::unregister`, `app::AppController::disconnect` |
+| 2 | Unpair also sends `DELETE /v1/devices/me` with the bearer read before the local wipe, so the relay forgets the device too. The result names every step that failed, in order (read, wipe or revoke, `app::UnpairError`), and adds "The pairing on this computer is already gone." when the wipe worked; every failure is logged, and the stores reset whatever fails. iOS only wipes the Keychain, and ignores a failed wipe (`try?`). | Linux addition | `auth::unregister`, `app::AppController::disconnect` |
 | 3 | A `cmux.reset` event resubscribes the active surface. iOS ignores it and keeps a stale screen until the next selection. | Linux addition | `session` |
 | 4 | A response whose error object is malformed fails its call at once with the id kept, instead of waiting out the 10 s deadline. | Linux addition | `rpc`, `cmux_proto::inbound` |
 | 5 | A malformed `screen.*` frame for the active surface asks for `surface.read_text`. iOS drops the frame. | Linux addition | `session`, `stores::surface` |

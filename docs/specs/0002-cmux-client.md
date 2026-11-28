@@ -61,7 +61,8 @@
 - **App controller** (`app::AppController`): bootstrap once, refusing an empty or
   non-Tailscale host; swap in the stores a session or demo mode builds; map auth failures and
   close codes to the Swift banner texts; reconnect; unpair (wipe, then revoke on the relay,
-  reporting the step that failed; the wipe clears both credential backends; a bootstrap
+  reporting every step that failed, in order, and saying when the pairing on this computer
+  is already gone; the wipe clears both credential backends; a bootstrap
   queued before it, or a session built while it starts, never re-pairs);
   the test notification with its relay round trip; demo bootstrap with the inbox filled after
   1.5 s. Its methods return at once and run on the tokio runtime handle the app passes in.
