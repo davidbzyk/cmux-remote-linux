@@ -557,6 +557,13 @@ impl SurfaceStore {
     /// Reads the surface's text and replaces the screen with it, unless the selection
     /// moved while the read was in flight. A failed read leaves the screen as it is, as in
     /// Swift; Linux also logs the error kind.
+    ///
+    /// Frames that land while the read is out are overwritten by it, as in Swift. Linux fix:
+    /// the store lock is let go while the screen is built from the reply, where Swift's main
+    /// actor runs from its identity check to the replacement without a break. A frame that
+    /// lands in that gap changes the revision, and the read is dropped instead of
+    /// overwriting the newer frame. No retry is needed: the next checksum mismatch asks for
+    /// the screen again.
     async fn request_full(&self, surface_id: &str) {
         let request = self.read(|state| {
             let workspace_id = state.subscribed_workspace_id.clone()?;
