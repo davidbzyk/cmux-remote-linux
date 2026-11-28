@@ -125,7 +125,7 @@ pub fn show(
     let terminal_state = state
         .terminal
         .get_or_insert_with(|| TerminalUi::new(&vm.active.surface, is_pad, scroll_request));
-    terminal::show(
+    let terminal_clicked = terminal::show(
         ui,
         screen,
         &vm.active.surface,
@@ -134,6 +134,9 @@ pub fn show(
         terminal_state,
         interactive,
     );
+    if terminal_clicked {
+        accessory::terminal_clicked(&mut state.accessory);
+    }
 
     surround_markers(ui, screen);
 

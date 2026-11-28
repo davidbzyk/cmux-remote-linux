@@ -54,7 +54,8 @@ enum Field {
     Live,
 }
 
-/// The deck's own view state: focus requests and a clipboard read in flight.
+/// The deck's own view state: focus requests, a clipboard read in flight, and a click on the
+/// terminal waiting to be applied.
 #[derive(Debug, Default)]
 pub struct AccessoryUi {
     focus: Option<Field>,
@@ -63,6 +64,34 @@ pub struct AccessoryUi {
     /// back.
     last_focus: Option<Field>,
     awaiting_paste: Option<PasteRequest>,
+    /// The terminal was clicked to type this frame (see [`terminal_clicked`]).
+    terminal_click: bool,
+}
+
+/// Records a click on the terminal canvas, a desktop addition
+/// (`docs/specs/0007-click-to-type.md`). The next [`show`] applies it where the CMD/LIVE
+/// chip's click is applied, after the paste guard: CMD mode switches to LIVE through the
+/// chip's own switch, and LIVE mode gives the LIVE field focus. It is dropped when the deck
+/// may not take keys then.
+pub fn terminal_clicked(state: &mut AccessoryUi) {
+    state.terminal_click = true;
+}
+
+/// `toggleInputMode` (`WorkspaceView.swift:627-641`): the CMD/LIVE chip's switch. The model
+/// clears the echo, and the draft on the way to LIVE; focus moves to the new mode's field.
+fn toggle_input_mode(active: &mut ActiveState, state: &mut AccessoryUi) {
+    state.focus = Some(match active.toggle_input_mode() {
+        TerminalInputMode::Command => Field::Command,
+        TerminalInputMode::Live => Field::Live,
+    });
+}
+
+/// A click on the terminal: LIVE, with the LIVE field focused.
+fn type_into_terminal(active: &mut ActiveState, state: &mut AccessoryUi) {
+    match active.view.input_mode {
+        TerminalInputMode::Command => toggle_input_mode(active, state),
+        TerminalInputMode::Live => state.focus = Some(Field::Live),
+    }
 }
 
 /// A clipboard read the paste key asked for, and the mode and surface it was asked under.
@@ -401,6 +430,9 @@ pub fn show(
     if interactive {
         take_requested_paste(ui, active, state);
     }
+    if std::mem::take(&mut state.terminal_click) && keyboard && interactive {
+        type_into_terminal(active, state);
+    }
 
     let (px, py) = panel_padding(layout);
     let inner = panel.shrink2(vec2(px, py));
@@ -699,10 +731,7 @@ impl Deck<'_> {
             toggle_size(self.layout),
         );
         if mode_toggle(ui, toggle_rect, mode).clicked() {
-            self.state.focus = Some(match self.active.toggle_input_mode() {
-                TerminalInputMode::Command => Field::Command,
-                TerminalInputMode::Live => Field::Live,
-            });
+            toggle_input_mode(self.active, self.state);
         }
 
         let dollar = single(ui, "$", theme::display_font(14.0), theme::ACCENT_GREEN);
@@ -1182,6 +1211,59 @@ mod tests {
                 "alt+down"
             ]
         );
+    }
+
+    /// One frame of the deck with `keyboard` as given, after a click on the terminal.
+    fn deck_after_terminal_click(
+        ctx: &egui::Context,
+        active: &mut ActiveState,
+        state: &mut AccessoryUi,
+        keyboard: bool,
+    ) {
+        terminal_clicked(state);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let panel = Rect::from_min_size(pos2(16.0, 500.0), vec2(398.0, 220.0));
+            let mut actions = Vec::new();
+            show(
+                ui,
+                panel,
+                WorkspaceAccessoryLayout::Stacked,
+                active,
+                state,
+                keyboard,
+                true,
+                &mut actions,
+            );
+        });
+        // No renderer takes the font atlas here.
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_terminal_click_switches_to_live_only_when_the_deck_takes_keys() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut active = ActiveState::default();
+        let mut state = AccessoryUi::default();
+
+        // The drawer or the close dialog is open: the click is dropped, not kept for later.
+        deck_after_terminal_click(&ctx, &mut active, &mut state, false);
+        assert_eq!(active.view.input_mode, TerminalInputMode::Command);
+        assert!(!state.terminal_click);
+
+        active.view.composer.draft = "ls".to_owned();
+        deck_after_terminal_click(&ctx, &mut active, &mut state, true);
+        assert_eq!(active.view.input_mode, TerminalInputMode::Live);
+        // The chip's switch: the draft is cleared, and the LIVE field took the focus request.
+        assert_eq!(active.view.composer.draft, "");
+        assert_eq!(state.focus, None);
+        assert!(ctx.memory(|m| m.has_focus(field_id(Field::Live))));
+
+        // Already LIVE: the click only asks for focus, and the mode stays.
+        ctx.memory_mut(|m| m.surrender_focus(field_id(Field::Live)));
+        deck_after_terminal_click(&ctx, &mut active, &mut state, true);
+        assert_eq!(active.view.input_mode, TerminalInputMode::Live);
+        assert!(ctx.memory(|m| m.has_focus(field_id(Field::Live))));
     }
 
     #[test]

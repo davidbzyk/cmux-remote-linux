@@ -7,6 +7,7 @@
 
 use cmux_remote::app::CmuxApp;
 use cmux_remote::cli::Options;
+use cmux_remote::composer::TerminalInputMode;
 use cmux_remote::theme;
 use cmux_remote::view_model::UiAction;
 use cmux_remote::wiring::WiredApp;
@@ -1216,4 +1217,158 @@ fn the_internal_error_banner_shows_on_active() {
             "{banner:?} over {terminal:?}"
         );
     }
+}
+
+// MARK: Click to type (a desktop addition, docs/specs/0007-click-to-type.md)
+
+/// A primary click at `pos`: press, one frame, release. A quarter second is well under the
+/// long press.
+fn click<S: App>(harness: &mut Harness<'_, S>, pos: Pos2) {
+    pointer(harness, pos, true);
+    pointer(harness, pos, false);
+    settle(harness);
+}
+
+fn mode<S: App>(harness: &Harness<'_, S>) -> TerminalInputMode {
+    harness.state().shell().vm.active.view.input_mode
+}
+
+fn draft<S: App>(harness: &Harness<'_, S>) -> String {
+    harness
+        .state()
+        .shell()
+        .vm
+        .active
+        .view
+        .composer
+        .draft
+        .clone()
+}
+
+/// Whether the field with `id` has focus, or `None` when it is not drawn (the CMD field in
+/// LIVE mode, the LIVE field in CMD mode).
+fn focus_of<S: App>(harness: &Harness<'_, S>, id: &str) -> Option<bool> {
+    harness
+        .query_all_by(|node| node.author_id() == Some(id))
+        .next()
+        .map(|node| node.accesskit_node().is_focused())
+}
+
+#[test]
+fn a_click_on_the_terminal_in_cmd_mode_switches_to_live_and_types_into_it() {
+    for size in [COMPACT, REGULAR] {
+        let mut harness = open("agent-lab", size);
+        type_command(&mut harness, "ls");
+        assert_eq!(draft(&harness), "ls");
+        assert_eq!(mode(&harness), TerminalInputMode::Command);
+
+        let pos = at(&harness, 0.5, 0.3);
+        click(&mut harness, pos);
+        assert_eq!(mode(&harness), TerminalInputMode::Live, "{size:?}");
+        assert!(focused(&harness, "LiveInputField"), "{size:?}");
+        // The chip's switch (`toggleInputMode`) clears the draft.
+        assert_eq!(draft(&harness), "", "{size:?}");
+
+        harness.event(Event::Text("a".to_owned()));
+        settle(&mut harness);
+        assert!(status(&harness).contains("Sent a"), "{}", status(&harness));
+    }
+}
+
+#[test]
+fn a_click_on_the_terminal_in_live_mode_gives_the_field_focus_back() {
+    let mut harness = open("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+    harness.event(Event::Text("a".to_owned()));
+    settle(&mut harness);
+    let echo = value(&harness, "LiveInputField");
+    assert!(echo.contains('a'), "{echo:?}");
+    tap(&mut harness, "CommandKeyboardDismissButton");
+    assert!(!focused(&harness, "LiveInputField"));
+
+    let pos = at(&harness, 0.5, 0.3);
+    click(&mut harness, pos);
+    assert_eq!(mode(&harness), TerminalInputMode::Live);
+    assert!(focused(&harness, "LiveInputField"));
+    assert_eq!(value(&harness, "LiveInputField"), echo, "the echo stays");
+}
+
+#[test]
+fn a_drag_on_the_terminal_leaves_the_mode_and_focus_alone() {
+    let mut harness = open("Selection Lab", COMPACT);
+    // A short mouse drag: no click and no selection.
+    let (start, end) = (at(&harness, 0.72, 0.65), at(&harness, 0.43, 0.38));
+    press_and_drag(&mut harness, start, 0.05, end);
+    assert_eq!(mode(&harness), TerminalInputMode::Command);
+    assert_ne!(focus_of(&harness, "LiveInputField"), Some(true));
+
+    // A long-press drag selects.
+    let (start, end) = (at(&harness, 0.22, 0.35), at(&harness, 0.68, 0.35));
+    press_and_drag(&mut harness, start, 0.5, end);
+    assert!(has_id(&harness, "TerminalCopySelectionButton"));
+    assert_eq!(mode(&harness), TerminalInputMode::Command);
+    assert_ne!(focus_of(&harness, "LiveInputField"), Some(true));
+}
+
+#[test]
+fn a_click_that_dismisses_a_selection_changes_neither_the_mode_nor_focus() {
+    for start_live in [false, true] {
+        let mut harness = open("Selection Lab", COMPACT);
+        if start_live {
+            tap(&mut harness, "InputModeToggleButton");
+            tap(&mut harness, "CommandKeyboardDismissButton");
+        }
+        let (start, end) = (at(&harness, 0.22, 0.35), at(&harness, 0.68, 0.35));
+        press_and_drag(&mut harness, start, 0.5, end);
+        assert!(has_id(&harness, "TerminalCopySelectionButton"));
+        let before = (
+            mode(&harness),
+            focus_of(&harness, "LiveInputField"),
+            focus_of(&harness, "CommandComposerField"),
+        );
+
+        let pos = at(&harness, 0.5, 0.8);
+        click(&mut harness, pos);
+        assert!(
+            !has_id(&harness, "TerminalCopySelectionButton"),
+            "the click dismissed the selection (live: {start_live})"
+        );
+        let after = (
+            mode(&harness),
+            focus_of(&harness, "LiveInputField"),
+            focus_of(&harness, "CommandComposerField"),
+        );
+        assert_eq!(after, before, "live: {start_live}");
+    }
+}
+
+#[test]
+fn a_click_on_the_terminal_while_the_drawer_is_open_does_not_switch() {
+    let mut harness = open("agent-lab", REGULAR);
+    harness.get_by_label("Surfaces").click();
+    settle(&mut harness);
+    assert!(harness.state().shell().drawer_open());
+    let pos = at(&harness, 0.05, 0.5);
+    click(&mut harness, pos);
+    assert_eq!(mode(&harness), TerminalInputMode::Command);
+    assert_ne!(focus_of(&harness, "LiveInputField"), Some(true));
+}
+
+/// The paste guard holds for a click on the terminal as it does for the chip: the click is
+/// applied after the deck takes a requested paste, so a paste that answers in the frame after
+/// the switch still goes into the draft and never to the LIVE terminal.
+#[test]
+fn a_paste_in_the_frame_after_a_terminal_click_goes_to_the_draft() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    ask_for_paste(&mut harness);
+    let pos = at(&harness, 0.5, 0.3);
+    pointer(&mut harness, pos, true);
+    // The click lands, and switches to LIVE, in the release frame.
+    pointer(&mut harness, pos, false);
+    assert_eq!(mode(&harness), TerminalInputMode::Live);
+
+    paste_next_frame(&mut harness, "rm -rf build\n");
+    let actions = harness.state_mut().drain_actions();
+    assert!(sends(&actions).is_empty(), "{actions:?}");
+    assert_eq!(draft(&harness), "rm -rf build\n");
 }
