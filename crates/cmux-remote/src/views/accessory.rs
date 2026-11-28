@@ -36,8 +36,12 @@ const PAD_KEY_HEIGHT: f32 = 44.0;
 const KEY_SPACING: f32 = 4.0;
 /// `inputFeedback(lineLimit: 1, maxWidth: 180)` in the landscape deck.
 const PAD_FEEDBACK_MAX_WIDTH: f32 = 180.0;
-/// How long a clipboard read requested by the paste key is waited for.
+/// How long a clipboard read requested by the paste key is waited for before the status line
+/// says it did not come. The request itself stays open until the paste arrives.
 const PASTE_WAIT_SECS: f64 = 1.0;
+
+/// The status line when the clipboard sent nothing within [`PASTE_WAIT_SECS`].
+pub const CLIPBOARD_SENT_NOTHING: &str = "Clipboard did not return text";
 
 /// The two text fields of the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +58,17 @@ pub struct AccessoryUi {
     /// from the field in egui; iOS buttons never take first responder, so the deck hands it
     /// back.
     last_focus: Option<Field>,
-    awaiting_paste: Option<f64>,
+    awaiting_paste: Option<PasteRequest>,
+}
+
+/// A clipboard read the paste key asked for, and the mode and surface it was asked under.
+#[derive(Debug)]
+struct PasteRequest {
+    asked: f64,
+    mode: TerminalInputMode,
+    surface_id: Option<String>,
+    /// The wait ran out and the status line says so.
+    reported: bool,
 }
 
 /// What the shortcut keys do.
@@ -409,10 +423,20 @@ pub fn show(
 
 /// A clipboard read the paste key asked for: the text goes into the draft
 /// (`composer.paste(UIPasteboard.general.string)`), not into whichever field has focus.
+///
+/// A safety guard: while the request is open, a paste event never reaches the LIVE field,
+/// where its line breaks would run in the remote shell. The request ends when the paste
+/// arrives or when the input mode or the surface changes; after [`PASTE_WAIT_SECS`] without
+/// one, the status line says the clipboard sent nothing.
 fn take_requested_paste(ui: &Ui, active: &mut ActiveState, state: &mut AccessoryUi) {
-    let Some(asked) = state.awaiting_paste else {
+    let Some(request) = &mut state.awaiting_paste else {
         return;
     };
+    if request.mode != active.view.input_mode || request.surface_id != active.view.active_surface_id
+    {
+        state.awaiting_paste = None;
+        return;
+    }
     let (now, pasted) = ui.input_mut(|i| {
         let position = i.events.iter().position(|e| matches!(e, Event::Paste(_)));
         let pasted = position.and_then(|p| match i.events.remove(p) {
@@ -424,9 +448,12 @@ fn take_requested_paste(ui: &Ui, active: &mut ActiveState, state: &mut Accessory
     if let Some(text) = pasted {
         active.view.composer.paste(Some(&text));
         state.awaiting_paste = None;
-    } else if now - asked > PASTE_WAIT_SECS {
+    } else if request.reported {
+        // Waiting quietly for a late paste.
+    } else if now - request.asked > PASTE_WAIT_SECS {
         // An empty clipboard sends no event; Swift's `paste(nil)` does nothing.
-        state.awaiting_paste = None;
+        request.reported = true;
+        active.local_input_error(CLIPBOARD_SENT_NOTHING);
     } else {
         ui.ctx().request_repaint();
     }
@@ -582,7 +609,12 @@ impl Deck<'_> {
         {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-            self.state.awaiting_paste = Some(ui.input(|i| i.time));
+            self.state.awaiting_paste = Some(PasteRequest {
+                asked: ui.input(|i| i.time),
+                mode: self.active.view.input_mode,
+                surface_id: self.active.view.active_surface_id.clone(),
+                reported: false,
+            });
             if self.active.view.input_mode == TerminalInputMode::Command {
                 self.state.focus = Some(Field::Command);
             }

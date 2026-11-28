@@ -454,6 +454,78 @@ fn the_paste_key_puts_the_clipboard_in_the_draft() {
     assert!(focused(&harness, "CommandComposerField"));
 }
 
+/// The sends in `actions`.
+fn sends(actions: &[UiAction]) -> Vec<&UiAction> {
+    actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action,
+                UiAction::SendText { .. }
+                    | UiAction::SendKey { .. }
+                    | UiAction::SendOk { .. }
+                    | UiAction::SubmitCommand { .. }
+            )
+        })
+        .collect()
+}
+
+/// The demo showing ACTIVE for `workspace`, with actions queued instead of applied.
+fn open_queued(workspace: &str, size: [f32; 2]) -> Harness<'static, CmuxApp> {
+    let app = CmuxApp::new(sample::demo(), &options(), ActionMode::Queue);
+    let mut harness = harness(app, size);
+    harness.run();
+    harness.get_by_label(workspace).click();
+    harness.run();
+    let _ = harness.state_mut().drain_actions();
+    harness
+}
+
+/// A safety guard: a clipboard that answers after the wait goes into the draft, never into
+/// the LIVE terminal, where its line breaks would be Enter keys.
+#[test]
+fn a_late_paste_never_reaches_the_live_terminal() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+    assert!(focused(&harness, "LiveInputField"));
+
+    // An empty clipboard sends no paste event; the request outlives the wait.
+    tap(&mut harness, "CommandPasteButton");
+    for _ in 0..8 {
+        harness.step();
+    }
+    assert_eq!(status(&harness), "Clipboard did not return text");
+
+    harness.event(Event::Paste("rm -rf build\n".to_owned()));
+    harness.run();
+    let actions = harness.state_mut().drain_actions();
+    assert!(sends(&actions).is_empty(), "{actions:?}");
+    assert_eq!(
+        harness.state().vm.active.view.composer.draft,
+        "rm -rf build\n"
+    );
+
+    // The paste ended the request: LIVE paste sends again.
+    harness.event(Event::Paste("ls".to_owned()));
+    harness.run();
+    assert_eq!(sends(&harness.state_mut().drain_actions()).len(), 1);
+}
+
+/// A mode change ends a paste request, so the next LIVE paste is the user's own.
+#[test]
+fn a_mode_change_ends_a_paste_request() {
+    let mut harness = open_queued("agent-lab", COMPACT);
+    tap(&mut harness, "InputModeToggleButton");
+    tap(&mut harness, "CommandPasteButton");
+    tap(&mut harness, "InputModeToggleButton");
+    tap(&mut harness, "InputModeToggleButton");
+    assert!(focused(&harness, "LiveInputField"));
+    harness.event(Event::Paste("ls".to_owned()));
+    harness.run();
+    assert_eq!(sends(&harness.state_mut().drain_actions()).len(), 1);
+    assert_eq!(harness.state().vm.active.view.composer.draft, "");
+}
+
 // MARK: TerminalSelectionUITests
 
 /// A point in the viewport at normalized offsets, like `coordinate(withNormalizedOffset:)`.

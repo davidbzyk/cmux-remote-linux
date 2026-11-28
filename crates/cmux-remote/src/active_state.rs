@@ -758,6 +758,12 @@ impl ActiveState {
         actions
     }
 
+    /// Shows a problem the view found before anything was sent, such as a key LIVE cannot
+    /// send. It shows where a failed send's error does and clears the same way.
+    pub fn local_input_error(&mut self, message: &str) {
+        self.view.composer.error_message = Some(message.to_owned());
+    }
+
     /// A `SendText`, `SendKey`, or `SendOk` returned.
     pub fn input_finished(&mut self, result: Result<(), String>) {
         match result {
