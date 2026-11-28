@@ -9,8 +9,8 @@
 //! answered with an error, as the relay does (`invalid_params`), so a test sees a wrong call
 //! instead of a quiet success. An accepted `surface.subscribe` is followed by the demo
 //! surface's `screen.full`, as the relay starts streaming. Each request is noted as it
-//! arrives, before any answer ([`FakeRelay::methods`]). A test can make a method fail,
-//! hold a method, one call, or the registration or the revoke until it releases it, have the
+//! arrives, before any answer ([`FakeRelay::methods`]). A test can make a method fail or
+//! give it an answer, hold a method, one call, or the registration or the revoke until it releases it, have the
 //! relay refuse registration with `403`, refuse the revoke, or push a frame to every open
 //! socket.
 
@@ -100,6 +100,7 @@ struct Relay {
     registration_hold: Mutex<Option<Hold>>,
     revoke_hold: Mutex<Option<Hold>>,
     failures: Mutex<HashMap<String, (String, String)>>,
+    answers: Mutex<HashMap<String, Value>>,
     holds: Mutex<HashMap<String, Hold>>,
     next_holds: Mutex<HashMap<String, VecDeque<Hold>>>,
     /// Every RPC request as it arrived: its method and params.
@@ -170,6 +171,11 @@ impl FakeRelay {
     /// Answers every later call of `method` with an error object.
     pub fn fail(&self, method: &str, code: &str, message: &str) {
         lock(&self.inner.failures).insert(method.to_owned(), (code.to_owned(), message.to_owned()));
+    }
+
+    /// Answers every later call of `method` with `result`, in place of the demo's answer.
+    pub fn answer(&self, method: &str, result: Value) {
+        lock(&self.inner.answers).insert(method.to_owned(), result);
     }
 
     /// Holds every later call of `method` until the returned hold is released.
@@ -400,6 +406,10 @@ impl Relay {
         }
         if let Err((code, message)) = check_call(method, &params) {
             return error_reply(id, code, &message);
+        }
+        let answer = lock(&self.answers).get(method).cloned();
+        if let Some(result) = answer {
+            return json!({"id": id, "ok": true, "result": result}).to_string();
         }
         match self.dispatch.call(method, params).await {
             Ok(mut response) => {
@@ -718,6 +728,18 @@ mod tests {
         hold.release();
         assert!(receive(&socket).await.contains(r#""id":"r1""#));
         eventually("the finished hold", || hold.finished()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_method_can_be_given_its_answer() {
+        let relay = FakeRelay::new();
+        relay.answer("host.battery", json!({"available": true, "percent": 41}));
+        let socket = socket(&relay).await;
+        send(&socket, "r1", "host.battery", json!({})).await;
+        let reply: Value = serde_json::from_str(&receive(&socket).await).unwrap();
+        assert_eq!(reply["id"], json!("r1"));
+        assert_eq!(reply["ok"], json!(true));
+        assert_eq!(reply["result"]["percent"], json!(41));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

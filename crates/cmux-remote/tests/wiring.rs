@@ -1220,11 +1220,23 @@ fn the_battery_badge_shows_the_host_status_store() {
     let mut wired = Wired::start(configured_relay());
     wired.open_agent_lab();
     assert!(wired.has_label("MacBook battery 88 percent, charging"));
+    wired.relay.answer(
+        "host.battery",
+        serde_json::json!({
+            "available": true,
+            "percent": 41,
+            "state": "discharging",
+            "is_charging": false,
+            "power_source": "Battery Power",
+        }),
+    );
     let before = wired.count("host.battery");
     wired.tap_id("HostBatteryBadge");
-    wired.wait_until("the battery refresh", |w| {
-        w.count("host.battery") == before + 1
+    wired.wait_until("the new level on the badge", |w| {
+        w.count("host.battery") == before + 1 && w.has_label("MacBook battery 41 percent")
     });
+    assert_eq!(wired.active().battery.percent, Some(41));
+    assert!(!wired.has_label("MacBook battery 88 percent, charging"));
 }
 
 /// SwiftUI drops the writes of a task whose view's `@State` was rebuilt. Swift's task would
