@@ -112,20 +112,13 @@ pub fn show(ui: &mut Ui, screen: Rect, selected: Tab, inbox_count: usize) -> Opt
                 egui::pos2(rect.right() - 10.0 - size.x, rect.top() + 4.0),
                 size,
             );
-            widgets::paint_badge(ui, badge, inbox_count);
-            // The label is the iOS accessibility label; the value is the text on the badge.
-            let label = format!("{inbox_count} unread inbox notifications");
-            let shown = widgets::badge_text(inbox_count);
-            let badge_response = ui.interact(
+            widgets::paint_badge(
+                ui,
                 badge,
-                ui.scope_id().with("InboxUnreadBadge"),
-                Sense::hover(),
+                "InboxUnreadBadge",
+                inbox_count,
+                format!("{inbox_count} unread inbox notifications"),
             );
-            badge_response.widget_info(move || {
-                let mut info = WidgetInfo::labeled(Role::Label, true, label.clone());
-                info.current_text_value = Some(shown.clone());
-                info
-            });
         }
     }
     picked

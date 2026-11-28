@@ -211,6 +211,9 @@ fn visuals() -> Visuals {
     v.selection.bg_fill = TERMINAL_SELECTION_FILL;
     v.selection.stroke = hairline(TERMINAL_TEXT);
     v.text_cursor.stroke = Stroke::new(2.0, ACCENT_GREEN);
+    // egui paints text field placeholders in the weak text color, whatever color the hint
+    // itself carries. iOS placeholders are dim; MUTED_DIM is the nearest readable token.
+    v.weak_text_color = Some(MUTED_DIM);
 
     let widget = |fill: Color32, stroke: Color32, fg: Color32| egui::style::WidgetVisuals {
         bg_fill: fill,

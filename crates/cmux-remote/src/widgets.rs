@@ -308,15 +308,6 @@ pub fn badge_text(count: usize) -> String {
     }
 }
 
-/// An unread badge: canvas-colored display text on accent red, at least 18 pt square.
-pub fn badge(ui: &mut Ui, count: usize, accessible_label: &str) -> Response {
-    let size = badge_size(ui, count);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    describe(&response, Role::Label, accessible_label, true);
-    paint_badge(ui, rect, count);
-    response
-}
-
 /// The size an unread badge needs.
 pub fn badge_size(ui: &Ui, count: usize) -> Vec2 {
     let galley = one_line(
@@ -328,17 +319,28 @@ pub fn badge_size(ui: &Ui, count: usize) -> Vec2 {
     vec2((galley.size().x + 10.0).max(18.0), 18.0)
 }
 
-/// Paints an unread badge into `rect`.
-pub fn paint_badge(ui: &Ui, rect: Rect, count: usize) {
+/// Paints an unread badge (canvas-colored display text on accent red) into `rect`.
+///
+/// Its accessible name is `label`, as in the iOS `accessibilityLabel`, and its value is the
+/// text shown on it. `id_salt` must be unique within `ui`.
+pub fn paint_badge(ui: &Ui, rect: Rect, id_salt: impl egui::AsIdSalt, count: usize, label: String) {
+    let shown = badge_text(count);
     let galley = one_line(
         ui,
-        theme::display(badge_text(count), 9.0),
+        theme::display(&shown, 9.0),
         theme::CANVAS,
         f32::INFINITY,
     );
     let painter = ui.painter();
     painter.rect_filled(rect, theme::radius(theme::BADGE_RADIUS), theme::ACCENT_RED);
     painter.galley(rect.center() - galley.size() / 2.0, galley, theme::CANVAS);
+    // `Role::Label` would replace the name with the value, so the badge is a status node.
+    ui.interact(rect, ui.scope_id().with(id_salt), Sense::hover())
+        .widget_info(move || {
+            let mut info = WidgetInfo::labeled(Role::Status, true, label.clone());
+            info.current_text_value = Some(shown.clone());
+            info
+        });
 }
 
 /// A 6 pt status dot.
@@ -386,10 +388,8 @@ pub fn text_field(
                     ui.label(theme::display(prefix, 14.0).color(color));
                 }
                 let edit = TextEdit::singleline(text)
-                    .hint_text(
-                        theme::mono(style.hint.clone(), style.size, Weight::Regular)
-                            .color(theme::MUTED),
-                    )
+                    // egui colors the hint with the theme's weak text color (MUTED_DIM).
+                    .hint_text(theme::mono(style.hint.clone(), style.size, Weight::Regular))
                     .font(theme::mono_font(style.size, Weight::Regular))
                     .text_color(theme::INK)
                     .frame(Frame::NONE)

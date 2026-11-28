@@ -307,19 +307,13 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
             egui::pos2(trailing - size.x, inner.center().y - size.y / 2.0),
             size,
         );
-        widgets::paint_badge(ui, badge, card.unread_count);
-        let label = format!("{} unread notifications", card.unread_count);
-        let shown = widgets::badge_text(card.unread_count);
-        ui.interact(
+        widgets::paint_badge(
+            ui,
             badge,
-            ui.scope_id().with(("WorkspaceBadge", &workspace.id)),
-            Sense::hover(),
-        )
-        .widget_info(move || {
-            let mut info = WidgetInfo::labeled(Role::Label, true, label.clone());
-            info.current_text_value = Some(shown.clone());
-            info
-        });
+            ("WorkspaceBadge", &workspace.id),
+            card.unread_count,
+            format!("{} unread notifications", card.unread_count),
+        );
         trailing -= size.x + 14.0;
     }
 
@@ -366,31 +360,27 @@ fn workspace_card(ui: &mut Ui, workspace: &WorkspaceRow, card: &CardModel) -> Op
 
     // Rename and close.
     let busy = card.is_renaming || card.is_closing;
-    let rename = ui
-        .scope_builder(UiBuilder::new().max_rect(rename_rect), |ui| {
-            widgets::card_icon_button(
-                ui,
-                Icon::Pencil,
-                &format!("Rename workspace {}", workspace.name),
-                card.is_renaming,
-                !busy,
-            )
-        })
-        .inner;
+    // Children placed at fixed rects; unlike `scope_builder` they leave the list's cursor
+    // where the card allocation put it.
+    let mut button = |rect: Rect, icon: Icon, label: String, loading: bool| {
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+        widgets::card_icon_button(&mut child, icon, &label, loading, !busy)
+    };
+    let rename = button(
+        rename_rect,
+        Icon::Pencil,
+        format!("Rename workspace {}", workspace.name),
+        card.is_renaming,
+    );
     if rename.clicked() {
         event = Some(CardEvent::Rename);
     }
-    let close = ui
-        .scope_builder(UiBuilder::new().max_rect(close_rect), |ui| {
-            widgets::card_icon_button(
-                ui,
-                Icon::Xmark,
-                &format!("Close workspace {}", workspace.name),
-                card.is_closing,
-                !busy,
-            )
-        })
-        .inner;
+    let close = button(
+        close_rect,
+        Icon::Xmark,
+        format!("Close workspace {}", workspace.name),
+        card.is_closing,
+    );
     if close.clicked() {
         event = Some(CardEvent::Close);
     }

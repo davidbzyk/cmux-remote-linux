@@ -8,6 +8,7 @@ use eframe::egui::{
     WidgetInfo, vec2,
 };
 
+use crate::layout::SizeClass;
 use crate::theme::{self, Weight};
 use crate::view_model::{UiAction, WorkspacesState};
 use crate::widgets;
@@ -43,7 +44,10 @@ pub fn show(ui: &mut Ui, screen: Rect, state: &WorkspacesState) -> DrawerEvent {
         event = DrawerEvent::Dismissed;
     }
 
-    let width = WIDTH.min(screen.width());
+    let width = match SizeClass::from_width(screen.width()) {
+        SizeClass::Compact => screen.width(),
+        SizeClass::Regular => WIDTH,
+    };
     let panel = Rect::from_min_max(egui::pos2(screen.right() - width, screen.top()), screen.max);
     egui::Area::new(Id::unique("SurfaceDrawer"))
         .order(Order::Foreground)
