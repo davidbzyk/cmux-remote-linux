@@ -34,7 +34,7 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "wgpu",
     "x11",
 ] }
-egui_kittest = { version = "0.37.0", features = ["snapshot", "wgpu"] }
+egui_kittest = { version = "0.37.0", features = ["eframe", "snapshot", "wgpu"] }
 log = "0.4.34"
 
 [workspace.lints.rust]
