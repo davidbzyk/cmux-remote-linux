@@ -268,7 +268,7 @@ impl Tab {
 
 /// Text the user typed. `Debug` prints its length, never the text.
 #[derive(Clone, PartialEq, Eq, Default)]
-pub struct TypedText(pub String);
+pub struct TypedText(String);
 
 impl TypedText {
     /// The text.
@@ -280,6 +280,12 @@ impl TypedText {
 impl From<&str> for TypedText {
     fn from(text: &str) -> Self {
         Self(text.to_owned())
+    }
+}
+
+impl From<String> for TypedText {
+    fn from(text: String) -> Self {
+        Self(text)
     }
 }
 

@@ -745,7 +745,7 @@ impl ActiveState {
         self.with_target(|workspace_id, surface_id| UiAction::SubmitCommand {
             workspace_id,
             surface_id,
-            command: TypedText(command),
+            command: TypedText::from(command),
         })
     }
 
@@ -1627,16 +1627,27 @@ mod tests {
         assert_eq!(active.input_feedback(), Some(("bad", true)));
     }
 
+    /// The Debug output never carries terminal rows or typed text (AGENTS.md), whichever
+    /// field holds them: the grid, the draft, the history, the echo, or the status line.
     #[test]
-    fn debug_output_leaves_typed_text_out() {
+    fn debug_output_has_no_rows_or_typed_text() {
         let ws = workspaces();
         let mut active = showing_a1(&ws);
+        let rows = vec!["row-secret".to_owned()];
+        active
+            .surface
+            .apply_screen_full("A1", 1, 20, 1, &rows, CursorPos::new(0, 0));
+        active.view.composer.draft = "history-secret".to_owned();
+        let mut actions = active.submit_command();
         active.toggle_input_mode();
         active.live_text("hunter2");
+        active.view.composer.draft = "draft-secret".to_owned();
         active.surface.input_status = TerminalInputStatus::Sent("Sent hunter2".to_owned());
-        let actions = active.send_text("hunter2");
+        actions.extend(active.send_text("hunter2"));
         let debug = format!("{active:?} {actions:?}");
-        assert!(!debug.contains("hunter2"), "{debug}");
+        for secret in ["row-secret", "history-secret", "draft-secret", "hunter2"] {
+            assert!(!debug.contains(secret), "{secret} in {debug}");
+        }
     }
 
     // MARK: surface store mirror

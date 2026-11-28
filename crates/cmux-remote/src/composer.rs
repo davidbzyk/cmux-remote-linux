@@ -194,6 +194,10 @@ impl fmt::Debug for LiveInputAction {
     }
 }
 
+/// The most Backspace keys one deletion sends: the relay's rate limit for `surface.` calls
+/// per second (`Sources/RelayCore/RateLimiter.swift:25`), past which it refuses them anyway.
+pub const MAX_DELETIONS: usize = 200;
+
 /// Turns LIVE field edits into sends (`LiveTerminalInputTranslator`).
 pub struct LiveInputTranslator;
 
@@ -224,8 +228,11 @@ impl LiveInputTranslator {
     }
 
     /// `count` deletions become as many Backspace keys.
+    ///
+    /// Safety guard: at most [`MAX_DELETIONS`], where Swift builds `count` of them, so a
+    /// huge count cannot exhaust memory.
     pub fn interpret_deletion(count: i64) -> Vec<LiveInputAction> {
-        let count = usize::try_from(count).unwrap_or(0);
+        let count = usize::try_from(count).unwrap_or(0).min(MAX_DELETIONS);
         vec![LiveInputAction::Key(Key::Backspace); count]
     }
 
@@ -513,6 +520,10 @@ mod tests {
         );
         assert!(LiveInputTranslator::interpret_deletion(0).is_empty());
         assert!(LiveInputTranslator::interpret_deletion(-3).is_empty());
+        assert_eq!(
+            LiveInputTranslator::interpret_deletion(i64::MAX).len(),
+            MAX_DELETIONS
+        );
         assert!(LiveInputTranslator::interpret("").is_empty());
     }
 
