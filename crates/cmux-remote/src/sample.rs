@@ -73,16 +73,18 @@ const DEMO_UNREAD: &[&str] = &["WS-DEMO-3", "WS-DEMO-1", "WS-DEMO-5"];
 
 /// The demo view model: connected, the demo workspaces, and the demo inbox unread.
 pub fn demo() -> ViewModel {
-    let mut workspaces = Vec::new();
-    let mut surfaces = BTreeMap::new();
+    let mut state = WorkspacesState {
+        connection: ConnectionState::Connected,
+        ..WorkspacesState::default()
+    };
     for (index, (id, name, rows)) in DEMO_WORKSPACES.iter().enumerate() {
-        workspaces.push(WorkspaceRow {
+        state.workspaces.push(WorkspaceRow {
             id: (*id).to_owned(),
             name: (*name).to_owned(),
             index: i64::try_from(index).unwrap_or(i64::MAX),
         });
-        surfaces.insert(
-            (*id).to_owned(),
+        state.set_surfaces(
+            id,
             rows.iter()
                 .enumerate()
                 .map(|(index, (sid, title))| SurfaceRow {
@@ -98,13 +100,7 @@ pub fn demo() -> ViewModel {
         *unread_by_workspace.entry((*id).to_owned()).or_insert(0) += 1;
     }
     ViewModel {
-        workspaces: WorkspacesState {
-            workspaces,
-            selected_id: None,
-            surfaces_by_workspace_id: surfaces,
-            connection: ConnectionState::Connected,
-            refreshing: false,
-        },
+        workspaces: state,
         workspace_activity: WorkspaceActivity::default(),
         inbox: InboxSummary {
             unread_by_workspace,

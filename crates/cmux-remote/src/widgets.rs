@@ -710,7 +710,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bordered_frames_keep_the_border_inside_the_padding() {
+    fn bordered_frames_measure_the_padding_from_the_outer_edge() {
         // `.padding(14).overlay(strokeBorder(lineWidth: 1))` is 14 pt from edge to content.
         assert_eq!(f32::from(HAIRLINE_MARGIN), theme::HAIRLINE_WIDTH);
         let frame = bordered_frame(

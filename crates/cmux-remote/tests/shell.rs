@@ -917,9 +917,9 @@ fn text_color(shapes: &[Shape], text: &str) -> Option<Color32> {
 }
 
 #[test]
-fn system_controls_paint_in_the_dark_appearance() {
-    // Swift bug (SettingsView.swift:55, :70, :106): system controls follow the device
-    // appearance. The port paints them with the dark values whatever the desktop theme.
+fn system_controls_use_the_dark_tokens() {
+    // The port's fix for the Swift bug at SettingsView.swift:55, :70, :106: the app has no
+    // light theme, so this pins that system controls are painted with the dark tokens.
     let mut harness = local(WIDE);
     harness.get_by_label("Settings").click();
     harness.run();
