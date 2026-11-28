@@ -67,6 +67,21 @@ pub const TERMINAL_SELECTION_OUTLINE: Color32 =
     Color32::from_rgba_unmultiplied_const(0xF1, 0xF2, 0xF8, 235);
 /// Selection handles and controls.
 pub const TERMINAL_SELECTION_CONTROL: Color32 = ACCENT_BLUE;
+/// The terminal cursor block: accent green at 85% (`TerminalView.swift:334`).
+pub const TERMINAL_CURSOR: Color32 = Color32::from_rgba_unmultiplied_const(0x9E, 0xCE, 0x6A, 217);
+/// The CRT scanline band over the terminal canvas: black at 11.46% (alpha 29), the mean
+/// darkness of `cmuxScanlines` over the darkened half of each 5 pt cycle, 0.18 × 2/π
+/// (`UI/CmuxShaders.metal:13-30`, with the defaults of `UI/CmuxTheme.swift:202`: line height
+/// 2.5, intensity 0.18, shift 0.4).
+pub const TERMINAL_SCANLINE: Color32 = Color32::from_black_alpha(29);
+/// The command field placeholder: ink at 65% (`WorkspaceView.swift:385`).
+pub const INK_PLACEHOLDER: Color32 = Color32::from_rgba_unmultiplied_const(0xC0, 0xCA, 0xF5, 166);
+/// The new-surface chip border: accent green at 75% (`WorkspaceView.swift:1032`).
+pub const ACCENT_GREEN_BORDER: Color32 =
+    Color32::from_rgba_unmultiplied_const(0x9E, 0xCE, 0x6A, 191);
+/// The battery badge: raised surface at 72% (`WorkspaceView.swift:1079`).
+pub const BATTERY_BADGE_FILL: Color32 =
+    Color32::from_rgba_unmultiplied_const(0x29, 0x2E, 0x42, 184);
 
 /// Border of destructive buttons: accent red at 45% (`UNPAIR THIS DEVICE`).
 pub const DANGER_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(0xF7, 0x76, 0x8E, 115);
@@ -124,6 +139,10 @@ pub const HARD_SHADOW: Color32 = Color32::from_black_alpha(179);
 
 /// Corner radius of keycaps, buttons, inputs, and icon buttons.
 pub const KEYCAP_RADIUS: u8 = 6;
+
+/// A disabled attachment button's opacity (`.opacity(isEnabled ? 1 : 0.55)`,
+/// `AttachmentPicker.swift:29`).
+pub const ATTACHMENT_DISABLED_OPACITY: f32 = 0.55;
 /// Corner radius of workspace cards, the filter bar, the error banner, and the tab bar's
 /// selected-tab highlight.
 pub const ROW_RADIUS: u8 = 8;
@@ -133,6 +152,8 @@ pub const SECTION_RADIUS: u8 = 10;
 pub const PANEL_RADIUS: u8 = 12;
 /// Corner radius of the numbered tutorial steps.
 pub const STEP_RADIUS: u8 = 4;
+/// Corner radius of the CMD and LIVE input mode toggle (`WorkspaceView.swift:366`).
+pub const TOGGLE_RADIUS: u8 = 5;
 /// Corner radius of unread badges.
 pub const BADGE_RADIUS: u8 = 3;
 
@@ -278,6 +299,25 @@ pub fn visuals() -> Visuals {
     v.widgets.active = widget(SURFACE_SUNKEN, BORDER, INK);
     v.widgets.open = widget(SURFACE_RAISED, BORDER, INK);
     v
+}
+
+/// The color of a resolved terminal color: a theme token, or the ANSI escape's own RGB value.
+pub fn terminal_color(color: cmux_term::PaletteColor) -> Color32 {
+    use cmux_term::{PaletteColor, ThemeColor};
+    match color {
+        PaletteColor::Rgb(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
+        PaletteColor::Theme(theme) => match theme {
+            ThemeColor::TerminalText => TERMINAL_TEXT,
+            ThemeColor::MutedDim => MUTED_DIM,
+            ThemeColor::Muted => MUTED,
+            ThemeColor::AccentRed => ACCENT_RED,
+            ThemeColor::AccentGreen => ACCENT_GREEN,
+            ThemeColor::AccentYellow => ACCENT_YELLOW,
+            ThemeColor::AccentBlue => ACCENT_BLUE,
+            ThemeColor::AccentMagenta => ACCENT_MAGENTA,
+            ThemeColor::AccentCyan => ACCENT_CYAN,
+        },
+    }
 }
 
 #[cfg(test)]

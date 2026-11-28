@@ -82,7 +82,7 @@ impl NamedColor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AnsiColor {
     /// The terminal default. As a foreground it resolves to the terminal text color. As a
-    /// background, iOS paints nothing; the M4 view will do the same (planned).
+    /// background, iOS paints nothing, and neither does the M4 view.
     #[default]
     Default,
     /// A standard color (SGR 30-37, 40-47).

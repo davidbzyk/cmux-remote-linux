@@ -48,6 +48,11 @@ measurements) say where in their own tables. The `theme` module holds them all (
 |---|---|---:|---|
 | Danger border | `theme::DANGER_BORDER` | Accent red at 45% | `SettingsView.swift:177`, the UNPAIR THIS DEVICE border |
 | Error border | `theme::ERROR_BORDER` | Accent red at 50% | `WorkspaceListView.swift:64`, the action error banner |
+| Terminal cursor | `theme::TERMINAL_CURSOR` | Accent green at 85% | `TerminalView.swift:334`, the cursor block |
+| Scanline | `theme::TERMINAL_SCANLINE` | `#000000` at 11.46% | `UI/CmuxShaders.metal:13-30` with the defaults at `UI/CmuxTheme.swift:202`: the mean darkness of the 18% sine band over the darkened half of each 5 pt cycle, 0.18 × 2/π |
+| Command placeholder | `theme::INK_PLACEHOLDER` | Primary text at 65% | `WorkspaceView.swift:385`, "type a command…" |
+| New-surface border | `theme::ACCENT_GREEN_BORDER` | Accent green at 75% | `WorkspaceView.swift:1032`, the `new` chip |
+| Battery badge | `theme::BATTERY_BADGE_FILL` | Raised surface at 72% | `WorkspaceView.swift:1079`, the header battery badge |
 
 ### iOS system colors
 
@@ -89,9 +94,11 @@ Use the semantic names above.
 | `theme::SECTION_RADIUS` | 10 | `SettingsView.swift:197`, Settings sections |
 | `theme::PANEL_RADIUS` | 12 | `CmuxTheme.swift:115`, the `cmuxHairline` default |
 | `theme::STEP_RADIUS` | 4 | `SettingsView.swift:357`, the tutorial step numbers |
+| `theme::TOGGLE_RADIUS` | 5 | `WorkspaceView.swift:366`, the CMD and LIVE input mode toggle |
 | `theme::BADGE_RADIUS` | 3 | `ContentView.swift:148` and `WorkspaceListView.swift:305`, unread badges |
 | `theme::DISPLAY_TRACKING` | 0.4 pt | `CmuxTheme.swift:98`, letter spacing of display text |
 | `theme::HAIRLINE_WIDTH` | 1 pt | `CmuxTheme.swift:119`, every `strokeBorder` |
+| `theme::ATTACHMENT_DISABLED_OPACITY` | 0.55 | `AttachmentPicker.swift:29`, a disabled attachment button (the photo button uses it too until M6) |
 
 **Rule: no raw colors in view code.** If a view needs a color that has no token, add a
 semantic token to the theme module first, then use it.
@@ -178,12 +185,15 @@ bottom insets equal to the overlays above and below it.
 
 These have no iOS equivalent.
 
-- **Keyboard passthrough.** When the terminal has focus, key presses go to the Mac terminal.
-  Focus leaves the terminal on a visible, documented shortcut so keyboard-only users can
-  reach the rest of the UI.
-- **Ctrl+wheel zoom** changes the terminal font size.
-- **Drag and drop attachments.** Dropping files on the window starts an upload. Only files
-  the user drops or picks are sent.
+- **Keyboard passthrough.** When the LIVE field has focus, key presses go to the Mac
+  terminal: text, Enter, Tab, Escape, Backspace, Delete, Home, End, Page Up and Down, the
+  arrows, and Ctrl or Alt with those keys, a letter, or a digit (`views::passthrough`).
+  Shift+Escape leaves the field, so keyboard-only users can reach the rest of the UI. A key
+  the relay cannot name, such as F5, is not sent, and the status line says so.
+- **Enter submits** in CMD mode; Shift+Enter starts a new line.
+- **Ctrl+wheel and touchpad pinch zoom** change the terminal font size, 8 to 32 pt.
+- **Drag and drop attachments** (planned, M6). Dropping files on the window starts an
+  upload. Only files the user drops or picks are sent.
 
 ## 7. Motion and interaction
 

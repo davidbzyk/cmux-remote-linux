@@ -36,6 +36,14 @@ pub fn accessibility_identifier(response: &Response, identifier: &'static str) {
         .accesskit_node_builder(response.id, |node| node.set_author_id(identifier));
 }
 
+/// Gives a widget the value the iOS view sets with `.accessibilityValue`. `value` runs only
+/// while an accessibility client is connected, so a costly value is not built every frame.
+pub fn accessibility_value(response: &Response, value: impl FnOnce() -> String) {
+    response
+        .ctx
+        .accesskit_node_builder(response.id, |node| node.set_value(value()));
+}
+
 /// Lays out one line of text that is cut with `…` when it is wider than `max_width`, the way
 /// SwiftUI's `lineLimit(1)` truncates.
 fn one_line(
@@ -152,6 +160,19 @@ pub fn bordered_frame(fill: Color32, border: Color32, corner: u8, padding: Margi
 /// A surface panel with a hairline border, 14 pt padding, and the given corner radius.
 pub fn panel_frame(corner: u8) -> Frame {
     bordered_frame(theme::SURFACE, theme::DIVIDER, corner, Margin::same(14))
+}
+
+/// Paints a filled box with its hairline border drawn inside the rectangle, as the keycaps,
+/// chips, and panels of the ACTIVE view are drawn.
+pub fn paint_bordered(
+    painter: &egui::Painter,
+    rect: Rect,
+    corner: egui::CornerRadius,
+    fill: Color32,
+    border: Color32,
+) {
+    painter.rect_filled(rect, corner, fill);
+    painter.rect_stroke(rect, corner, theme::hairline(border), StrokeKind::Inside);
 }
 
 /// Colors of a full-width bracketed action button.

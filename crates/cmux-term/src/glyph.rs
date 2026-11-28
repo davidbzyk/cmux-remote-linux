@@ -7,7 +7,8 @@
 //! for look-alikes.
 //!
 //! Only render-run text uses this; plain text and copied text keep the source scalars.
-//! Whether the M4 egui renderer (planned) honors U+FE0E with its fonts is not verified.
+//! The M4 egui renderer drops U+FE0E at draw time, since egui's fonts have no presentation
+//! selectors (`docs/porting-map.md`, the VS-15 row).
 
 /// U+FE0E VARIATION SELECTOR-15, which requests text presentation.
 pub const TEXT_PRESENTATION_SELECTOR: char = '\u{FE0E}';

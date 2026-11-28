@@ -7,13 +7,24 @@
 //!
 //! The comparison uses kittest's strict defaults, so a machine with a different GPU driver
 //! may need to regenerate the PNGs before comparing its own changes.
+//!
+//! Like the app, the harness draws glyphs the bundled fonts lack (the demo terminal's
+//! box-drawing and Hangul text) with system fonts, so the PNGs also depend on the fonts
+//! installed.
+//!
+//! ACTIVE runs on the wired app in demo mode, so its terminal shows what the demo dispatch
+//! sends; the other screens run on the plain shell with the fixed demo view model.
 
 use cmux_remote::app::CmuxApp;
 use cmux_remote::cli::Options;
 use cmux_remote::theme;
 use cmux_remote::views::splash;
+use cmux_remote::wiring::WiredApp;
+use eframe::egui;
 use egui_kittest::kittest::Queryable;
-use egui_kittest::{Harness, SnapshotResults};
+use egui_kittest::{Harness, HarnessBuilder, SnapshotResults};
+use egui_system_font_provider::SystemFontProvider;
+use std::sync::Arc;
 
 mod support;
 
@@ -22,15 +33,53 @@ const COMPACT: [f32; 2] = [430.0, 932.0];
 /// A desktop-sized regular window.
 const REGULAR: [f32; 2] = [1100.0, 760.0];
 
-fn harness(size: [f32; 2], skip_splash: bool) -> Harness<'static, CmuxApp> {
-    let options = Options { skip_splash };
-    let app = CmuxApp::new(support::demo(), &options);
+fn builder<S>(size: [f32; 2]) -> HarnessBuilder<S> {
     Harness::builder()
         .with_size(size)
         .with_pixels_per_point(2.0)
         .with_render_cursor(false)
-        .with_context_setup(theme::install)
-        .build_eframe(move |_| app)
+        .allow_missing_glyphs()
+        .with_context_setup(|ctx| {
+            theme::install(ctx);
+            ctx.add_font_provider(Arc::new(SystemFontProvider::new()));
+        })
+}
+
+fn harness(size: [f32; 2], skip_splash: bool) -> Harness<'static, CmuxApp> {
+    let options = Options { skip_splash };
+    let app = CmuxApp::new(support::demo(), &options);
+    builder(size).build_eframe(move |_| app)
+}
+
+/// The app in demo mode (the saved setting) on ACTIVE for agent-lab, once the demo inbox is
+/// in, the first surface is painted and the battery has answered, so each picture shows the
+/// same state. The directory holds the settings file until the harness is dropped.
+fn active(size: [f32; 2]) -> (Harness<'static, WiredApp>, support::TempDir) {
+    let dir = support::TempDir::new("snapshots");
+    let launch = support::saved_demo_launch(&dir);
+    let options = Options { skip_splash: true };
+    // The terminal's scroll to the bottom, after the subscribe, animates for a few frames.
+    let mut harness = builder(size)
+        .with_max_steps(12)
+        .build_eframe(move |cc| WiredApp::new(&cc.egui_ctx, &options, launch));
+    // `bootstrapDemo` fills the inbox after 1.5 s.
+    support::wait_until(&mut harness, "the demo inbox", |h| {
+        let unread = &h.state().shell().vm.inbox.unread_by_workspace;
+        ["WS-DEMO-1", "WS-DEMO-3", "WS-DEMO-5"]
+            .iter()
+            .all(|id| unread.contains_key(*id))
+    });
+    // Not `click`: its runs would start while ACTIVE's calls are out.
+    harness.get_by_label("agent-lab").click();
+    support::wait_until(&mut harness, "the first surface", |h| {
+        let active = &h.state().shell().vm.active;
+        active.surface.rev > 0
+            && active.battery.percent.is_some()
+            && h.state().pending_actions() == 0
+    });
+    harness.remove_cursor();
+    harness.run();
+    (harness, dir)
 }
 
 fn shell(size: [f32; 2]) -> Harness<'static, CmuxApp> {
@@ -41,7 +90,7 @@ fn shell(size: [f32; 2]) -> Harness<'static, CmuxApp> {
 
 /// Clicks the node with `label`, then moves the pointer away so hover states and the
 /// cursor stay out of the picture.
-fn click(harness: &mut Harness<'static, CmuxApp>, label: &str) {
+fn click<S>(harness: &mut Harness<'static, S>, label: &str) {
     harness.get_by_label(label).click();
     harness.run();
     harness.remove_cursor();
@@ -137,13 +186,44 @@ fn close_workspace_dialog() {
 fn active_and_drawer() {
     let mut results = SnapshotResults::new();
     for (name, size) in sizes() {
-        let mut harness = shell(size);
-        click(&mut harness, "agent-lab");
+        let (mut harness, _dir) = active(size);
+        harness.remove_cursor();
+        harness.run();
         results.add(harness.try_snapshot(format!("active-{name}")));
+        click(&mut harness, "Switch to live input mode");
+        results.add(harness.try_snapshot(format!("active-live-{name}")));
+        click(&mut harness, "Switch to command input mode");
         click(&mut harness, "Surfaces");
         results.add(harness.try_snapshot(format!("drawer-{name}")));
     }
     results.unwrap();
+}
+
+/// The terminal viewport is painted opaque black, sampled from the rendered pixels rather
+/// than read from its `opaque-black` accessibility value: a point in the canvas's left
+/// inset, where no text, cursor, or selection is drawn.
+#[test]
+#[ignore = "needs a wgpu adapter"]
+fn the_terminal_viewport_paints_opaque_black() {
+    for (name, size) in sizes() {
+        let (mut harness, _dir) = active(size);
+        let viewport = harness
+            .get_by(|node| node.author_id() == Some("TerminalViewport"))
+            .rect();
+        let point = egui::pos2(viewport.left() + 4.0, viewport.center().y);
+        let pixels_per_point = harness.ctx.pixels_per_point();
+        let image = harness.render().unwrap_or_else(|error| panic!("{error}"));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (x, y) = (
+            (point.x * pixels_per_point) as u32,
+            (point.y * pixels_per_point) as u32,
+        );
+        assert_eq!(
+            image.get_pixel(x, y).0,
+            [0, 0, 0, 255],
+            "{name} at {point:?}"
+        );
+    }
 }
 
 #[test]

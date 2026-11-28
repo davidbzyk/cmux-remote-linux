@@ -12,15 +12,17 @@ use std::time::{Duration, Instant};
 
 use cmux_client::config::{AppConfig, AppOptions};
 use cmux_client::demo;
-use cmux_client::testing::FakeRelay;
+use cmux_client::stores::InputStatus;
+use cmux_client::testing::{FakeRelay, Hold};
+use cmux_proto::{PushFrame, ScreenChecksum};
 use cmux_remote::cli::Options;
 use cmux_remote::theme;
 use cmux_remote::view_model::{ConnectionState, Tab};
 use cmux_remote::wiring::{Launch, WiredApp};
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Key, Modifiers};
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use tokio::runtime::Runtime;
 
 /// A relay host the endpoint policy allows: loopback.
@@ -96,6 +98,9 @@ impl Wired {
         let harness = Harness::builder()
             .with_size([1200.0, 860.0])
             .with_max_steps(64)
+            // ACTIVE draws the battery's `↯` and the demo rows' box-drawing and Hangul text,
+            // which the bundled fonts lack; the app draws those with system fonts.
+            .allow_missing_glyphs()
             .with_context_setup(theme::install)
             .build_eframe(move |cc| WiredApp::new(&cc.egui_ctx, &options, launch));
         Self {
@@ -272,6 +277,34 @@ fn the_saved_demo_flag_starts_demo_too() {
     });
     wired.wait_for_demo_workspaces();
     assert!(wired.app().shell().vm.settings.demo_mode);
+}
+
+/// `WorkspaceView.swift:209-214` shows `DEMO` for the saved `demoMode` flag only. The fake-relay
+/// launch runs demo without it (`CmuxRemoteApp.swift:123`), and so does `--demo`.
+#[test]
+fn only_the_saved_demo_flag_shows_the_demo_badge() {
+    for (setup, badge) in [
+        (
+            Setup {
+                args: &["--demo"],
+                ..Setup::default()
+            },
+            false,
+        ),
+        (
+            Setup {
+                config: Some("demo_mode = true\n"),
+                ..Setup::default()
+            },
+            true,
+        ),
+    ] {
+        let mut wired = Wired::start(setup);
+        wired.wait_for_demo_workspaces();
+        wired.click("agent-lab");
+        wired.wait_until("claude-code on screen", |w| w.shows("SF-DEMO-1A"));
+        assert_eq!(wired.has_label("Demo mode active"), badge);
+    }
 }
 
 #[test]
@@ -819,4 +852,663 @@ fn a_create_adds_the_typed_workspace() {
             .methods()
             .contains(&"workspace.create".to_owned())
     );
+}
+
+// MARK: ACTIVE
+
+/// The first rows `screen.full` shows for a demo surface.
+fn demo_rows(surface_id: &str) -> Vec<String> {
+    demo::screen_full(surface_id).unwrap().rows
+}
+
+impl Wired {
+    fn active(&self) -> &cmux_remote::active_state::ActiveState {
+        &self.app().shell().vm.active
+    }
+
+    /// Clicks the node with an iOS accessibility identifier.
+    fn tap_id(&mut self, id: &str) {
+        self.harness
+            .get_by(|node| node.author_id() == Some(id))
+            .click();
+        self.settle();
+    }
+
+    /// The input status line (`InputStatusMessage`).
+    fn status(&self) -> String {
+        self.harness
+            .query_by(|node| node.author_id() == Some("InputStatusMessage"))
+            .and_then(|node| node.value())
+            .unwrap_or_default()
+    }
+
+    /// Whether the node with an iOS identifier is disabled and whether it has focus.
+    fn disabled_and_focused(&self, id: &str) -> (bool, bool) {
+        let node = self.harness.get_by(|node| node.author_id() == Some(id));
+        let node = node.accesskit_node();
+        (node.is_disabled(), node.is_focused())
+    }
+
+    /// Whether ACTIVE shows `surface_id` with the rows of its demo screen.
+    fn shows(&self, surface_id: &str) -> bool {
+        let surface = &self.active().surface;
+        surface.subscribed.as_deref() == Some(surface_id)
+            && surface.grid.raw_rows() == demo_rows(surface_id)
+    }
+
+    /// Opens ACTIVE on agent-lab and waits until it shows claude-code and the battery, the
+    /// last of `.task`'s calls.
+    fn open_agent_lab(&mut self) {
+        self.wait_for_demo_workspaces();
+        self.click("agent-lab");
+        self.wait_until("claude-code on screen", |w| {
+            w.shows("SF-DEMO-1A") && w.active().battery.percent == Some(88)
+        });
+        self.wait_until("ACTIVE's calls to report", |w| {
+            w.app().pending_actions() == 0
+        });
+    }
+
+    fn count(&self, method: &str) -> usize {
+        self.relay.methods().iter().filter(|m| *m == method).count()
+    }
+}
+
+/// A pointer move with the primary button pressed or released at `pos`.
+fn pointer(wired: &mut Wired, pos: Pos2, pressed: bool) {
+    wired.harness.event(Event::PointerMoved(pos));
+    wired.harness.event(Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    wired.harness.step();
+}
+
+/// A screen push that changes nothing on screen keeps the selection: the grid keeps its
+/// epoch, so the terminal does not dismiss what was selected.
+#[test]
+fn a_selection_survives_a_screen_push_that_changes_nothing() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    wired.click("Selection Lab");
+    wired.wait_until("the selection lab on screen", |w| {
+        w.shows("SF-DEMO-SELECTION") && w.app().pending_actions() == 0
+    });
+    let viewport = wired
+        .harness
+        .get_by(|node| node.author_id() == Some("TerminalViewport"))
+        .rect();
+    let at = |dx: f32| {
+        pos2(
+            viewport.left() + viewport.width() * dx,
+            viewport.top() + viewport.height() * 0.2,
+        )
+    };
+    let (from, to) = (at(0.1), at(0.5));
+    pointer(&mut wired, from, true);
+    let pressed = wired.harness.ctx.input(|input| input.time);
+    while wired.harness.ctx.input(|input| input.time) - pressed < 0.6 {
+        wired.harness.step();
+    }
+    for step in 1..=4u8 {
+        let t = f32::from(step) / 4.0;
+        wired.harness.event(Event::PointerMoved(from.lerp(to, t)));
+        wired.harness.step();
+    }
+    pointer(&mut wired, to, false);
+    wired.settle();
+    let selected = |w: &Wired| {
+        w.harness
+            .get_by(|node| node.author_id() == Some("TerminalViewport"))
+            .value()
+            .unwrap_or_default()
+            .contains("characters selected")
+    };
+    assert!(selected(&wired), "the drag selects");
+
+    let mut frame = demo::screen_full("SF-DEMO-SELECTION").unwrap();
+    frame.rev = wired.active().surface.rev + 1;
+    let rev = frame.rev;
+    wired.relay.push(&PushFrame::ScreenFull(frame));
+    wired.wait_until("the push", |w| w.active().surface.rev == rev);
+    wired.harness.run_steps(2);
+    assert!(wired.shows("SF-DEMO-SELECTION"));
+    assert!(selected(&wired), "the selection survives the push");
+    assert!(wired.has_label("Copy terminal selection"));
+}
+
+#[test]
+fn opening_active_subscribes_and_the_pushed_screen_paints() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    // Only the relay's push can paint while the store's own read is held.
+    let read = wired.relay.hold("surface.read_text");
+    wired.click("agent-lab");
+    wired.wait_until("the pushed screen", |w| w.shows("SF-DEMO-1A"));
+    assert_eq!(wired.active().surface.rev, 1);
+    assert_eq!(
+        wired.active().view.active_surface_id.as_deref(),
+        Some("SF-DEMO-1A")
+    );
+    let scroll = wired.active().view.scroll_to_bottom_request;
+    let methods = wired.relay.methods();
+    assert!(
+        methods.contains(&"surface.subscribe".to_owned()),
+        "{methods:?}"
+    );
+
+    // `subscribeAndPinToBottom` pins the terminal once the subscribe has returned.
+    read.release();
+    wired.wait_until("the subscribe to return", |w| {
+        w.active().view.scroll_to_bottom_request != scroll
+    });
+}
+
+#[test]
+fn a_command_submit_sends_the_text_then_enter() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    wired.tap_id("CommandComposerField");
+    wired.harness.event(Event::Text("ls -la".to_owned()));
+    wired.harness.run_steps(1);
+    wired.harness.key_press(Key::Enter);
+    // The store's status changes when the call returns; the draft clears when the view
+    // hears of it (`completeSubmit`), a frame or more later.
+    wired.wait_until("the submit", |w| {
+        w.status() == "Sent ls -la" && w.active().view.composer.draft.is_empty()
+    });
+    let sends: Vec<String> = wired
+        .relay
+        .methods()
+        .into_iter()
+        .filter(|m| m.starts_with("surface.send"))
+        .collect();
+    assert_eq!(sends, ["surface.send_text", "surface.send_key"]);
+    // Nothing echoes into the terminal: the relay's frames are its only writer.
+    assert!(wired.shows("SF-DEMO-1A"));
+}
+
+/// Types `command` into the CMD field and holds its `surface.send_text` at the relay.
+fn hold_a_submit(wired: &mut Wired, command: &str) -> Hold {
+    wired.tap_id("CommandComposerField");
+    wired.harness.event(Event::Text(command.to_owned()));
+    wired.harness.run_steps(1);
+    wired.relay.hold("surface.send_text")
+}
+
+/// The field stays disabled while the submit is out, as Swift's is, and has focus again once
+/// it returns: a desktop keeps typing in the field after a send.
+fn focus_comes_back_after(wired: &mut Wired, send: &Hold, command: &str) {
+    wired.wait_until("the held submit", |_| send.started());
+    wired.wait_until("the CMD field disabled while the submit is out", |w| {
+        w.disabled_and_focused("CommandComposerField").0
+    });
+    assert!(!send.finished());
+    send.release();
+    let sent = format!("Sent {command}");
+    wired.wait_until(
+        "the CMD field enabled and focused after the slow submit",
+        |w| {
+            w.status() == sent
+                && w.active().view.composer.draft.is_empty()
+                && w.disabled_and_focused("CommandComposerField") == (false, true)
+        },
+    );
+}
+
+#[test]
+fn enter_keeps_the_command_field_focused_through_a_slow_submit() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let send = hold_a_submit(&mut wired, "ls");
+    wired.harness.key_press(Key::Enter);
+    focus_comes_back_after(&mut wired, &send, "ls");
+}
+
+#[test]
+fn the_submit_button_keeps_the_command_field_focused_through_a_slow_submit() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let send = hold_a_submit(&mut wired, "pwd");
+    wired
+        .harness
+        .get_by(|node| node.author_id() == Some("CommandSubmitButton"))
+        .click();
+    focus_comes_back_after(&mut wired, &send, "pwd");
+}
+
+#[test]
+fn a_live_key_sends_a_key_after_focusing_the_surface() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    wired.tap_id("InputModeToggleButton");
+    let before = wired.relay.methods().len();
+    wired.harness.key_press(Key::Tab);
+    wired.wait_until("the key", |w| w.status() == "Sent tab");
+    assert_eq!(
+        wired.relay.methods()[before..],
+        ["surface.focus", "surface.send_key"]
+    );
+}
+
+/// `sendOK`: the text `OK`, then Enter, stopping at the first failure.
+#[test]
+fn the_ok_key_sends_ok_then_enter_and_stops_at_a_failure() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let before = wired.relay.methods().len();
+    wired.tap_id("send OK and enter");
+    wired.wait_until("OK and Enter", |w| {
+        w.status() == "Sent enter" && w.app().pending_actions() == 0
+    });
+    assert_eq!(
+        wired.relay.methods()[before..],
+        ["surface.send_text", "surface.focus", "surface.send_key"]
+    );
+    assert_eq!(
+        wired.relay.params_of("surface.send_text").last().unwrap()["text"],
+        "OK"
+    );
+    assert_eq!(
+        wired.relay.params_of("surface.send_key").last().unwrap()["key"],
+        "enter"
+    );
+
+    wired
+        .relay
+        .fail("surface.send_text", "denied", "not allowed");
+    let before = wired.relay.methods().len();
+    wired.tap_id("send OK and enter");
+    wired.wait_until("the failed OK", |w| {
+        w.status() == "denied: not allowed" && w.app().pending_actions() == 0
+    });
+    assert_eq!(wired.relay.methods()[before..], ["surface.send_text"]);
+}
+
+/// Swift bug fixed: a key typed while OK's text is out lands after OK's Enter, not between
+/// the text and the Enter. After a refused text, no Enter goes out and the key still does.
+#[test]
+fn a_key_typed_during_ok_lands_after_its_enter() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let text = wired.relay.hold_next("surface.send_text");
+    let before = wired.relay.methods().len();
+    wired.tap_id("send OK and enter");
+    wired.wait_until("the held OK text", |_| text.started());
+    wired.tap_id("tab");
+    text.release();
+    // The fake relay answers each request on its own task, so which send reports last, and
+    // so the status line, is not fixed; the order the requests arrived in is.
+    wired.wait_until("OK and the key to report", |w| {
+        text.finished() && w.app().pending_actions() == 0 && w.relay.methods().len() >= before + 5
+    });
+    assert_eq!(
+        wired.relay.methods()[before..],
+        [
+            "surface.send_text",
+            "surface.focus",
+            "surface.send_key",
+            "surface.focus",
+            "surface.send_key"
+        ]
+    );
+    let keys = wired.relay.params_of("surface.send_key");
+    assert_eq!(keys[keys.len() - 2]["key"], "enter");
+    assert_eq!(keys[keys.len() - 1]["key"], "tab");
+
+    wired
+        .relay
+        .fail("surface.send_text", "denied", "not allowed");
+    let before = wired.relay.methods().len();
+    wired.tap_id("send OK and enter");
+    wired.tap_id("tab");
+    wired.wait_until("the refused OK and the key", |w| {
+        w.app().pending_actions() == 0 && w.status() == "Sent tab"
+    });
+    assert_eq!(
+        wired.relay.methods()[before..],
+        ["surface.send_text", "surface.focus", "surface.send_key"]
+    );
+    assert_eq!(
+        wired.relay.params_of("surface.send_key").last().unwrap()["key"],
+        "tab"
+    );
+}
+
+/// Swift starts each key as its own task, so a key does not wait for an earlier key's reply:
+/// a second key reaches the relay while the first one's reply is still out, and after it.
+#[test]
+fn a_second_key_reaches_the_relay_while_the_first_waits_for_its_reply() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    wired.tap_id("InputModeToggleButton");
+    let first = wired.relay.hold_next("surface.send_key");
+    wired.harness.key_press(Key::Tab);
+    wired.wait_until("the held key", |_| first.started());
+    wired.harness.key_press(Key::ArrowUp);
+    wired.wait_until("the second key at the relay", |w| {
+        w.relay.params_of("surface.send_key").len() == 2
+    });
+    assert!(!first.finished(), "the first key's reply is still held");
+    let keys: Vec<String> = wired
+        .relay
+        .params_of("surface.send_key")
+        .iter()
+        .map(|params| params["key"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(keys, ["tab", "up"]);
+    first.release();
+    wired.wait_until("both keys to report", |w| {
+        first.finished() && w.app().pending_actions() == 0
+    });
+    // The first key answered last and did not time out waiting for its turn.
+    assert_eq!(wired.status(), "Sent tab");
+}
+
+/// The relay runs one connection's actions in FIFO order, so a key's focus and key go out
+/// together, and the next key does not wait for the focus reply.
+#[test]
+fn keys_reach_the_relay_while_their_focus_replies_are_held() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    wired.tap_id("InputModeToggleButton");
+    let focus = wired.relay.hold("surface.focus");
+    let before = wired.relay.methods().len();
+    wired.harness.key_press(Key::Tab);
+    wired.harness.key_press(Key::ArrowUp);
+    wired.wait_until("both keys at the relay", |w| {
+        w.relay.methods().len() >= before + 4
+    });
+    assert!(!focus.finished(), "no focus reply has gone out");
+    assert_eq!(
+        wired.relay.methods()[before..],
+        [
+            "surface.focus",
+            "surface.send_key",
+            "surface.focus",
+            "surface.send_key"
+        ]
+    );
+    let keys: Vec<String> = wired
+        .relay
+        .params_of("surface.send_key")
+        .iter()
+        .map(|params| params["key"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(keys[keys.len() - 2..], ["tab", "up"]);
+    focus.release();
+    wired.wait_until("both keys to report", |w| w.app().pending_actions() == 0);
+    assert!(wired.status().starts_with("Sent "), "{}", wired.status());
+}
+
+/// Swift's subscribe switches the store before its first `await`, so the old surface's rows
+/// never show under the new chip, even while another call is out.
+#[test]
+fn a_chip_switch_never_paints_the_old_rows_under_the_new_chip() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let battery = wired.relay.hold("host.battery");
+    wired.tap_id("HostBatteryBadge");
+    wired.wait_until("the held battery refresh", |_| battery.started());
+    let subscribe = wired.relay.hold_next("surface.subscribe");
+    wired.harness.get_by_label("codex").click();
+    wired.harness.run_steps(2);
+    let surface = &wired.active().surface;
+    assert_eq!(
+        wired.active().view.active_surface_id.as_deref(),
+        Some("SF-DEMO-1B")
+    );
+    assert_eq!(surface.subscribed.as_deref(), Some("SF-DEMO-1B"));
+    assert!(
+        surface.grid.raw_rows().iter().all(String::is_empty),
+        "the terminal is blank until codex's screen arrives"
+    );
+    subscribe.release();
+    battery.release();
+    wired.wait_until("codex on screen", |w| {
+        w.shows("SF-DEMO-1B") && battery.finished() && w.app().pending_actions() == 0
+    });
+}
+
+#[test]
+fn the_status_line_goes_sending_then_sent_then_failed() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let key = wired.relay.hold("surface.send_key");
+    wired.tap_id("esc");
+    wired.wait_until("the held key", |w| w.status() == "Sending…");
+    assert_eq!(wired.active().surface.input_status, InputStatus::Sending);
+    key.release();
+    wired.wait_until("the sent key", |w| w.status() == "Sent esc");
+
+    wired
+        .relay
+        .fail("surface.send_key", "denied", "not allowed");
+    wired.tap_id("esc");
+    wired.wait_until("the failed key", |w| w.status() == "denied: not allowed");
+    assert_eq!(
+        wired.active().surface.input_status,
+        InputStatus::Failed("denied: not allowed".to_owned())
+    );
+}
+
+#[test]
+fn a_checksum_mismatch_reads_the_screen_again() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let reads = wired.count("surface.read_text");
+    let rev = wired.active().surface.rev;
+    wired.relay.push(&PushFrame::ScreenChecksum(ScreenChecksum {
+        surface_id: "SF-DEMO-1A".to_owned(),
+        rev,
+        hash: "0000000000000000".to_owned(),
+    }));
+    wired.wait_until("the resync", |w| {
+        w.count("surface.read_text") == reads + 1 && w.active().surface.rev == rev + 1
+    });
+    assert!(wired.shows("SF-DEMO-1A"));
+}
+
+#[test]
+fn a_read_that_returns_after_a_surface_switch_does_not_paint() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    // claude-code's subscribe ends with a read; it is held until codex is on screen.
+    let late = wired.relay.hold_next("surface.read_text");
+    wired.click("agent-lab");
+    wired.wait_until("claude-code from its push", |w| {
+        w.shows("SF-DEMO-1A") && late.started()
+    });
+
+    wired.click("codex");
+    // Only claude-code's subscribe, held on its read, is still out.
+    wired.wait_until("codex on screen, its subscribe done", |w| {
+        w.shows("SF-DEMO-1B") && w.app().pending_actions() == 1
+    });
+    let shown = wired.active().surface.rev;
+    late.release();
+    // The late read answers with claude-code's text; the store drops it, and the subscribe
+    // that made it reports.
+    wired.wait_until("the late read to be answered", |w| {
+        late.finished() && w.app().pending_actions() == 0
+    });
+    wired.harness.run_steps(2);
+    assert!(wired.shows("SF-DEMO-1B"));
+    assert_eq!(wired.active().surface.rev, shown);
+}
+
+#[test]
+fn closing_the_shown_surface_falls_back_to_the_next_one() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    wired.click("Close surface claude-code");
+    wired.click("Close claude-code");
+    wired.wait_until("codex on screen", |w| {
+        w.shows("SF-DEMO-1B") && !w.active().view.surface_action_in_flight
+    });
+    assert_eq!(
+        wired.active().view.active_surface_id.as_deref(),
+        Some("SF-DEMO-1B")
+    );
+    let ids: Vec<String> = wired
+        .app()
+        .shell()
+        .vm
+        .workspaces
+        .surfaces("WS-DEMO-1")
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert_eq!(ids, ["SF-DEMO-1B", "SF-DEMO-1C"]);
+    let methods = wired.relay.methods();
+    let close = methods.iter().position(|m| m == "surface.close").unwrap();
+    assert!(
+        methods[close..].contains(&"surface.unsubscribe".to_owned()),
+        "{methods:?}"
+    );
+    assert!(!wired.has_label("claude-code"));
+}
+
+/// Linux fix: a close that returns after ACTIVE appeared again. The new ACTIVE never shows
+/// the surface being closed, so when the close lands the store is on a live surface and its
+/// chip is the selected one. Swift's new view would show the closed surface's id with no
+/// chip, while its old task moves the store to the fallback.
+#[test]
+fn a_close_that_returns_after_active_reappeared_leaves_a_live_surface_with_its_chip() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let close = wired.relay.hold("surface.close");
+    wired.click("Close surface claude-code");
+    wired.click("Close claude-code");
+    wired.wait_until("the held close", |_| close.started());
+
+    wired.tap_id("WorkspaceBackButton");
+    wired.click("agent-lab");
+    wired.wait_until("ACTIVE again", |w| {
+        w.app().shell().tab() == Tab::Active && w.app().pending_actions() == 1
+    });
+    close.release();
+    wired.wait_until("the close to report", |w| {
+        close.finished()
+            && w.app().pending_actions() == 0
+            && w.app().shell().vm.workspaces.surfaces("WS-DEMO-1").len() == 2
+    });
+    wired.harness.run_steps(2);
+    let active = wired.active();
+    let subscribed = active.surface.subscribed.clone().unwrap();
+    assert_ne!(subscribed, "SF-DEMO-1A", "not the closed surface");
+    assert_eq!(active.view.active_surface_id.as_ref(), Some(&subscribed));
+    let chips = wired.app().shell().vm.workspaces.surfaces("WS-DEMO-1");
+    assert!(chips.iter().any(|surface| surface.id == subscribed));
+    assert!(wired.shows(&subscribed));
+}
+
+/// Closing the middle surface shows the next one, not the first one left.
+#[test]
+fn closing_the_shown_middle_surface_falls_back_to_the_next_one_not_the_first() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    wired.click("codex");
+    wired.wait_until("codex on screen", |w| {
+        w.shows("SF-DEMO-1B") && w.app().pending_actions() == 0
+    });
+    wired.click("Close surface codex");
+    wired.click("Close codex");
+    wired.wait_until("omx on screen", |w| {
+        w.shows("SF-DEMO-1C") && !w.active().view.surface_action_in_flight
+    });
+    assert_eq!(
+        wired.active().view.active_surface_id.as_deref(),
+        Some("SF-DEMO-1C")
+    );
+    let ids: Vec<String> = wired
+        .app()
+        .shell()
+        .vm
+        .workspaces
+        .surfaces("WS-DEMO-1")
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert_eq!(ids, ["SF-DEMO-1A", "SF-DEMO-1C"]);
+}
+
+/// The store keeps the refusal (`subscriptionError`), the terminal stays blank, and the
+/// status line shows it.
+#[test]
+fn a_refused_subscribe_shows_the_store_error() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    wired
+        .relay
+        .fail("surface.subscribe", "not_found", "no such surface");
+    wired.click("agent-lab");
+    wired.wait_until("the refusal", |w| {
+        w.status() == "Couldn't open this terminal (not_found)"
+    });
+    let surface = &wired.active().surface;
+    assert_eq!(surface.subscribed.as_deref(), Some("SF-DEMO-1A"));
+    assert!(surface.grid.raw_rows().iter().all(String::is_empty));
+    assert!(
+        !wired
+            .relay
+            .methods()
+            .contains(&"surface.read_text".to_owned())
+    );
+}
+
+#[test]
+fn the_battery_badge_shows_the_host_status_store() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    assert!(wired.has_label("MacBook battery 88 percent, charging"));
+    wired.relay.answer(
+        "host.battery",
+        serde_json::json!({
+            "available": true,
+            "percent": 41,
+            "state": "discharging",
+            "is_charging": false,
+            "power_source": "Battery Power",
+        }),
+    );
+    let before = wired.count("host.battery");
+    wired.tap_id("HostBatteryBadge");
+    wired.wait_until("the new level on the badge", |w| {
+        w.count("host.battery") == before + 1 && w.has_label("MacBook battery 41 percent")
+    });
+    assert_eq!(wired.active().battery.percent, Some(41));
+    assert!(!wired.has_label("MacBook battery 88 percent, charging"));
+}
+
+/// SwiftUI drops the writes of a task whose view's `@State` was rebuilt. Swift's task would
+/// still subscribe the store to the new surface behind the new view; here the follow-up is
+/// dropped with the rest, so the terminal and the chips agree.
+#[test]
+fn a_create_that_returns_after_active_reappeared_changes_nothing() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let create = wired.relay.hold("surface.create");
+    wired.tap_id("NewSurfaceButton");
+    wired.wait_until("the held create", |_| create.started());
+
+    wired.tap_id("WorkspaceBackButton");
+    wired.click("agent-lab");
+    wired.wait_until("ACTIVE again", |w| {
+        w.app().shell().tab() == Tab::Active && w.shows("SF-DEMO-1A")
+    });
+    create.release();
+    wired.wait_until("the create to report", |w| {
+        w.app().pending_actions() == 0
+            && w.app().shell().vm.workspaces.surfaces("WS-DEMO-1").len() == 4
+    });
+    wired.harness.run_steps(4);
+    assert_eq!(
+        wired.active().view.active_surface_id.as_deref(),
+        Some("SF-DEMO-1A")
+    );
+    assert!(wired.shows("SF-DEMO-1A"));
+    assert!(!wired.active().view.surface_action_in_flight);
 }

@@ -51,13 +51,29 @@ impl RpcDispatch for OfflineRpcDispatch {
         Box::pin(async move {
             match target {
                 Some(target) => target.call(method, params).await,
-                None => Err(RpcCallError::rpc(
-                    "offline",
-                    "Configure Mac host in Settings",
-                )),
+                None => Err(offline()),
             }
         })
     }
+
+    /// Starts the call on the installed dispatch at once, so a live client queues its
+    /// request in start order.
+    fn start(
+        self: Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> BoxFuture<'static, Result<RpcResponse, RpcCallError>> {
+        let target = lock(&self.target).clone();
+        match target {
+            Some(target) => target.start(method, params),
+            None => Box::pin(async { Err(offline()) }),
+        }
+    }
+}
+
+/// The error every call gets while no dispatch is installed.
+fn offline() -> RpcCallError {
+    RpcCallError::rpc("offline", "Configure Mac host in Settings")
 }
 
 /// A tiny in-memory relay with one workspace and one shell, for UI work without a Mac.
@@ -207,7 +223,34 @@ impl RpcDispatch for FakeRpcDispatch {
 mod tests {
     use super::*;
     use crate::ChangeNotifier;
+    use crate::rpc::RpcClient;
+    use crate::rpc::tests::RecordingTransport;
     use crate::stores::{HostStatusStore, WorkspaceStore};
+
+    /// The router starts a call on the live client at once, so its request keeps its place.
+    #[tokio::test]
+    async fn the_router_starts_calls_on_the_installed_client_in_order() {
+        let (transport, mut sent) = RecordingTransport::new();
+        let offline = Arc::new(OfflineRpcDispatch::new());
+        offline.install(Arc::new(RpcClient::new(transport)));
+        let first = offline.clone().start("surface.focus", json!({}));
+        let second = tokio::spawn(offline.clone().start("surface.send_key", json!({})));
+        let method = |text: String| serde_json::from_str::<Value>(&text).unwrap()["method"].clone();
+        assert_eq!(method(sent.recv().await.unwrap()), "surface.focus");
+        assert_eq!(method(sent.recv().await.unwrap()), "surface.send_key");
+        drop(first);
+        second.abort();
+    }
+
+    #[tokio::test]
+    async fn the_router_without_a_client_fails_a_started_call_as_offline() {
+        let offline = Arc::new(OfflineRpcDispatch::new());
+        let error = offline
+            .start("workspace.list", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.rpc_code(), Some("offline"));
+    }
 
     #[tokio::test]
     async fn offline_dispatch_fails_until_a_target_is_installed() {

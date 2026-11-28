@@ -1,12 +1,15 @@
 //! The screens. Each one reads the view model and pushes [`crate::view_model::UiAction`]s.
 
+pub mod accessory;
 pub mod active;
 pub mod dialogs;
 pub mod drawer;
 pub mod inbox;
+pub mod passthrough;
 pub mod settings;
 pub mod splash;
 pub mod tab_bar;
+pub mod terminal;
 pub mod workspaces;
 
 use eframe::egui::Color32;

@@ -7,9 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod active_state;
 pub mod anim;
 pub mod app;
 pub mod cli;
+pub mod composer;
 pub mod fonts;
 pub mod icons;
 pub mod layout;

@@ -65,11 +65,12 @@ At upstream commit `87bf21f`, `ios/CmuxRemote/Terminal/`:
 - **Geometry** is `f64`, like `CGFloat`. `max` and `min` follow Swift's definitions, NaN
   included, and rectangle edges follow `CGRect`'s standardized edges for negative sizes. The M4
   view converts to `f32` for egui.
-- **Epoch bridges (M4, planned).** The crate keeps the grid's epoch and the reducer's epoch as
-  two counters, as Swift does. M4 must port the three `onChange` bridges from
-  `TerminalView.swift:174-183`: a change of the grid's `selectionEpochID` calls
-  `advance_grid_epoch(reason)` with the grid's reason, a change of the subscribed surface calls
-  it with `SurfaceChanged`, and a change of `rev` calls `ordinary_revision_changed`.
+- **Epoch bridges (done in M4).** The crate keeps the grid's epoch and the reducer's epoch as
+  two counters, as Swift does. M4 ports the three `onChange` bridges from
+  `TerminalView.swift:174-183` in `views::terminal::TerminalUi::bridge_epochs`, in Swift's
+  order: a change of the grid's `selectionEpochID` calls `advance_grid_epoch(reason)` with the
+  grid's reason, a change of the subscribed surface calls it with `SurfaceChanged`, and a
+  change of `rev` calls `ordinary_revision_changed`.
 
 ### Changes on purpose
 

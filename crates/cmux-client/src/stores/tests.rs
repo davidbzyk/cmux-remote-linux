@@ -5,19 +5,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use cmux_proto::diff::MAX_ROWS;
 use cmux_proto::{
     CursorPos, DiffOp, EventCategory, EventFrame, Key, KeyModifier, NotificationRecord, PushFrame,
-    ScreenChecksum, ScreenDiff, ScreenFull,
+    RpcRequest, RpcResponse, ScreenChecksum, ScreenDiff, ScreenFull,
 };
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use super::*;
 use crate::ChangeNotifier;
-use crate::rpc::RpcDispatch;
+use crate::rpc::tests::RecordingTransport;
+use crate::rpc::{RpcCallError, RpcClient, RpcDispatch};
 use crate::test_support::{
     Call, FailingRpc, RateLimitingRpc, StubRpc, SubscribeRejectingRpc, UnsubscribeGatingRpc,
-    eventually,
+    eventually, ok_response, within,
 };
+use crate::util::BoxFuture;
 
 fn workspace_store(rpc: Arc<dyn RpcDispatch>) -> WorkspaceStore {
     WorkspaceStore::new(rpc, ChangeNotifier::none())
@@ -466,6 +470,18 @@ async fn unsubscribe_clears_screen_and_drops_released_surface_frames() {
 }
 
 #[test]
+fn a_surface_store_is_the_same_store_only_as_its_clones() {
+    let rpc: Arc<dyn RpcDispatch> = Arc::new(StubRpc::new());
+    let store = surface_store(rpc.clone());
+    let clone = store.clone();
+    let other = surface_store(rpc);
+
+    assert!(store.same_store(&clone));
+    assert!(clone.same_store(&store));
+    assert!(!store.same_store(&other));
+}
+
+#[test]
 fn surface_store_same_geometry_full_refresh_preserves_selection_epoch() {
     let store = surface_store(Arc::new(StubRpc::new()));
     let frame = |rev, rows: [&str; 2], cursor| {
@@ -697,6 +713,279 @@ async fn surface_store_reports_input_dispatch_failure() {
     assert!(status.is_error());
 }
 
+// MARK: what a call does before its first await, and input order
+
+/// A surface store on a real [`RpcClient`]: the test reads each request as it goes out and
+/// answers it.
+fn store_on_client() -> (
+    SurfaceStore,
+    Arc<RpcClient>,
+    mpsc::UnboundedReceiver<String>,
+) {
+    let (transport, sent) = RecordingTransport::new();
+    let rpc = Arc::new(RpcClient::new(transport));
+    (surface_store(rpc.clone()), rpc, sent)
+}
+
+async fn next_request(sent: &mut mpsc::UnboundedReceiver<String>) -> RpcRequest {
+    serde_json::from_str(&within("a request", sent.recv()).await.unwrap()).unwrap()
+}
+
+fn answer(rpc: &RpcClient, request: &RpcRequest) {
+    rpc.handle_incoming(&json!({"id": request.id, "ok": true}).to_string());
+}
+
+/// Swift's `dispatchInput` says `.sending` before its first `await`, and the request is on
+/// its way before the call runs.
+#[tokio::test]
+async fn a_send_says_sending_and_queues_its_request_before_it_runs() {
+    let (store, rpc, mut sent) = store_on_client();
+    let send = store.send_text("w1", "s1", "ls");
+    assert_eq!(store.snapshot().input_status, InputStatus::Sending);
+    assert_eq!(rpc.pending_count(), 1);
+    let send = tokio::spawn(send);
+    let request = next_request(&mut sent).await;
+    assert_eq!(request.method, "surface.send_text");
+    answer(&rpc, &request);
+    within("the send", send).await.unwrap().unwrap();
+    assert_eq!(
+        store.snapshot().input_status,
+        InputStatus::Sent("Sent ls".into())
+    );
+}
+
+/// The requests a test reads off the transport, as method and key.
+async fn next_requests(sent: &mut mpsc::UnboundedReceiver<String>, n: usize) -> Vec<RpcRequest> {
+    let mut requests = Vec::with_capacity(n);
+    for _ in 0..n {
+        requests.push(next_request(sent).await);
+    }
+    requests
+}
+
+fn methods_and_keys(requests: &[RpcRequest]) -> Vec<(String, Value)> {
+    requests
+        .iter()
+        .map(|request| (request.method.clone(), request.params["key"].clone()))
+        .collect()
+}
+
+/// The relay runs one connection's actions in strict FIFO order, each to completion before
+/// the next (`Sources/RelayServer/WSActionQueue.swift:3`), so a key's focus and key are
+/// queued back to back and focus still lands first, as Swift's `await` has it. The next
+/// key does not wait for the focus reply. Swift ignores the focus result (`try?`).
+#[tokio::test]
+async fn a_keys_focus_and_key_go_out_together_and_the_next_key_does_not_wait() {
+    let (store, rpc, mut sent) = store_on_client();
+    let tab = store.send_key("w1", "s1", &Key::Tab);
+    let esc = store.send_key("w1", "s1", &Key::Esc);
+    assert_eq!(
+        rpc.pending_count(),
+        4,
+        "all four are queued before any reply"
+    );
+    let (tab, esc) = (tokio::spawn(tab), tokio::spawn(esc));
+    let requests = next_requests(&mut sent, 4).await;
+    assert_eq!(
+        methods_and_keys(&requests),
+        [
+            ("surface.focus".to_owned(), Value::Null),
+            ("surface.send_key".to_owned(), json!("tab")),
+            ("surface.focus".to_owned(), Value::Null),
+            ("surface.send_key".to_owned(), json!("esc")),
+        ]
+    );
+    for request in requests.iter().rev() {
+        answer(&rpc, request);
+    }
+    within("tab", tab).await.unwrap().unwrap();
+    within("esc", esc).await.unwrap().unwrap();
+}
+
+/// A focus that fails changes nothing: Swift's `try?` drops it and the key goes on.
+#[tokio::test]
+async fn a_failed_focus_still_sends_the_key() {
+    let (store, rpc, mut sent) = store_on_client();
+    let tab = tokio::spawn(store.send_key("w1", "s1", &Key::Tab));
+    let requests = next_requests(&mut sent, 2).await;
+    rpc.handle_incoming(
+        &json!({"id": requests[0].id, "ok": false, "error": {"code": "not_found", "message": "gone"}})
+            .to_string(),
+    );
+    answer(&rpc, &requests[1]);
+    within("tab", tab).await.unwrap().unwrap();
+    assert_eq!(
+        store.snapshot().input_status,
+        InputStatus::Sent("Sent tab".into())
+    );
+}
+
+/// Linux fix: in Swift a key's focus round trip lets a text typed after the key reach the
+/// relay first. Here the text is queued right after the key, before any reply.
+#[tokio::test]
+async fn a_text_typed_after_a_key_goes_out_after_the_key() {
+    let (store, rpc, mut sent) = store_on_client();
+    let key = store.send_key("w1", "s1", &Key::Tab);
+    let text = store.send_text("w1", "s1", "a");
+    assert_eq!(
+        rpc.pending_count(),
+        3,
+        "the text does not wait for the focus reply"
+    );
+    let (key, text) = (tokio::spawn(key), tokio::spawn(text));
+    let requests = next_requests(&mut sent, 3).await;
+    let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(
+        methods,
+        ["surface.focus", "surface.send_key", "surface.send_text"]
+    );
+    for request in requests.iter().rev() {
+        answer(&rpc, request);
+    }
+    within("the key", key).await.unwrap().unwrap();
+    within("the text", text).await.unwrap().unwrap();
+}
+
+fn refuse(rpc: &RpcClient, request: &RpcRequest) {
+    rpc.handle_incoming(
+        &json!({"id": request.id, "ok": false, "error": {"code": "denied", "message": "no"}})
+            .to_string(),
+    );
+}
+
+/// Swift bug fixed: `sendOK` is two sends, so a key typed while the `OK` text is out can
+/// reach the relay between the text and its Enter. Here OK is one send: Enter (with its
+/// focus) goes after the text reply, and a later key waits until Enter has started.
+#[tokio::test]
+async fn ok_sends_enter_after_its_text_and_before_a_later_key() {
+    let (store, rpc, mut sent) = store_on_client();
+    let ok = store.send_ok("w1", "s1");
+    let tab = store.send_key("w1", "s1", &Key::Tab);
+    assert_eq!(
+        rpc.pending_count(),
+        1,
+        "only the text goes out before its reply"
+    );
+    let (ok, tab) = (tokio::spawn(ok), tokio::spawn(tab));
+    let text = next_request(&mut sent).await;
+    assert_eq!(text.method, "surface.send_text");
+    assert_eq!(text.params["text"], json!("OK"));
+    answer(&rpc, &text);
+    let requests = next_requests(&mut sent, 4).await;
+    assert_eq!(
+        methods_and_keys(&requests),
+        [
+            ("surface.focus".to_owned(), Value::Null),
+            ("surface.send_key".to_owned(), json!("enter")),
+            ("surface.focus".to_owned(), Value::Null),
+            ("surface.send_key".to_owned(), json!("tab")),
+        ]
+    );
+    answer(&rpc, &requests[0]);
+    answer(&rpc, &requests[1]);
+    within("OK", ok).await.unwrap().unwrap();
+    assert_eq!(
+        store.snapshot().input_status,
+        InputStatus::Sent("Sent enter".into())
+    );
+    answer(&rpc, &requests[2]);
+    answer(&rpc, &requests[3]);
+    within("tab", tab).await.unwrap().unwrap();
+}
+
+/// `sendOK` stops at the first failure: a refused text sends no Enter. A key typed after it
+/// still goes out.
+#[tokio::test]
+async fn a_refused_ok_text_sends_no_enter_and_a_later_key_still_goes() {
+    let (store, rpc, mut sent) = store_on_client();
+    let ok = tokio::spawn(store.send_ok("w1", "s1"));
+    let tab = tokio::spawn(store.send_key("w1", "s1", &Key::Tab));
+    let text = next_request(&mut sent).await;
+    refuse(&rpc, &text);
+    assert!(within("OK", ok).await.unwrap().is_err());
+    assert!(matches!(
+        store.snapshot().input_status,
+        InputStatus::Failed(_)
+    ));
+    let requests = next_requests(&mut sent, 2).await;
+    assert_eq!(
+        methods_and_keys(&requests),
+        [
+            ("surface.focus".to_owned(), Value::Null),
+            ("surface.send_key".to_owned(), json!("tab")),
+        ]
+    );
+    answer(&rpc, &requests[0]);
+    answer(&rpc, &requests[1]);
+    within("tab", tab).await.unwrap().unwrap();
+    assert!(sent.try_recv().is_err(), "no Enter went out");
+}
+
+/// Swift switches the identity before its first `await`, so the old surface's rows never
+/// show under the new selection.
+#[tokio::test]
+async fn a_subscribe_switches_the_surface_before_it_runs() {
+    let (store, rpc, _sent) = store_on_client();
+    store.set_selection(Some("w1"), Some("s1"));
+    store.ingest(&full_frame("s1", 1, "old"));
+    let subscribe = store.subscribe("w1", "s2");
+    let state = store.snapshot();
+    assert_eq!(state.subscribed.as_deref(), Some("s2"));
+    assert!(state.screen.rows.iter().all(String::is_empty));
+    assert_eq!(rpc.pending_count(), 1, "the unsubscribe of s1 is queued");
+    drop(subscribe);
+}
+
+/// Linux addition: Swift's `catch` always ends on `.failed`. A send that stops before it
+/// ends, here by panicking, must not leave the status at Sending.
+#[tokio::test]
+async fn a_send_that_panics_ends_failed_not_sending() {
+    struct Panics;
+    impl RpcDispatch for Panics {
+        fn call<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: Value,
+        ) -> BoxFuture<'a, Result<RpcResponse, RpcCallError>> {
+            Box::pin(async { panic!("dispatch blew up") })
+        }
+    }
+    let store = surface_store(Arc::new(Panics));
+    let send = tokio::spawn(store.send_text("w1", "s1", "ls"));
+    assert!(send.await.unwrap_err().is_panic());
+    let status = store.snapshot().input_status;
+    assert!(matches!(status, InputStatus::Failed(_)), "{status:?}");
+}
+
+// MARK: read_text resync
+
+/// Safety guard: a `read_text` reply with more rows than a screen frame may carry is
+/// dropped like a failed read, as `screen.full` frames over the cap are.
+#[tokio::test]
+async fn a_read_text_over_the_row_cap_leaves_the_screen_as_it_was() {
+    struct HugeRead;
+    impl RpcDispatch for HugeRead {
+        fn call<'a>(
+            &'a self,
+            method: &'a str,
+            _params: Value,
+        ) -> BoxFuture<'a, Result<RpcResponse, RpcCallError>> {
+            let result = match method {
+                "surface.read_text" => json!({"text": "x\n".repeat(MAX_ROWS + 1)}),
+                _ => json!({}),
+            };
+            Box::pin(async move { Ok(ok_response(result)) })
+        }
+    }
+    let store = surface_store(Arc::new(HugeRead));
+    within("subscribe", store.subscribe("w1", "s1")).await;
+    let state = store.snapshot();
+    assert_eq!(state.subscribed.as_deref(), Some("s1"));
+    assert_eq!(state.rev, 0);
+    assert!(state.screen.rows.len() <= MAX_ROWS);
+    assert!(state.screen.rows.iter().all(String::is_empty));
+}
+
 // MARK: checksum reconcile (ChecksumReconcileTests)
 
 #[tokio::test]
@@ -794,6 +1083,8 @@ async fn malformed_screen_frame_reads_the_subscribed_surface_again() {
     .await;
 }
 
+/// The skipped row also keeps the diff's revision from being marked applied (Linux fix): the
+/// screen is not the one the relay has at that revision.
 #[tokio::test]
 async fn diff_row_past_the_growth_guard_is_skipped_and_resyncs() {
     let rpc = Arc::new(StubRpc::new());
@@ -811,6 +1102,11 @@ async fn diff_row_past_the_growth_guard_is_skipped_and_resyncs() {
     }));
 
     assert_eq!(rows(&store).len(), 2, "the grid did not grow");
+    assert_eq!(
+        store.snapshot().rev,
+        1,
+        "the refused diff's revision is not applied"
+    );
     eventually("read_text", || {
         has_call(&rpc.calls(), "surface.read_text", &[])
     })

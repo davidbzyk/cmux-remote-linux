@@ -25,7 +25,7 @@ pub use notification::{
     NotificationStore,
 };
 pub use surface::{
-    DEFAULT_SUBSCRIPTION_LINES, EpochReason, InputStatus, SurfaceState, SurfaceStore,
+    DEFAULT_SUBSCRIPTION_LINES, EpochReason, InputStatus, SEND_STOPPED, SurfaceState, SurfaceStore,
     TerminalScreen,
 };
 pub use workspace::{ConnectionState, WorkspaceAlertHandler, WorkspaceState, WorkspaceStore};

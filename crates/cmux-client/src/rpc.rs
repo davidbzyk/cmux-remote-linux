@@ -1,8 +1,9 @@
 //! Request/response matching over the WebSocket: the port of `Network/RPCClient.swift` and
 //! the `requireOk`/`unwrapResult` helpers in `Stores/RPCDecoding.swift`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -91,13 +92,27 @@ impl RpcCallError {
 
 /// Anything that answers RPC calls: the live client, the offline stub, the demo and the
 /// test fakes. Swift's `RPCDispatch`.
-pub trait RpcDispatch: Send + Sync {
+pub trait RpcDispatch: Send + Sync + 'static {
     /// Sends `method` with `params` and waits for the response.
     fn call<'a>(
         &'a self,
         method: &'a str,
         params: Value,
     ) -> BoxFuture<'a, Result<RpcResponse, RpcCallError>>;
+
+    /// Starts a call now and returns the wait for its response. Swift's main actor starts
+    /// each call's `Task` in order, and each reaches the RPC actor in that order; an
+    /// [`RpcClient`] queues the request here, so requests go out in the order their calls
+    /// started, whichever future runs first. A dispatch with no socket answers when the
+    /// future runs.
+    fn start(
+        self: Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> BoxFuture<'static, Result<RpcResponse, RpcCallError>> {
+        let method = method.to_owned();
+        Box::pin(async move { self.call(&method, params).await })
+    }
 }
 
 /// Fails on an error object; Swift's `RPCResponse.requireOk()`.
@@ -169,12 +184,18 @@ pub enum Push {
 }
 
 type PushHandler = Arc<dyn Fn(Push) + Send + Sync>;
+type Reply = oneshot::Receiver<Result<RpcResponse, RpcCallError>>;
 type Pending = HashMap<String, oneshot::Sender<Result<RpcResponse, RpcCallError>>>;
 
 /// Matches responses to calls by id and hands push frames to one handler.
 pub struct RpcClient {
     transport: Arc<dyn RpcTransport>,
     pending: Mutex<Pending>,
+    /// Requests whose calls have started but that the transport does not have yet, as
+    /// `(id, text)` in start order.
+    outgoing: Mutex<VecDeque<(String, String)>>,
+    /// Held while queued requests go to the transport, so they go in queue order.
+    writer: tokio::sync::Mutex<()>,
     push_handler: Mutex<Option<PushHandler>>,
     timeout: Duration,
     closed: AtomicBool,
@@ -190,17 +211,18 @@ impl fmt::Debug for RpcClient {
 }
 
 /// Removes the pending entry when a call ends for any reason, including being dropped, and
-/// withdraws the request if it is still queued behind a closed socket.
-struct PendingGuard<'a> {
-    pending: &'a Mutex<Pending>,
-    transport: &'a dyn RpcTransport,
+/// withdraws the request if it has not gone out yet: from the client's queue, or from the
+/// transport's queue behind a closed socket.
+struct PendingGuard<C: Deref<Target = RpcClient>> {
+    client: C,
     id: String,
 }
 
-impl Drop for PendingGuard<'_> {
+impl<C: Deref<Target = RpcClient>> Drop for PendingGuard<C> {
     fn drop(&mut self) {
-        lock(self.pending).remove(&self.id);
-        self.transport.withdraw(&self.id);
+        lock(&self.client.pending).remove(&self.id);
+        lock(&self.client.outgoing).retain(|(id, _)| *id != self.id);
+        self.client.transport.withdraw(&self.id);
     }
 }
 
@@ -215,6 +237,8 @@ impl RpcClient {
         Self {
             transport,
             pending: Mutex::new(HashMap::new()),
+            outgoing: Mutex::new(VecDeque::new()),
+            writer: tokio::sync::Mutex::new(()),
             push_handler: Mutex::new(None),
             timeout,
             closed: AtomicBool::new(false),
@@ -282,6 +306,7 @@ impl RpcClient {
     /// addition).
     pub async fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        lock(&self.outgoing).clear();
         self.fail_all_pending(&RpcCallError::Closed);
         self.transport.close().await;
     }
@@ -291,27 +316,47 @@ impl RpcClient {
         self.closed.load(Ordering::SeqCst)
     }
 
-    async fn call_inner(&self, method: &str, params: Value) -> Result<RpcResponse, RpcCallError> {
+    /// Registers a call and queues its request, without waiting for anything.
+    fn begin(&self, method: &str, params: Value) -> Result<(String, Reply), RpcCallError> {
         if self.is_closed() {
             return Err(RpcCallError::Closed);
         }
         let id = random_uuid_upper();
         let request = RpcRequest::new(id.clone(), method, params);
         let text = serde_json::to_string(&request).map_err(|_| RpcCallError::Encoding)?;
-        let (sender, receiver) = oneshot::channel();
+        let (sender, reply) = oneshot::channel();
         lock(&self.pending).insert(id.clone(), sender);
-        let _guard = PendingGuard {
-            pending: &self.pending,
-            transport: self.transport.as_ref(),
-            id: id.clone(),
-        };
+        lock(&self.outgoing).push_back((id.clone(), text));
+        Ok((id, reply))
+    }
+
+    /// Hands the queued requests to the transport, oldest first, then waits for `reply`,
+    /// all within the deadline.
+    async fn finish(&self, reply: Reply) -> Result<RpcResponse, RpcCallError> {
         let exchange = async {
-            self.transport.send_request(&id, text).await;
-            receiver.await.unwrap_or(Err(RpcCallError::Closed))
+            self.flush().await;
+            reply.await.unwrap_or(Err(RpcCallError::Closed))
         };
         tokio::time::timeout(self.timeout, exchange)
             .await
             .unwrap_or(Err(RpcCallError::Timeout))
+    }
+
+    /// Sends every queued request, in order. Whichever call gets the writer first sends the
+    /// requests queued before its own too.
+    async fn flush(&self) {
+        let _writer = self.writer.lock().await;
+        loop {
+            let next = lock(&self.outgoing).pop_front();
+            let Some((id, text)) = next else { return };
+            self.transport.send_request(&id, text).await;
+        }
+    }
+
+    async fn call_inner(&self, method: &str, params: Value) -> Result<RpcResponse, RpcCallError> {
+        let (id, reply) = self.begin(method, params)?;
+        let _guard = PendingGuard { client: self, id };
+        self.finish(reply).await
     }
 }
 
@@ -322,6 +367,20 @@ impl RpcDispatch for RpcClient {
         params: Value,
     ) -> BoxFuture<'a, Result<RpcResponse, RpcCallError>> {
         Box::pin(self.call_inner(method, params))
+    }
+
+    fn start(
+        self: Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> BoxFuture<'static, Result<RpcResponse, RpcCallError>> {
+        match self.begin(method, params) {
+            Ok((id, reply)) => {
+                let guard = PendingGuard { client: self, id };
+                Box::pin(async move { guard.client.finish(reply).await })
+            }
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
     }
 }
 
@@ -383,6 +442,55 @@ pub(crate) mod tests {
         let response = call.await.unwrap().unwrap();
         assert!(response.is_ok());
         assert_eq!(rpc.pending_count(), 0);
+    }
+
+    /// Swift's main actor starts each call's `Task` in order, and each reaches the RPC actor
+    /// in that order. Here `start` queues the request at once, so the requests go out in the
+    /// order the calls started, whichever future runs first.
+    #[tokio::test]
+    async fn started_calls_go_out_in_start_order_whichever_runs_first() {
+        let (transport, mut sent) = RecordingTransport::new();
+        let rpc = Arc::new(RpcClient::new(transport));
+        let first = rpc.clone().start("surface.focus", json!({}));
+        let second = rpc.clone().start("surface.send_key", json!({}));
+        let second = tokio::spawn(second);
+        let methods = [
+            request_of(&sent.recv().await.unwrap()).method,
+            request_of(&sent.recv().await.unwrap()).method,
+        ];
+        assert_eq!(methods, ["surface.focus", "surface.send_key"]);
+        assert_eq!(rpc.pending_count(), 2);
+        drop(first);
+        second.abort();
+        let _ = second.await;
+        assert_eq!(rpc.pending_count(), 0);
+    }
+
+    /// A started call that ends before its request went out never sends it.
+    #[tokio::test]
+    async fn a_started_call_dropped_before_it_went_out_is_withdrawn() {
+        let (transport, mut sent) = RecordingTransport::new();
+        let rpc = Arc::new(RpcClient::new(transport));
+        let dropped = rpc.clone().start("surface.focus", json!({}));
+        let kept = rpc.clone().start("surface.send_key", json!({}));
+        drop(dropped);
+        assert_eq!(rpc.pending_count(), 1);
+        let kept = tokio::spawn(kept);
+        let request = request_of(&sent.recv().await.unwrap());
+        assert_eq!(request.method, "surface.send_key");
+        rpc.handle_incoming(&format!(r#"{{"id":"{}","ok":true}}"#, request.id));
+        assert!(kept.await.unwrap().unwrap().is_ok());
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn starting_a_call_after_close_fails_at_once() {
+        let (transport, _sent) = RecordingTransport::new();
+        let rpc = Arc::new(RpcClient::new(transport));
+        rpc.close().await;
+        let call = rpc.clone().start("workspace.list", json!({}));
+        assert_eq!(rpc.pending_count(), 0);
+        assert_eq!(call.await, Err(RpcCallError::Closed));
     }
 
     #[tokio::test]
