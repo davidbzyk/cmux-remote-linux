@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use cmux_client::config::{AppConfig, AppOptions};
 use cmux_client::demo;
 use cmux_client::stores::InputStatus;
-use cmux_client::testing::FakeRelay;
+use cmux_client::testing::{FakeRelay, Hold};
 use cmux_proto::{PushFrame, ScreenChecksum};
 use cmux_remote::cli::Options;
 use cmux_remote::theme;
@@ -22,7 +22,7 @@ use cmux_remote::wiring::{Launch, WiredApp};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{Event, Key, Modifiers};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use tokio::runtime::Runtime;
 
 /// A relay host the endpoint policy allows: loopback.
@@ -854,6 +854,13 @@ impl Wired {
             .unwrap_or_default()
     }
 
+    /// Whether the node with an iOS identifier is disabled and whether it has focus.
+    fn disabled_and_focused(&self, id: &str) -> (bool, bool) {
+        let node = self.harness.get_by(|node| node.author_id() == Some(id));
+        let node = node.accesskit_node();
+        (node.is_disabled(), node.is_focused())
+    }
+
     /// Whether ACTIVE shows `surface_id` with the rows of its demo screen.
     fn shows(&self, surface_id: &str) -> bool {
         let surface = &self.active().surface;
@@ -928,6 +935,54 @@ fn a_command_submit_sends_the_text_then_enter() {
     assert_eq!(sends, ["surface.send_text", "surface.send_key"]);
     // Nothing echoes into the terminal: the relay's frames are its only writer.
     assert!(wired.shows("SF-DEMO-1A"));
+}
+
+/// Types `command` into the CMD field and holds its `surface.send_text` at the relay.
+fn hold_a_submit(wired: &mut Wired, command: &str) -> Hold {
+    wired.tap_id("CommandComposerField");
+    wired.harness.event(Event::Text(command.to_owned()));
+    wired.harness.run_steps(1);
+    wired.relay.hold("surface.send_text")
+}
+
+/// The field stays disabled while the submit is out, as Swift's is, and has focus again once
+/// it returns: a desktop keeps typing in the field after a send.
+fn focus_comes_back_after(wired: &mut Wired, send: &Hold, command: &str) {
+    wired.wait_until("the held submit", |_| send.started());
+    wired.harness.run_steps(3);
+    assert!(wired.disabled_and_focused("CommandComposerField").0);
+    send.release();
+    let sent = format!("Sent {command}");
+    wired.wait_until("the submit", |w| {
+        w.status() == sent && w.active().view.composer.draft.is_empty()
+    });
+    wired.harness.run_steps(2);
+    assert_eq!(
+        wired.disabled_and_focused("CommandComposerField"),
+        (false, true),
+        "the CMD field must be enabled and focused after a slow submit"
+    );
+}
+
+#[test]
+fn enter_keeps_the_command_field_focused_through_a_slow_submit() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let send = hold_a_submit(&mut wired, "ls");
+    wired.harness.key_press(Key::Enter);
+    focus_comes_back_after(&mut wired, &send, "ls");
+}
+
+#[test]
+fn the_submit_button_keeps_the_command_field_focused_through_a_slow_submit() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let send = hold_a_submit(&mut wired, "pwd");
+    wired
+        .harness
+        .get_by(|node| node.author_id() == Some("CommandSubmitButton"))
+        .click();
+    focus_comes_back_after(&mut wired, &send, "pwd");
 }
 
 #[test]

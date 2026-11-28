@@ -806,12 +806,15 @@ impl Deck<'_> {
             .inner;
         widgets::accessibility_identifier(&response, "CommandComposerField");
         widgets::describe(&response, Role::TextInput, "Command input", !sending);
-        if self.state.focus == Some(Field::Command) {
+        // The field is disabled while a submit is out, as Swift's is, and egui drops focus
+        // from a disabled widget, so a focus request waits until the submit returns.
+        if self.state.focus == Some(Field::Command) && !sending {
             response.request_focus();
             self.state.focus = None;
         }
         if submit {
             self.actions.extend(self.active.submit_command());
+            self.state.focus = Some(Field::Command);
         }
     }
 
