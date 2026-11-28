@@ -477,9 +477,23 @@ fn the_test_notification_reports_both_paths_in_demo() {
     });
     wired.wait_for_demo_workspaces();
     wired.open_settings();
+    let banners = Arc::new(AtomicUsize::new(0));
+    {
+        let banners = banners.clone();
+        wired
+            .app()
+            .controller()
+            .stores()
+            .notifications
+            .set_on_new(move |_| {
+                banners.fetch_add(1, Ordering::SeqCst);
+            });
+    }
     wired.click_scrolled("[ SEND TEST NOTIFICATION ]");
-    assert!(wired.has_label("local: sent, arriving in Inbox shortly"));
+    // No presenter until M5, so the line does not claim a banner was shown.
+    assert!(wired.has_label("local: no desktop banner yet (M5)"));
     assert!(wired.has_label("round-trip: failed: relay disconnected"));
+    assert_eq!(banners.load(Ordering::SeqCst), 1, "a banner was requested");
     assert!(
         wired
             .app()
@@ -523,4 +537,38 @@ fn reopening_settings_drops_a_late_round_trip() {
     wired.wait_until("every action to report", |w| w.app().pending_actions() == 0);
     wired.harness.run_steps(2);
     assert!(!wired.has_label_containing("round-trip:"));
+}
+
+#[test]
+fn with_local_banners_off_the_test_requests_none() {
+    let mut wired = Wired::start(Setup {
+        args: &["--demo"],
+        ..Setup::default()
+    });
+    wired.wait_for_demo_workspaces();
+    let banners = Arc::new(AtomicUsize::new(0));
+    {
+        let banners = banners.clone();
+        wired
+            .app()
+            .controller()
+            .stores()
+            .notifications
+            .set_on_new(move |_| {
+                banners.fetch_add(1, Ordering::SeqCst);
+            });
+    }
+    wired.open_settings();
+    wired.click_scrolled("Local desktop notifications");
+    wired.click_scrolled("[ SEND TEST NOTIFICATION ]");
+    assert!(wired.has_label("local: failed: local notifications disabled; Inbox only"));
+    assert_eq!(banners.load(Ordering::SeqCst), 0);
+    assert!(
+        wired
+            .app()
+            .controller()
+            .stores()
+            .notifications
+            .read(|n| n.items.iter().any(|r| r.title == "cmux test notification"))
+    );
 }

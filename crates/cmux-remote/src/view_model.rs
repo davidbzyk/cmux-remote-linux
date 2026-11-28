@@ -74,7 +74,13 @@ pub enum TestNotificationStatus {
     Sent,
     /// Failed with a reason.
     Failed(String),
+    /// A line that is neither sent nor failed, shown as it is.
+    Note(String),
 }
+
+/// The `local:` line while no desktop banner presenter exists. M5 brings the presenter back
+/// and with it Swift's "sent, arriving in Inbox shortly".
+pub const NO_DESKTOP_BANNER: &str = "no desktop banner yet (M5)";
 
 impl TestNotificationStatus {
     /// Whether the send button should be disabled.
@@ -89,6 +95,7 @@ impl TestNotificationStatus {
             Self::Sending => Some("sending…".to_owned()),
             Self::Sent => Some("sent, arriving in Inbox shortly".to_owned()),
             Self::Failed(message) => Some(format!("failed: {message}")),
+            Self::Note(message) => Some(message.clone()),
         }
     }
 }
@@ -160,9 +167,12 @@ pub struct TestNotificationResult {
 impl SettingsState {
     /// The first half of `SettingsView.triggerTestNotification()`: sets both lines from what
     /// the trigger reported. Call [`Self::finish_round_trip`] when a started round trip ends.
+    ///
+    /// Until the banner presenter arrives (M5), a requested banner is never shown, so the
+    /// `local:` line says that instead of Swift's "sent".
     pub fn begin_test_notification(&mut self, result: TestNotificationResult) {
         self.local_test_status = if result.local_banner_requested {
-            TestNotificationStatus::Sent
+            TestNotificationStatus::Note(NO_DESKTOP_BANNER.to_owned())
         } else {
             TestNotificationStatus::Failed("local notifications disabled; Inbox only".to_owned())
         };
@@ -315,7 +325,11 @@ mod tests {
             local_banner_requested: true,
             round_trip_started: true,
         });
-        assert_eq!(settings.local_test_status, TestNotificationStatus::Sent);
+        // No presenter until M5, so the local line says no banner was shown.
+        assert_eq!(
+            settings.local_test_status.label().as_deref(),
+            Some("no desktop banner yet (M5)")
+        );
         assert_eq!(settings.round_trip_status, TestNotificationStatus::Sending);
         settings.finish_round_trip(Err("timeout".to_owned()));
         assert_eq!(
