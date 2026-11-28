@@ -814,3 +814,62 @@ fn offered_protocols_split_the_header() {
     assert_eq!(offered_protocols(&headers), ["cmuxremote.v1", "bearer.x"]);
     assert!(offered_protocols(&[]).is_empty());
 }
+
+#[tokio::test]
+async fn is_open_tracks_the_current_delegate_open() {
+    let factory = FakeFactory::new();
+    let gate = SleepGate::new();
+    let client = make_client(&factory, Some(&gate));
+    let mut creations = factory.creations();
+    assert!(!client.is_open());
+
+    client.connect().await;
+    recv(&mut creations).await;
+    assert!(!client.is_open(), "resume alone is not open");
+    factory.connection(0).emit_open().await;
+    eventually("open", || client.is_open()).await;
+
+    factory.connection(0).emit_close(1006).await;
+    assert!(!client.is_open());
+    client.close().await;
+}
+
+#[tokio::test]
+async fn force_reconnect_drops_the_socket_and_runs_the_close_path_once() {
+    let factory = FakeFactory::new();
+    let gate = SleepGate::new();
+    let client = make_client(&factory, Some(&gate));
+    let (codes, on_close) = recorder();
+    client.set_on_close(on_close);
+    let mut creations = factory.creations();
+
+    client.connect().await;
+    recv(&mut creations).await;
+    let connection = factory.connection(0);
+    connection.emit_open().await;
+    eventually("open", || client.is_open()).await;
+
+    client.force_reconnect().await;
+
+    assert!(connection.is_cancelled());
+    assert_eq!(gate.next_wait().await, Duration::from_secs(1));
+    assert_eq!(*lock(&codes), vec![CLOSE_ABNORMAL]);
+    gate.release();
+    assert_eq!(recv(&mut creations).await, 1);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        *lock(&codes),
+        vec![CLOSE_ABNORMAL],
+        "the stale receive loop adds nothing"
+    );
+    assert_eq!(gate.try_next_wait(), None, "exactly one reconnect");
+    client.close().await;
+}
+
+#[tokio::test]
+async fn force_reconnect_without_a_socket_does_nothing() {
+    let factory = FakeFactory::new();
+    let client = make_client(&factory, None);
+    client.force_reconnect().await;
+    assert_eq!(factory.connection_count(), 0);
+}

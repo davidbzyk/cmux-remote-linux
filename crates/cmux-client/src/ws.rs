@@ -39,6 +39,14 @@ pub const CLOSE_PREFLIGHT_FAILED: i32 = 4500;
 pub const CLOSE_SEND_FAILED: i32 = -1;
 /// Close code for a connection that ended without a close frame.
 pub const CLOSE_ABNORMAL: i32 = 1006;
+/// The close code a socket reports before any close frame arrives: URLSession's `.invalid`.
+/// A dropped connection therefore reports 0, as `closeCode` does on iOS.
+pub const CLOSE_INVALID: i32 = 0;
+/// The close code for a close frame that carried no code: URLSession's `.noStatusReceived`.
+pub const CLOSE_NO_STATUS: i32 = 1005;
+/// How long the WebSocket handshake may take: URLSession's default
+/// `timeoutIntervalForRequest`, which the Swift app never changes.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The longest reconnect delay.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -260,6 +268,37 @@ impl WsClient {
                 self.notify_send_failure(generation);
             }
         }
+    }
+
+    /// Whether the current socket has opened and has not closed since. Linux addition for
+    /// the liveness probe, which must not queue a probe behind a reconnect.
+    pub fn is_open(&self) -> bool {
+        let state = lock(&self.inner.state);
+        state.should_reconnect
+            && state.task.is_some()
+            && state.open_generation == Some(state.generation)
+    }
+
+    /// Drops the current socket as if the network had failed: the close callback gets
+    /// [`CLOSE_ABNORMAL`] and the usual backoff reconnect follows. Linux addition, used when
+    /// the liveness probe times out on a socket the OS still reports as open.
+    pub async fn force_reconnect(&self) {
+        let target = {
+            let state = lock(&self.inner.state);
+            match &state.task {
+                Some(current) if state.should_reconnect => {
+                    Some((current.clone(), state.generation))
+                }
+                _ => None,
+            }
+        };
+        let Some((current, generation)) = target else {
+            return;
+        };
+        // Close first: that moves the generation on, so the receive loop that sees the
+        // cancelled socket is already stale and reports nothing.
+        self.connection_did_close(generation, CLOSE_ABNORMAL).await;
+        current.connection.cancel().await;
     }
 
     /// Closes the socket for good: drops the queue and stops reconnecting.
@@ -652,7 +691,7 @@ impl WsConnectionFactory for TungsteniteFactory {
             incoming_tx,
             incoming_rx: tokio::sync::Mutex::new(incoming_rx),
             cancel: CancelToken::new(),
-            close_code: Arc::new(AtomicI32::new(CLOSE_ABNORMAL)),
+            close_code: Arc::new(AtomicI32::new(CLOSE_INVALID)),
         };
         Box::pin(async move { Arc::new(connection) as Arc<dyn WsConnection> })
     }
@@ -736,13 +775,19 @@ impl WsConnection for TungsteniteConnection {
                 let config = WebSocketConfig::default()
                     .max_message_size(Some(cmux_proto::MAX_INBOUND_MESSAGE_BYTES))
                     .max_frame_size(Some(cmux_proto::MAX_INBOUND_MESSAGE_BYTES));
-                let handshake =
-                    tokio_tungstenite::connect_async_with_config(request, Some(config), true);
+                let handshake = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    tokio_tungstenite::connect_async_with_config(request, Some(config), true),
+                );
                 let stream = tokio::select! {
                     result = handshake => match result {
-                        Ok((stream, _response)) => stream,
-                        Err(error) => {
+                        Ok(Ok((stream, _response))) => stream,
+                        Ok(Err(error)) => {
                             let _ = incoming.send(Err(handshake_error(&error)));
+                            return;
+                        }
+                        Err(_) => {
+                            let _ = incoming.send(Err(WsError::Transport("timed out".into())));
                             return;
                         }
                     },
@@ -766,7 +811,7 @@ impl WsConnection for TungsteniteConnection {
                         }
                         Some(Ok(tungstenite::Message::Close(frame))) => {
                             let code =
-                                frame.map_or(CLOSE_ABNORMAL, |f| i32::from(u16::from(f.code)));
+                                frame.map_or(CLOSE_NO_STATUS, |f| i32::from(u16::from(f.code)));
                             close_code.store(code, Ordering::SeqCst);
                             let _ = incoming.send(Err(WsError::Closed(code)));
                             tokio::spawn(on_close(code));

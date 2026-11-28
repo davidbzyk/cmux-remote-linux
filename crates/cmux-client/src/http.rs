@@ -17,8 +17,10 @@ use crate::util::BoxFuture;
 /// Largest response the client reads. The relay's JSON answers are a few hundred bytes.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// Deadline for one request, from connect to end of response.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the client waits for the connection or for more data: URLSession's default
+/// `timeoutIntervalForRequest`, which the Swift app never changes. It is an idle limit, so a
+/// slow but moving response is not cut off.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The methods the relay routes use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,30 +137,32 @@ pub struct TcpHttpClient;
 
 impl HttpClient for TcpHttpClient {
     fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            tokio::time::timeout(REQUEST_TIMEOUT, send_once(&request))
-                .await
-                .map_err(|_| HttpError::Timeout)?
-        })
+        Box::pin(send_once(request, IDLE_TIMEOUT))
     }
 }
 
-async fn send_once(request: &HttpRequest) -> Result<HttpResponse, HttpError> {
-    let head = encode_request(request)?;
-    let mut stream = TcpStream::connect((request.host.as_str(), request.port))
+async fn idle<T>(
+    limit: Duration,
+    step: impl Future<Output = std::io::Result<T>>,
+) -> Result<T, HttpError> {
+    tokio::time::timeout(limit, step)
         .await
-        .map_err(|e| HttpError::Transport(e.kind().to_string()))?;
-    stream
-        .write_all(head.as_bytes())
-        .await
-        .map_err(|e| HttpError::Transport(e.kind().to_string()))?;
+        .map_err(|_| HttpError::Timeout)?
+        .map_err(|e| HttpError::Transport(e.kind().to_string()))
+}
+
+async fn send_once(request: HttpRequest, limit: Duration) -> Result<HttpResponse, HttpError> {
+    let head = encode_request(&request)?;
+    let mut stream = idle(
+        limit,
+        TcpStream::connect((request.host.as_str(), request.port)),
+    )
+    .await?;
+    idle(limit, stream.write_all(head.as_bytes())).await?;
     let mut raw = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
-        let read = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|e| HttpError::Transport(e.kind().to_string()))?;
+        let read = idle(limit, stream.read(&mut chunk)).await?;
         if read == 0 {
             break;
         }
@@ -397,5 +401,31 @@ mod tests {
     fn debug_redacts_the_bearer() {
         let text = format!("{:?}", request(Method::Get, "/", Some("secret-token")));
         assert!(!text.contains("secret-token"));
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_hits_the_idle_limit_but_a_slow_one_does_not() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (_silent, _) = listener.accept().await.unwrap();
+            let (mut slow, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = slow.read(&mut buf).await;
+            for part in ["HTTP/1.1 200 OK\r\n", "Content-Length: 2\r\n\r\n", "{}"] {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                slow.write_all(part.as_bytes()).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut req = request(Method::Get, "/v1/health", None);
+        req.port = port;
+
+        let silent = send_once(req.clone(), Duration::from_millis(100)).await;
+        assert_eq!(silent.unwrap_err(), HttpError::Timeout);
+
+        let slow = send_once(req, Duration::from_millis(100)).await.unwrap();
+        assert_eq!(slow.status, 200);
+        assert_eq!(slow.body, b"{}");
     }
 }
