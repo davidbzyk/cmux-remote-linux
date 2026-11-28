@@ -8,10 +8,12 @@
 
 pub mod auth;
 pub mod credentials;
+pub mod decoding;
 pub mod endpoint;
 pub mod http;
 pub mod retrier;
 pub mod rpc;
+pub mod stores;
 mod util;
 pub mod ws;
 
