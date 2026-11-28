@@ -1139,8 +1139,10 @@ fn a_key_typed_during_ok_lands_after_its_enter() {
     wired.wait_until("the held OK text", |_| text.started());
     wired.tap_id("tab");
     text.release();
+    // The fake relay answers each request on its own task, so which send reports last, and
+    // so the status line, is not fixed; the order the requests arrived in is.
     wired.wait_until("OK and the key to report", |w| {
-        text.finished() && w.app().pending_actions() == 0 && w.status() == "Sent tab"
+        text.finished() && w.app().pending_actions() == 0 && w.relay.methods().len() >= before + 5
     });
     assert_eq!(
         wired.relay.methods()[before..],
