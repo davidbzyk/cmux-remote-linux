@@ -23,6 +23,11 @@ base64 = "0.23.1"
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4"] }
 proptest = "1.12.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+secret-service = { version = "6.0.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+toml = "1.2.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
