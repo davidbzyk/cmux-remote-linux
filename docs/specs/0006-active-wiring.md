@@ -18,12 +18,15 @@
     subscribed surface and its workspace, `rev`, `subscription_error` and `input_status`
     (cmux-client's `InputStatus`). The battery is cmux-client's `HostBatteryState`, copied
     from `HostStatusStore`. The battery glyph stays a free function in the app crate.
-  - The parsed `CellGrid` is rebuilt only when the store's screen epoch changes, when the
-    store itself is replaced (reconnect, demo), or on the first sync. A rebuilt grid has a
-    fresh selection epoch, so the terminal drops its selection, as a new Swift grid does; a
-    `clear` epoch keeps its `Clear` reason. When only the revision or the cursor moves, the
-    changed rows and the cursor are applied as a diff, so the epoch and the selection stay.
-    Nothing is parsed on a frame where the store did not change.
+  - The parsed `CellGrid` is rebuilt only when the store's screen epoch changes, when its
+    column count changes, when it has fewer rows than the grid, when the store itself is
+    replaced (reconnect, demo), or on the first sync. A rebuilt grid has a fresh selection
+    epoch, so the terminal drops its selection, as a new Swift grid does; a `clear` epoch
+    keeps its `Clear` reason. When only the revision, the cursor or a longer row list moves,
+    the changed rows and the cursor are applied as a diff, so the epoch and the selection
+    stay. Nothing is parsed on a frame where the store did not change. A screen the grid
+    refuses is not marked shown, so the next frame tries again, and the refusal is logged
+    once.
   - `SurfaceStore::same_store` (new, with a test) tells a replaced store from the old one,
     since a new store's epochs start over.
   - The ACTIVE `UiAction`s map to the calls Swift awaits:

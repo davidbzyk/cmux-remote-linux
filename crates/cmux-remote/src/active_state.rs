@@ -12,6 +12,7 @@ use std::fmt;
 use cmux_client::stores::{
     EpochReason, HostBatteryState, InputStatus, SurfaceState, TerminalScreen,
 };
+use cmux_proto::diff::DiffApplyError;
 use cmux_proto::{CursorPos, DiffOp, Key};
 use cmux_term::CellGrid;
 
@@ -92,6 +93,8 @@ pub struct TerminalSurface {
     /// The store screen the grid shows. `None` before the first sync and after
     /// [`TerminalSurface::invalidate`].
     synced: Option<SyncedScreen>,
+    /// The last store screen the grid refused, so the refusal is logged once.
+    refused: Option<SyncedScreen>,
 }
 
 /// What [`TerminalSurface::sync`] compares to decide whether the grid needs work.
@@ -126,6 +129,7 @@ impl Default for TerminalSurface {
             subscription_error: None,
             input_status: InputStatus::Idle,
             synced: None,
+            refused: None,
         }
     }
 }
@@ -141,7 +145,9 @@ impl TerminalSurface {
     /// Copies `state`. The grid is rebuilt, with a fresh selection epoch, when the store's
     /// screen epoch or column count differs from the one it shows, or its rows shrank. When
     /// only the revision or the cursor moved, the rows that differ and the cursor are applied
-    /// as one diff, so the epoch and the selection stay. Otherwise nothing is parsed.
+    /// as one diff, so the epoch and the selection stay. Otherwise nothing is parsed. A
+    /// screen the grid refuses is not marked shown, so the next sync tries again against what
+    /// the grid holds.
     pub fn sync(&mut self, state: &SurfaceState) {
         self.subscribed.clone_from(&state.subscribed);
         self.subscribed_workspace_id
@@ -151,18 +157,29 @@ impl TerminalSurface {
             .clone_from(&state.subscription_error);
         self.input_status.clone_from(&state.input_status);
         let source = SyncedScreen::of(state);
-        match self.synced {
-            Some(shown) if shown == source => {}
+        let applied = match self.synced {
+            Some(shown) if shown == source => return,
             Some(shown)
                 if shown.epoch == source.epoch
                     && shown.cols == source.cols
                     && shown.rows <= source.rows =>
             {
-                self.apply_changes(&state.screen);
+                self.apply_changes(&state.screen)
             }
             _ => self.rebuild(&state.screen),
+        };
+        match applied {
+            Ok(()) => {
+                self.synced = Some(source);
+                self.refused = None;
+            }
+            // Logged once per screen, since every frame tries it again.
+            Err(error) if self.refused != Some(source) => {
+                log::warn!("the terminal grid refused the store's screen: {error}");
+                self.refused = Some(source);
+            }
+            Err(_) => {}
         }
-        self.synced = Some(source);
     }
 
     /// Makes the next [`TerminalSurface::sync`] rebuild the grid. Call it when the store was
@@ -173,17 +190,18 @@ impl TerminalSurface {
 
     /// A new grid for `screen`, as Swift builds one for a new epoch. A `clear` epoch keeps its
     /// reason.
-    fn rebuild(&mut self, screen: &TerminalScreen) {
+    fn rebuild(&mut self, screen: &TerminalScreen) -> Result<(), DiffApplyError> {
         let rows = i64::try_from(screen.rows.len()).unwrap_or(i64::MAX);
         self.grid = CellGrid::new(screen.cols, rows);
         if screen.epoch_reason == EpochReason::Clear {
             self.grid.clear();
         }
-        self.apply_changes(screen);
+        self.apply_changes(screen)
     }
 
-    /// Writes the rows that differ from the grid's, and the cursor, as one diff.
-    fn apply_changes(&mut self, screen: &TerminalScreen) {
+    /// Writes the rows that differ from the grid's, and the cursor, as one diff. A refused
+    /// diff leaves the grid as it was.
+    fn apply_changes(&mut self, screen: &TerminalScreen) -> Result<(), DiffApplyError> {
         let shown = self.grid.raw_rows();
         let mut ops: Vec<DiffOp> = (0_i64..)
             .zip(&screen.rows)
@@ -198,11 +216,8 @@ impl TerminalSurface {
             x: screen.cursor.x,
             y: screen.cursor.y,
         });
-        // The store keeps at most `MAX_ROWS` rows, so the grid takes every diff it builds. A
-        // refused diff leaves the grid as it was; the next store change diffs against it again.
-        if let Err(error) = self.grid.apply_diff(&ops) {
-            log::warn!("the terminal grid refused the store's screen: {error}");
-        }
+        // The store keeps at most `MAX_ROWS` rows, so the grid takes every diff it builds.
+        self.grid.apply_diff(&ops)
     }
 }
 
@@ -1541,6 +1556,40 @@ mod tests {
         surface.sync(&wider);
         assert_eq!(surface.grid.cols(), 20);
         assert_ne!(surface.grid.selection_epoch_id(), epoch);
+    }
+
+    /// Rows the store dropped leave the grid: it is rebuilt at the new row count.
+    #[test]
+    fn fewer_rows_rebuild_the_grid_at_the_new_count() {
+        let mut surface =
+            TerminalSurface::from_store(&store_state("A1", 3, 4, &["one", "two", "three"]));
+        let epoch = surface.grid.selection_epoch_id();
+        surface.sync(&store_state("A1", 3, 5, &["one"]));
+        assert_eq!(surface.grid.raw_rows(), ["one"]);
+        assert_ne!(surface.grid.selection_epoch_id(), epoch);
+    }
+
+    /// A screen the grid refuses is not marked shown, so the next sync diffs against what
+    /// the grid really holds: once the store is back within bounds, its rows are applied as a
+    /// diff and the selection stays.
+    #[test]
+    fn a_refused_screen_is_not_marked_shown() {
+        let mut surface = TerminalSurface::from_store(&store_state("A1", 3, 4, &["one", "two"]));
+        let epoch = surface.grid.selection_epoch_id();
+        let too_tall: Vec<&str> = vec!["x"; cmux_proto::diff::MAX_ROWS + 1];
+        surface.sync(&store_state("A1", 3, 5, &too_tall));
+        assert_eq!(
+            surface.grid.raw_rows(),
+            ["one", "two"],
+            "the grid refused it"
+        );
+        surface.sync(&store_state("A1", 3, 5, &too_tall));
+        assert_eq!(surface.grid.raw_rows(), ["one", "two"]);
+
+        let within: Vec<&str> = vec!["y"; cmux_proto::diff::MAX_ROWS];
+        surface.sync(&store_state("A1", 3, 5, &within));
+        assert_eq!(surface.grid.raw_rows().len(), cmux_proto::diff::MAX_ROWS);
+        assert_eq!(surface.grid.selection_epoch_id(), epoch);
     }
 
     /// A replaced store's epochs start over, so the wiring invalidates the copy.
