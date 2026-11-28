@@ -5,9 +5,11 @@
 //! Each frame, [`WiredApp`] polls the actions still running, copies the store snapshots into
 //! the shell's view model, draws the shell, then runs the actions the shell queued. Async
 //! actions run on the tokio runtime and report through a `oneshot` that the next frames poll
-//! with `try_recv`. Settings are saved by a background writer. A task that panics raises the
-//! internal-error banner. See `docs/specs/0005-wiring.md`.
+//! with `try_recv`. ACTIVE's calls run in order on their own lane (`active`). Settings are
+//! saved by a background writer. A task that panics raises the internal-error banner. See
+//! `docs/specs/0005-wiring.md` and `docs/specs/0006-active-wiring.md`.
 
+mod active;
 mod faults;
 mod writer;
 
@@ -20,11 +22,13 @@ use cmux_client::app::{AppController, AppDeps};
 use cmux_client::config::{AppConfig, AppOptions, ConfigError, DEFAULT_PORT};
 use cmux_client::credentials::{CredentialBackend, CredentialError, CredentialStatus};
 use cmux_client::stores::{ConnectionState, SurfaceStore};
+use cmux_proto::Key;
 use eframe::egui::{self, Ui};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
+use active::{ActiveJob, ActiveLane, ActivePending, CallResult};
 use faults::{Faults, INTERNAL_ERROR, StartupGate};
 use writer::{ConfigWriter, SaveReport};
 
@@ -123,9 +127,9 @@ impl WiredApp {
         &self.wiring.controller
     }
 
-    /// How many async actions have not reported yet.
+    /// How many async actions have not reported yet, ACTIVE's included.
     pub fn pending_actions(&self) -> usize {
-        self.wiring.pending.len()
+        self.wiring.pending.len() + self.wiring.active_pending.len()
     }
 
     /// Whether the settings writer has written, or failed to write, every change.
@@ -218,6 +222,8 @@ struct Wiring {
     startup: StartupGate,
     pending: Vec<Pending>,
     refreshes: u64,
+    lane: ActiveLane,
+    active_pending: Vec<ActivePending>,
     /// The surface store ACTIVE's grid was last copied from. A reconnect or the demo installs
     /// a new one, whose epochs start over.
     synced_surface: Option<SurfaceStore>,
@@ -243,6 +249,7 @@ impl Wiring {
             notifier.clone(),
         );
         let startup = StartupGate::after(&launch.runtime, controller.bootstrap(), faults.clone());
+        let lane = ActiveLane::start(&launch.runtime, &faults, notifier.clone());
         let writer = ConfigWriter::start(
             &launch.runtime,
             launch.config_path,
@@ -261,6 +268,8 @@ impl Wiring {
             startup,
             pending: Vec::new(),
             refreshes: 0,
+            lane,
+            active_pending: Vec::new(),
             synced_surface: None,
         }
     }
@@ -313,6 +322,69 @@ impl Wiring {
             };
             self.finish(shell, pending.kind, pending.appearance, outcome);
         }
+        for mut pending in std::mem::take(&mut self.active_pending) {
+            match pending.take() {
+                Some(outcome) => {
+                    self.finish_active(shell, pending.job, pending.appearance, outcome);
+                }
+                None => self.active_pending.push(pending),
+            }
+        }
+    }
+
+    /// The single place an ACTIVE call's result reaches the view.
+    fn finish_active(
+        &mut self,
+        shell: &mut CmuxApp,
+        job: ActiveJob,
+        appearance: u64,
+        outcome: CallResult,
+    ) {
+        // SwiftUI rebuilt `WorkspaceView`'s `@State` when ACTIVE appeared again: the old
+        // task's writes, and the calls it would make next, go nowhere.
+        if shell.active_appearance() != appearance {
+            return;
+        }
+        // Swift's code after the `await` reads the stores as they are now.
+        self.sync(&mut shell.vm);
+        let vm = &mut shell.vm;
+        let follow_ups = match job {
+            ActiveJob::Subscribe => {
+                vm.active.subscribe_finished();
+                Vec::new()
+            }
+            ActiveJob::Unsubscribe => {
+                vm.active.unsubscribe_finished();
+                Vec::new()
+            }
+            ActiveJob::RefreshSurfaces { workspace_id } => {
+                vm.active.surfaces_refreshed(&vm.workspaces, &workspace_id)
+            }
+            ActiveJob::Input => {
+                vm.active.input_finished(outcome.map(drop));
+                Vec::new()
+            }
+            ActiveJob::Submit { command } => {
+                vm.active
+                    .submit_finished(command.as_str(), outcome.map(drop));
+                Vec::new()
+            }
+            ActiveJob::Create { workspace_id } => vm.active.surface_created(
+                &workspace_id,
+                outcome.and_then(|id| id.ok_or_else(|| INTERNAL_ERROR.to_owned())),
+            ),
+            ActiveJob::Close => vm.active.surface_closed(&vm.workspaces, outcome.map(drop)),
+        };
+        self.run(shell, follow_ups);
+    }
+
+    /// Queues an ACTIVE call on the lane; its result goes to `job`'s `ActiveState` method.
+    fn active_call<F>(&mut self, shell: &CmuxApp, job: ActiveJob, call: F)
+    where
+        F: Future<Output = CallResult> + Send + 'static,
+    {
+        let pending = self.lane.call(job, shell.active_appearance(), call);
+        self.active_pending.push(pending);
     }
 
     /// The single place an async action's result reaches the shell.
@@ -426,7 +498,7 @@ impl Wiring {
                 });
             }
             // `store.selectedId = workspace.id`, then `onSelect`'s `markWorkspaceSeen`. The
-            // drawer's `onPick` does the same two first; its subscribe is ACTIVE's (M4).
+            // drawer's `onPick` does the same two first, then ACTIVE's `SubscribeSurface`.
             UiAction::SelectWorkspace { workspace_id }
             | UiAction::PickSurface { workspace_id, .. } => {
                 stores.workspace.select(Some(workspace_id.clone()));
@@ -516,18 +588,134 @@ impl Wiring {
                     faults.outcome(Kind::Unpair.what(), unpair).await
                 });
             }
-            // ACTIVE's store calls are wired in the commits that follow this merge.
-            UiAction::SubscribeSurface { .. }
-            | UiAction::UnsubscribeSurface { .. }
-            | UiAction::RefreshSurfaces { .. }
-            | UiAction::SendText { .. }
-            | UiAction::SendKey { .. }
-            | UiAction::SendOk { .. }
-            | UiAction::SubmitCommand { .. }
-            | UiAction::CreateSurface { .. }
-            | UiAction::CloseSurface { .. }
-            | UiAction::RefreshBattery
-            | UiAction::SetSelectedWorkspace { .. } => {}
+            // ACTIVE: `subscribeAndPinToBottom`'s `await`.
+            UiAction::SubscribeSurface {
+                workspace_id,
+                surface_id,
+            } => {
+                let surface = stores.surface;
+                self.active_call(shell, ActiveJob::Subscribe, async move {
+                    surface.subscribe(&workspace_id, &surface_id).await;
+                    Ok(None)
+                });
+            }
+            UiAction::UnsubscribeSurface { surface_id } => {
+                let surface = stores.surface;
+                self.active_call(shell, ActiveJob::Unsubscribe, async move {
+                    surface.unsubscribe(&surface_id).await;
+                    Ok(None)
+                });
+            }
+            UiAction::RefreshSurfaces { workspace_id } => {
+                let workspace = stores.workspace;
+                let job = ActiveJob::RefreshSurfaces {
+                    workspace_id: workspace_id.clone(),
+                };
+                self.active_call(shell, job, async move {
+                    workspace.refresh_surfaces(&workspace_id).await;
+                    Ok(None)
+                });
+            }
+            UiAction::SendText {
+                workspace_id,
+                surface_id,
+                text,
+            } => {
+                let surface = stores.surface;
+                self.active_call(shell, ActiveJob::Input, async move {
+                    surface
+                        .send_text(&workspace_id, &surface_id, text.as_str())
+                        .await
+                        .map(|()| None)
+                        .map_err(|error| error.to_string())
+                });
+            }
+            UiAction::SendKey {
+                workspace_id,
+                surface_id,
+                key,
+            } => {
+                let surface = stores.surface;
+                self.active_call(shell, ActiveJob::Input, async move {
+                    surface
+                        .send_key(&workspace_id, &surface_id, &key)
+                        .await
+                        .map(|()| None)
+                        .map_err(|error| error.to_string())
+                });
+            }
+            // `sendOK`: the text, then Enter, stopping at the first failure.
+            UiAction::SendOk {
+                workspace_id,
+                surface_id,
+            } => {
+                let surface = stores.surface;
+                self.active_call(shell, ActiveJob::Input, async move {
+                    surface
+                        .send_text(&workspace_id, &surface_id, "OK")
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    surface
+                        .send_key(&workspace_id, &surface_id, &Key::Enter)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(None)
+                });
+            }
+            UiAction::SubmitCommand {
+                workspace_id,
+                surface_id,
+                command,
+            } => {
+                let surface = stores.surface;
+                let job = ActiveJob::Submit {
+                    command: command.clone(),
+                };
+                self.active_call(shell, job, async move {
+                    surface
+                        .submit_command(&workspace_id, &surface_id, command.as_str())
+                        .await
+                        .map(|()| None)
+                        .map_err(|error| error.to_string())
+                });
+            }
+            UiAction::CreateSurface { workspace_id } => {
+                let workspace = stores.workspace;
+                let job = ActiveJob::Create {
+                    workspace_id: workspace_id.clone(),
+                };
+                self.active_call(shell, job, async move {
+                    workspace
+                        .create_surface(&workspace_id)
+                        .await
+                        .map(|surface| Some(surface.id))
+                        .map_err(|error| error.to_string())
+                });
+            }
+            UiAction::CloseSurface {
+                workspace_id,
+                surface_id,
+            } => {
+                let workspace = stores.workspace;
+                self.active_call(shell, ActiveJob::Close, async move {
+                    workspace
+                        .close_surface(&workspace_id, &surface_id)
+                        .await
+                        .map(|()| None)
+                        .map_err(|error| error.to_string())
+                });
+            }
+            // `.task`'s last call, and the badge. The badge reads the store.
+            UiAction::RefreshBattery => {
+                let host_status = stores.host_status;
+                self.lane.push("a battery refresh", async move {
+                    host_status.refresh_battery().await;
+                });
+            }
+            // `createSurface`'s `workspaceStore.selectedId = workspace.id`.
+            UiAction::SetSelectedWorkspace { workspace_id } => {
+                stores.workspace.select(Some(workspace_id));
+            }
         }
     }
 

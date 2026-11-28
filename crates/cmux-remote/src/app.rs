@@ -110,6 +110,14 @@ impl CmuxApp {
         self.appearance(Tab::Workspaces)
     }
 
+    /// How many times ACTIVE has appeared. `WorkspaceView` keeps the active surface, the
+    /// surface action error and the composer in `@State`, so a store call that returns after
+    /// ACTIVE was left and reopened changes nothing there. Note this number when the call is
+    /// queued, and drop its result if it has changed.
+    pub fn active_appearance(&self) -> u64 {
+        self.appearance(Tab::Active)
+    }
+
     /// Takes the actions the views emitted since the last call.
     pub fn drain_actions(&mut self) -> Vec<UiAction> {
         std::mem::take(&mut self.actions)
