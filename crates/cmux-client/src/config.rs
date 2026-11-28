@@ -3,6 +3,7 @@
 //! environment and launch-argument overrides.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -107,11 +108,25 @@ impl AppConfig {
             log::warn!("settings: moved an unreadable settings file aside to {name}");
             moved = Some(backup);
         }
-        let temporary = path.with_extension("toml.tmp");
-        std::fs::write(&temporary, text).map_err(failed)?;
-        std::fs::rename(&temporary, path).map_err(failed)?;
+        let temporary = temporary_path(path);
+        let written =
+            std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
+        if let Err(error) = written {
+            // Nothing else uses this name, so a half-written copy is only clutter.
+            let _ = std::fs::remove_file(&temporary);
+            return Err(failed(error));
+        }
         Ok(moved)
     }
+}
+
+/// A name in `path`'s directory that no other save uses: `config.toml.tmp.<pid>.<n>`. Two
+/// saves running at once, in this process or another, never write the same temporary file,
+/// so one cannot rename the other's half-written copy into place.
+fn temporary_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("toml.tmp.{}.{n}", std::process::id()))
 }
 
 /// The 1-based line and column of the byte `offset` in `text`, in characters.
@@ -377,10 +392,38 @@ mod tests {
             "the io error's own text: {read}"
         );
 
-        let other = dir.join("other").join("config.toml");
-        std::fs::create_dir_all(other.with_extension("toml.tmp")).unwrap();
+        // A file where the config directory should be makes the save fail.
+        std::fs::write(dir.join("blocked"), "").unwrap();
+        let other = dir.join("blocked").join("config.toml");
         let save = AppConfig::default().save(&other).unwrap_err().to_string();
         assert!(save.contains(&other.display().to_string()), "{save}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_save_writes_its_own_temporary_file() {
+        let (dir, path) = temp_config();
+        let first = temporary_path(&path);
+        let second = temporary_path(&path);
+        assert_ne!(first, second);
+        let prefix = format!("config.toml.tmp.{}.", std::process::id());
+        for temporary in [&first, &second] {
+            assert_eq!(temporary.parent(), path.parent());
+            let name = temporary.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with(&prefix), "{name}");
+        }
+
+        // A temporary file left by another writer never blocks a save, and a save leaves
+        // none of its own behind.
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(path.with_extension("toml.tmp")).unwrap();
+        AppConfig::default().save(&path).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["config.toml", "config.toml.tmp"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

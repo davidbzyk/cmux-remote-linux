@@ -191,8 +191,10 @@ mod tests {
     fn a_failed_save_is_reported_until_one_succeeds() {
         let runtime = runtime();
         let dir = Dir::new("fail");
-        let path = dir.0.join("config.toml");
-        std::fs::create_dir_all(path.with_extension("toml.tmp")).unwrap();
+        // A file where the config directory should be makes every save fail.
+        let blocked = dir.0.join("settings");
+        std::fs::write(&blocked, "").unwrap();
+        let path = blocked.join("config.toml");
         let writer = ConfigWriter::start(
             runtime.handle(),
             Some(path.clone()),
@@ -204,7 +206,7 @@ mod tests {
         let error = writer.report().error.unwrap();
         assert!(error.starts_with("could not save the settings"), "{error}");
 
-        std::fs::remove_dir_all(path.with_extension("toml.tmp")).unwrap();
+        std::fs::remove_file(&blocked).unwrap();
         writer.save(&host("my-mac"));
         wait_idle(&writer);
         assert_eq!(writer.report().error, None);

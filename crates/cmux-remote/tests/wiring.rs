@@ -29,6 +29,8 @@ const CONFIGURED: &str = "host = \"127.0.0.1\"\nport = 4399\n";
 const OFFLINE: &str = "offline: Configure Mac host in Settings";
 const DENIED: &str = "This Tailscale account is not allowed by the Mac relay.";
 const MISSING_HOST: &str = "Enter the Mac Tailscale address in Settings.";
+/// The directory under the test's temporary directory that holds `config.toml`.
+const CONFIG_DIR: &str = "settings";
 
 /// A directory under the system temp dir, removed on drop.
 struct TempDir(PathBuf);
@@ -77,8 +79,9 @@ impl Wired {
             .build()
             .unwrap();
         let dir = TempDir::new();
-        let config_path = dir.0.join("config.toml");
+        let config_path = dir.0.join(CONFIG_DIR).join("config.toml");
         if let Some(text) = setup.config {
+            std::fs::create_dir_all(dir.0.join(CONFIG_DIR)).unwrap();
             std::fs::write(&config_path, text).unwrap();
         }
         let relay = setup.relay.unwrap_or_default();
@@ -108,7 +111,7 @@ impl Wired {
     }
 
     fn config_path(&self) -> PathBuf {
-        self.dir.0.join("config.toml")
+        self.dir.0.join(CONFIG_DIR).join("config.toml")
     }
 
     /// The settings on disk, once the writer has caught up.
@@ -445,7 +448,8 @@ fn leaving_demo_with_no_host_shows_no_workspaces() {
 #[test]
 fn a_failed_save_shows_the_banner_and_reconnect_still_dials() {
     let mut wired = Wired::start(Setup::default());
-    std::fs::create_dir_all(wired.dir.0.join("config.toml.tmp")).unwrap();
+    // A file where the config directory should be makes every save fail.
+    std::fs::write(wired.dir.0.join(CONFIG_DIR), "").unwrap();
     wired.open_settings();
     wired.type_host(HOST);
     wired.wait_until("the save banner", |w| {
@@ -496,7 +500,7 @@ fn a_bad_config_shows_a_banner_until_a_save_moves_it_aside() {
 
     wired.click_scrolled("Local desktop notifications");
     assert!(!wired.saved().local_notifications_enabled);
-    let kept = wired.dir.0.join("config.toml.bad");
+    let kept = wired.config_path().with_extension("toml.bad");
     assert_eq!(std::fs::read_to_string(kept).unwrap(), bad);
     // The banner now says where the file went, and no longer that defaults are in use.
     wired.wait_until("the reworded banner", |w| {
