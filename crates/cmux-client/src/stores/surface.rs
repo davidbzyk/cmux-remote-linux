@@ -559,12 +559,10 @@ impl SurfaceStore {
     /// moved while the read was in flight. A failed read leaves the screen as it is, as in
     /// Swift; Linux also logs the error kind.
     ///
-    /// Frames that land while the read is out are overwritten by it, as in Swift. Linux fix:
-    /// the store lock is let go while the screen is built from the reply, where Swift's main
-    /// actor runs from its identity check to the replacement without a break. A frame that
-    /// lands in that gap changes the revision, and the read is dropped instead of
-    /// overwriting the newer frame. No retry is needed: the next checksum mismatch asks for
-    /// the screen again.
+    /// Frames that land while the read is out are overwritten by it, as in Swift. The check,
+    /// the build from the reply and the replacement run under one hold of the store lock,
+    /// with no `await`, as Swift's main actor runs them without a break, so a frame that
+    /// lands afterwards applies on top of the fresh screen.
     async fn request_full(&self, surface_id: &str) {
         let request = self.read(|state| {
             let workspace_id = state.subscribed_workspace_id.clone()?;
@@ -593,30 +591,20 @@ impl SurfaceStore {
                 return;
             }
         };
-        let rev = {
-            let internal = lock(&self.inner.internal);
-            let state = &internal.state;
-            if state.subscribed.as_deref() != Some(surface_id)
-                || state.subscribed_workspace_id.as_deref() != Some(workspace_id.as_str())
-            {
-                return;
-            }
-            state.rev
-        };
-        // Swift computes `rev + 1`, which traps at `Int.max`.
-        let screen = read_text_screen(&text, rev.saturating_add(1));
-        // Safety guard: no more rows than a `screen.full` may carry. Reading again would get
-        // the same reply, so it is dropped like a failed read.
-        if screen.rows.len() > MAX_ROWS {
-            log::info!("surface.read_text resync dropped: more rows than a screen may hold");
-            return;
-        }
         let mut internal = lock(&self.inner.internal);
         let state = &internal.state;
         if state.subscribed.as_deref() != Some(surface_id)
             || state.subscribed_workspace_id.as_deref() != Some(workspace_id.as_str())
-            || state.rev != rev
         {
+            return;
+        }
+        // Swift computes `rev + 1`, which traps at `Int.max`.
+        let screen = read_text_screen(&text, state.rev.saturating_add(1));
+        // Safety guard: no more rows than a `screen.full` may carry. Reading again would get
+        // the same reply, so it is dropped like a failed read.
+        if screen.rows.len() > MAX_ROWS {
+            drop(internal);
+            log::info!("surface.read_text resync dropped: more rows than a screen may hold");
             return;
         }
         let epoch = internal.epoch();
