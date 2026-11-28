@@ -508,18 +508,26 @@ fn battery_badge(ui: &Ui, rect: Rect, battery: &HostBatteryState) -> egui::Respo
     response
 }
 
-/// The M6 artifact control (`TerminalArtifactControlSlot`), drawn disabled and empty, as
-/// Swift draws it for a relay without terminal artifacts.
+/// The M6 artifact control (`TerminalArtifactControlSlot`), drawn as Swift draws it for a
+/// relay without terminal artifacts: `photo.stack` in muted on the raised surface with a
+/// divider border, disabled.
 fn artifact_placeholder(ui: &Ui, rect: Rect) {
     let response = ui.interact(rect, Id::unique("TerminalFilesButton"), Sense::hover());
     let corner = CornerRadius::same(theme::KEYCAP_RADIUS);
     let painter = ui.painter();
-    painter.rect_filled(rect, corner, theme::SURFACE_RAISED.gamma_multiply(0.5));
+    painter.rect_filled(rect, corner, theme::SURFACE_RAISED);
     painter.rect_stroke(
         rect,
         corner,
         theme::hairline(theme::DIVIDER),
         StrokeKind::Inside,
+    );
+    icons::paint(
+        painter,
+        Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
+        Icon::PhotoStack,
+        theme::MUTED,
+        theme::SURFACE_RAISED,
     );
     widgets::accessibility_identifier(&response, "TerminalFilesButton");
     widgets::describe(

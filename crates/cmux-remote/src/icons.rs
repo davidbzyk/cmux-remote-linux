@@ -48,6 +48,12 @@ pub enum Icon {
     ArrowDownToLine,
     /// `doc.on.doc`: copies the terminal selection.
     DocOnDoc,
+    /// `photo.stack`: shows the terminal's files (M6).
+    PhotoStack,
+    /// `paperclip`: attaches files (M6).
+    Paperclip,
+    /// `photo.badge.plus`: attaches a photo (M6).
+    PhotoBadgePlus,
     /// `battery.100.bolt`: the Mac is charging.
     Battery100Bolt,
     /// `battery.100`.
@@ -269,6 +275,44 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, cutout: 
             painter.rect_filled(front, side * 0.08, cutout);
             painter.rect_stroke(front, side * 0.08, thin, StrokeKind::Inside);
         }
+        Icon::PhotoStack => {
+            // The photo behind shows as two edges above and right of the front one.
+            painter.add(Shape::line(
+                vec![
+                    at(0.22, 0.20),
+                    at(0.22, 0.08),
+                    at(0.92, 0.08),
+                    at(0.92, 0.64),
+                    at(0.80, 0.64),
+                ],
+                thin,
+            ));
+            let front = Rect::from_min_max(at(0.06, 0.30), at(0.80, 0.90));
+            photo(painter, front, side, thin, color);
+        }
+        Icon::Paperclip => {
+            painter.add(Shape::line(paperclip_outline(&at), thin));
+        }
+        Icon::PhotoBadgePlus => {
+            let frame = Rect::from_min_max(at(0.04, 0.14), at(0.80, 0.74));
+            photo(painter, frame, side, thin, color);
+            let badge = at(0.78, 0.76);
+            painter.circle_filled(badge, side * 0.24, cutout);
+            painter.line_segment(
+                [
+                    badge - vec2(side * 0.14, 0.0),
+                    badge + vec2(side * 0.14, 0.0),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    badge - vec2(0.0, side * 0.14),
+                    badge + vec2(0.0, side * 0.14),
+                ],
+                thin,
+            );
+        }
         Icon::Battery100Bolt
         | Icon::Battery100
         | Icon::Battery50
@@ -307,6 +351,56 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, cutout: 
             }
         }
     }
+}
+
+/// A photo: a frame with a mountain and a sun in it.
+fn photo(painter: &Painter, frame: Rect, side: f32, stroke: Stroke, color: Color32) {
+    painter.rect_stroke(frame, side * 0.08, stroke, StrokeKind::Inside);
+    let at = |x: f32, y: f32| {
+        pos2(
+            frame.left() + x * frame.width(),
+            frame.top() + y * frame.height(),
+        )
+    };
+    painter.add(Shape::line(
+        vec![
+            at(0.12, 0.84),
+            at(0.40, 0.48),
+            at(0.60, 0.70),
+            at(0.72, 0.58),
+            at(0.88, 0.84),
+        ],
+        stroke,
+    ));
+    painter.circle_filled(at(0.70, 0.30), side * 0.06, color);
+}
+
+/// A paperclip, drawn upright as straight legs joined by half circles, then turned 45°.
+fn paperclip_outline(at: &impl Fn(f32, f32) -> Pos2) -> Vec<Pos2> {
+    // (center x, center y, radius, start angle): each half circle runs half a turn from its
+    // start angle; the legs are the straight lines between them.
+    let arcs = [
+        (0.46, 0.70, 0.10, 0.0),
+        (0.52, 0.22, 0.16, PI),
+        (0.46, 0.78, 0.22, 0.0),
+    ];
+    let mut points = vec![(0.56, 0.30)];
+    let steps = 10;
+    for (cx, cy, r, start) in arcs {
+        for i in 0..=steps {
+            let a: f32 = start + PI * (i as f32) / (steps as f32);
+            points.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    points.push((0.24, 0.30));
+    let (sin, cos) = (PI / 4.0).sin_cos();
+    points
+        .into_iter()
+        .map(|(x, y)| {
+            let (dx, dy) = (x - 0.5, y - 0.5);
+            at(0.5 + dx * cos - dy * sin, 0.5 + dx * sin + dy * cos)
+        })
+        .collect()
 }
 
 /// The bell silhouette, clockwise from the top of the dome.

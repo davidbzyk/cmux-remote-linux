@@ -137,6 +137,10 @@ pub const HARD_SHADOW: Color32 = Color32::from_black_alpha(179);
 
 /// Corner radius of keycaps, buttons, inputs, and icon buttons.
 pub const KEYCAP_RADIUS: u8 = 6;
+
+/// A disabled attachment button's opacity (`.opacity(isEnabled ? 1 : 0.55)`,
+/// `AttachmentPicker.swift:28`).
+pub const ATTACHMENT_DISABLED_OPACITY: f32 = 0.55;
 /// Corner radius of workspace cards, the filter bar, the error banner, and the tab bar's
 /// selected-tab highlight.
 pub const ROW_RADIUS: u8 = 8;

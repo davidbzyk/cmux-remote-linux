@@ -8,9 +8,10 @@ use cmux_remote::cli::Options;
 use cmux_remote::view_model::UiAction;
 use cmux_remote::{sample, theme};
 use eframe::egui::{
-    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, PointerButton, Pos2,
-    Rect, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
+    Color32, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, PointerButton,
+    Pos2, Rect, Shape, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
 };
+use eframe::epaint::ColorMode;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -179,6 +180,89 @@ fn scroll_to_bottom_stays_between_file_attachment_and_submit() {
             assert!(scroll.top() >= panel.top() && scroll.bottom() <= panel.bottom());
             tap(&mut harness, "CommandComposerField");
         }
+    }
+}
+
+/// Every color painted by a shape that lies inside `rect`, from the shapes' fills and strokes.
+fn colors_in(harness: &Harness<'_, CmuxApp>, rect: Rect) -> Vec<Color32> {
+    fn walk(shape: &Shape, rect: Rect, out: &mut Vec<Color32>) {
+        match shape {
+            Shape::Vec(shapes) => {
+                for shape in shapes {
+                    walk(shape, rect, out);
+                }
+            }
+            Shape::Rect(r) if rect.contains_rect(r.rect) => {
+                out.push(r.fill);
+                out.push(r.stroke.color);
+            }
+            Shape::Circle(c) if rect.contains(c.center) => {
+                out.push(c.fill);
+                out.push(c.stroke.color);
+            }
+            Shape::LineSegment { points, stroke } if points.iter().all(|p| rect.contains(*p)) => {
+                out.push(stroke.color);
+            }
+            Shape::Path(path) if path.points.iter().all(|p| rect.contains(*p)) => {
+                out.push(path.fill);
+                if let ColorMode::Solid(color) = path.stroke.color {
+                    out.push(color);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &harness.output().shapes {
+        walk(&clipped.shape, rect, &mut out);
+    }
+    out.retain(|color| *color != Color32::TRANSPARENT);
+    out
+}
+
+/// The M6 controls are drawn as Swift draws them, on the raised surface with a divider
+/// border and their icons: the files button in muted while it cannot present
+/// (`TerminalArtifactControlSlot.swift:135-149`), the paperclip at 0.55 opacity while disabled
+/// (`AttachmentPicker.swift:14-29`), and the photo button dimmed the same way until M6.
+#[test]
+fn the_planned_attachment_controls_show_their_icons() {
+    let harness = open("agent-lab", COMPACT);
+    let dim = |color: Color32| color.gamma_multiply(theme::ATTACHMENT_DISABLED_OPACITY);
+    for (id, fill, border, icon) in [
+        (
+            "TerminalFilesButton",
+            theme::SURFACE_RAISED,
+            theme::DIVIDER,
+            theme::MUTED,
+        ),
+        (
+            "AttachmentFileButton",
+            dim(theme::SURFACE_RAISED),
+            dim(theme::DIVIDER),
+            dim(theme::INK),
+        ),
+        (
+            "CommandPhotoAttachButton",
+            dim(theme::SURFACE_RAISED),
+            dim(theme::DIVIDER),
+            dim(theme::INK),
+        ),
+    ] {
+        let button = rect(&harness, id);
+        let colors = colors_in(&harness, button.expand(0.5));
+        assert!(colors.contains(&fill), "{id} fill: {colors:?}");
+        assert!(colors.contains(&border), "{id} border: {colors:?}");
+        let glyph = Rect::from_center_size(button.center(), Vec2::splat(14.0));
+        let icon_colors = colors_in(&harness, glyph);
+        assert!(icon_colors.contains(&icon), "{id} icon: {icon_colors:?}");
+        let node = by_id(&harness, id);
+        assert!(node.accesskit_node().is_disabled(), "{id}");
+        assert!(
+            node.accesskit_node()
+                .label()
+                .is_some_and(|label| label.ends_with("(planned)")),
+            "{id}"
+        );
     }
 }
 

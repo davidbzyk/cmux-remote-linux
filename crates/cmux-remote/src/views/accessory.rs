@@ -622,15 +622,23 @@ impl Deck<'_> {
         }
 
         // M6 (attachments): `PhotoAttachButton` and `AttachmentControlSlot` (whose picker is
-        // `AttachmentFileButton`) sit here. They are drawn disabled, as Swift draws them for
-        // a relay without uploads.
+        // `AttachmentFileButton`) sit here. Both are drawn disabled until M6 gives them an
+        // action: Swift dims the file picker this way for a relay without uploads, and the
+        // photo button, which works on iOS, is dimmed the same way here for now.
         attachment_placeholder(
             ui,
             photo,
+            Icon::PhotoBadgePlus,
             "CommandPhotoAttachButton",
             "Attach photo from device",
         );
-        attachment_placeholder(ui, files, "AttachmentFileButton", "Attach files");
+        attachment_placeholder(
+            ui,
+            files,
+            Icon::Paperclip,
+            "AttachmentFileButton",
+            "Attach files",
+        );
 
         if icon_key(
             ui,
@@ -1026,17 +1034,26 @@ fn icon_key(ui: &Ui, rect: Rect, icon: Icon, label: &str, identifier: &'static s
     response
 }
 
-/// An M6 control slot, drawn disabled and empty.
-fn attachment_placeholder(ui: &Ui, rect: Rect, identifier: &'static str, label: &str) {
+/// An M6 attachment button, drawn disabled as `AttachmentPicker` draws one: its icon in ink
+/// on the raised surface with a divider border, the whole button at 0.55 opacity.
+fn attachment_placeholder(ui: &Ui, rect: Rect, icon: Icon, identifier: &'static str, label: &str) {
     let response = clickable(ui, rect, identifier, false);
+    let dim = |color: Color32| color.gamma_multiply(theme::ATTACHMENT_DISABLED_OPACITY);
     let corner = CornerRadius::same(theme::KEYCAP_RADIUS);
     let painter = ui.painter();
-    painter.rect_filled(rect, corner, theme::SURFACE_RAISED.gamma_multiply(0.5));
+    painter.rect_filled(rect, corner, dim(theme::SURFACE_RAISED));
     painter.rect_stroke(
         rect,
         corner,
-        theme::hairline(theme::DIVIDER),
+        theme::hairline(dim(theme::DIVIDER)),
         StrokeKind::Inside,
+    );
+    icons::paint(
+        painter,
+        Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
+        icon,
+        dim(theme::INK),
+        dim(theme::SURFACE_RAISED),
     );
     widgets::accessibility_identifier(&response, identifier);
     widgets::describe(
