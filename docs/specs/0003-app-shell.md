@@ -52,8 +52,12 @@
     command deck for wide windows belongs to the ACTIVE view (M4).
   - Both lists pad their content 40 pt at the bottom, then leave room for the floating tab
     bar: the device inset, 8 pt, and the 70 pt bar (152 pt compact, 138 pt regular).
-  - A plain launch starts offline with demo mode off, as `cmux.demoMode` defaults to false;
-    `--demo` starts the demo sample.
+  - Demo mode is off on a plain launch, as `cmux.demoMode` defaults to false. With no host
+    saved, the launch ends where Swift's does: `bootstrapOnce` sets the missing-host error,
+    then the list's first refresh fails on the offline dispatch, so Settings shows
+    `error: offline: Configure Mac host in Settings` and the Workspaces header says
+    `needs attention`. `--demo` starts demo mode on the demo dispatch. Both were settled
+    when the stores were wired in (`docs/specs/0005-wiring.md`).
   - The three Settings controls carry the iOS accessibility identifiers (`DemoModeToggle`,
     `ReconnectButton`, `LocalNotificationsEnabledToggle`) as AccessKit author ids.
   - Views never call the network. They push `UiAction` values; the caller drains them.

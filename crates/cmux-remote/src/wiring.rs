@@ -213,8 +213,8 @@ impl Wiring {
         );
         let bootstrap = controller.bootstrap();
         let (started, startup) = watch::channel(false);
-        // Linux: Swift's no-host bootstrap never suspends, so the list's first refresh always
-        // lands after it. Refreshes wait for the launch bootstrap to give the same order.
+        // Swift's no-host bootstrap never suspends, so the list's first refresh always lands
+        // after it. Refreshes wait for the launch bootstrap to keep that order here.
         drop(controller.spawn(async move {
             let _ = bootstrap.await;
             let _ = started.send(true);
