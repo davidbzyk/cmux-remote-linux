@@ -14,7 +14,8 @@ pub enum Command {
 /// Options for running the app.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
-    /// `--demo`: start in demo mode, with no relay.
+    /// `--demo`: start in demo mode, with no relay. `AppOptions::from_process` reads the
+    /// flag from the arguments again, with `--cmux-fake-relay` and `--cmux-real-relay`.
     pub demo: bool,
     /// `--cmux-skip-splash` or `CMUX_SKIP_SPLASH=1`: skip the boot splash.
     pub skip_splash: bool,
@@ -27,11 +28,14 @@ pub struct UnknownArgument(pub String);
 
 /// Usage text for `--help`.
 pub const USAGE: &str = "\
-usage: cmux-remote [--demo] [--cmux-skip-splash]
+usage: cmux-remote [--demo] [--cmux-skip-splash] [--cmux-fake-relay | --cmux-real-relay]
        cmux-remote --version | --help
 
   --demo              start in demo mode, with no Mac or relay
   --cmux-skip-splash  skip the boot splash (also CMUX_SKIP_SPLASH=1)
+  --cmux-fake-relay   run on the demo relay (also CMUX_FAKE_RELAY=1)
+  --cmux-real-relay   use the real relay even when the fake one is asked for
+                      (also CMUX_REAL_RELAY=1)
   -V, --version       print the version
   -h, --help          print this help
 ";
@@ -53,6 +57,8 @@ where
             "-h" | "--help" => return Ok(Command::Help),
             "--demo" => options.demo = true,
             "--cmux-skip-splash" => options.skip_splash = true,
+            // `AppOptions::from_process` reads these from the arguments itself.
+            "--cmux-fake-relay" | "--cmux-real-relay" => {}
             other => return Err(UnknownArgument(other.to_owned())),
         }
     }
@@ -95,6 +101,10 @@ mod tests {
             }))
         );
         assert_eq!(parse(["--demo", "--version"], None), Ok(Command::Version));
+        assert_eq!(
+            parse(["--cmux-fake-relay", "--cmux-real-relay"], None),
+            Ok(Command::Run(Options::default()))
+        );
         assert_eq!(parse(["-h"], None), Ok(Command::Help));
         assert_eq!(
             parse(["--nope"], None),
