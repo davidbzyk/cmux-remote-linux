@@ -105,6 +105,8 @@ scheduled for the milestone that first needs it.
 | M5 | Make `inbox::record_from_event` report why it fell back from the full-record decode. |
 | M6 | Store decoded bytes instead of base64 text in the upload and artifact types, add fallible constructors for requests the client builds, and port the iOS chunk and fetch continuity checks. |
 | later | Select and copy text in the terminal history view (`docs/specs/0008-terminal-history.md`). The selection controller follows the live grid's epochs, so the history needs its own controller, or the live one moved over while history shows. |
+| later | Selecting a chip while that surface's close is in flight leaves its history on screen after the close returns. `ActiveState::select_surface` is not gated on `surface_action_in_flight`, as on main. The close moves the view only when the closed surface was the one shown when the close began, so a history of a closed surface that was not shown stays up. Read from the code; not reproduced in a test. |
+| later | A close of the shown surface from the Mac is not a back-to-live trigger, so its history stays on screen until the user switches surfaces. Spec 0008 does not list it, so this is a gap in the spec. Read from the code; not reproduced in a test. |
 | later | The socket's inbound channel (`ws`, reader task to receive loop) is unbounded, as Swift's `AsyncStream` is. Each message is capped at 8 MiB, but a flood is not. Bound it, or apply backpressure on the reader, if a relay ever sends faster than the stores drain. |
 
 ## iOS app → Linux crates
