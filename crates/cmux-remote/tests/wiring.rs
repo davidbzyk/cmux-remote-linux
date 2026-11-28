@@ -441,8 +441,8 @@ fn a_failed_unpair_step_is_shown() {
     wired.wait_for_demo_workspaces();
     wired.open_settings();
     wired.click_scrolled("[ UNPAIR THIS DEVICE ]");
-    let line =
-        "unpair: revoking the pairing on the Mac failed: the relay is unavailable (HTTP 500)";
+    let line = "unpair: revoking the pairing on the Mac failed: the relay is unavailable \
+                (HTTP 500). The pairing on this computer is already gone.";
     wired.wait_until("the unpair error", |w| w.has_label(line));
     // The local pairing is gone and the UI reset anyway.
     assert!(wired.relay.credentials().keys().is_empty());
