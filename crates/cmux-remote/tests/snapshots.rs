@@ -23,10 +23,7 @@ const COMPACT: [f32; 2] = [430.0, 932.0];
 const REGULAR: [f32; 2] = [1100.0, 760.0];
 
 fn harness(size: [f32; 2], skip_splash: bool) -> Harness<'static, CmuxApp> {
-    let options = Options {
-        demo: false,
-        skip_splash,
-    };
+    let options = Options { skip_splash };
     let app = CmuxApp::new(support::demo(), &options);
     Harness::builder()
         .with_size(size)

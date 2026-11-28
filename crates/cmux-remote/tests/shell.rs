@@ -22,10 +22,7 @@ const NARROW: f32 = 400.0;
 const WIDE: f32 = 1200.0;
 
 fn skip_splash() -> Options {
-    Options {
-        demo: false,
-        skip_splash: true,
-    }
+    Options { skip_splash: true }
 }
 
 fn harness_with(app: CmuxApp, width: f32) -> Harness<'static, CmuxApp> {

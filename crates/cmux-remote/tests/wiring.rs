@@ -88,10 +88,7 @@ impl Wired {
             config_path: Some(config_path),
             resolve: Arc::new(move |config| AppOptions::resolve(config, |_| None, &args)),
         };
-        let options = Options {
-            demo: false,
-            skip_splash: true,
-        };
+        let options = Options { skip_splash: true };
         let harness = Harness::builder()
             .with_size([1200.0, 860.0])
             .with_max_steps(64)
