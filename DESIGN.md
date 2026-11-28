@@ -48,11 +48,11 @@ measurements) say where in their own tables. The `theme` module holds them all (
 |---|---|---:|---|
 | Danger border | `theme::DANGER_BORDER` | Accent red at 45% | `SettingsView.swift:177`, the UNPAIR THIS DEVICE border |
 | Error border | `theme::ERROR_BORDER` | Accent red at 50% | `WorkspaceListView.swift:64`, the action error banner |
-| Terminal cursor | `theme::TERMINAL_CURSOR` | Accent green at 85% | `TerminalView.swift:325`, the cursor block |
+| Terminal cursor | `theme::TERMINAL_CURSOR` | Accent green at 85% | `TerminalView.swift:334`, the cursor block |
 | Scanline | `theme::TERMINAL_SCANLINE` | `#000000` at 11.46% | `UI/CmuxShaders.metal:13-30` with the defaults at `UI/CmuxTheme.swift:202`: the mean darkness of the 18% sine band over the darkened half of each 5 pt cycle, 0.18 × 2/π |
-| Command placeholder | `theme::INK_PLACEHOLDER` | Primary text at 65% | `WorkspaceView.swift:384`, "type a command…" |
-| New-surface border | `theme::ACCENT_GREEN_BORDER` | Accent green at 75% | `WorkspaceView.swift:1044`, the `new` chip |
-| Battery badge | `theme::BATTERY_BADGE_FILL` | Raised surface at 72% | `WorkspaceView.swift:1092`, the header battery badge |
+| Command placeholder | `theme::INK_PLACEHOLDER` | Primary text at 65% | `WorkspaceView.swift:385`, "type a command…" |
+| New-surface border | `theme::ACCENT_GREEN_BORDER` | Accent green at 75% | `WorkspaceView.swift:1032`, the `new` chip |
+| Battery badge | `theme::BATTERY_BADGE_FILL` | Raised surface at 72% | `WorkspaceView.swift:1079`, the header battery badge |
 
 ### iOS system colors
 
@@ -94,7 +94,7 @@ Use the semantic names above.
 | `theme::SECTION_RADIUS` | 10 | `SettingsView.swift:197`, Settings sections |
 | `theme::PANEL_RADIUS` | 12 | `CmuxTheme.swift:115`, the `cmuxHairline` default |
 | `theme::STEP_RADIUS` | 4 | `SettingsView.swift:357`, the tutorial step numbers |
-| `theme::TOGGLE_RADIUS` | 5 | `WorkspaceView.swift:347`, the CMD and LIVE input mode toggle |
+| `theme::TOGGLE_RADIUS` | 5 | `WorkspaceView.swift:366`, the CMD and LIVE input mode toggle |
 | `theme::BADGE_RADIUS` | 3 | `ContentView.swift:148` and `WorkspaceListView.swift:305`, unread badges |
 | `theme::DISPLAY_TRACKING` | 0.4 pt | `CmuxTheme.swift:98`, letter spacing of display text |
 | `theme::HAIRLINE_WIDTH` | 1 pt | `CmuxTheme.swift:119`, every `strokeBorder` |

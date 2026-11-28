@@ -75,7 +75,8 @@ impl CommandComposer {
         }
     }
 
-    /// Turns a modifier on or off.
+    /// Turns a modifier on or off. Nothing calls this in either app at `87bf21f`, so the
+    /// one-shot modifier is ported but unreachable, as it is on iOS.
     pub fn toggle(&mut self, modifier: KeyModifier) {
         if !self.active_modifiers.remove(&modifier) {
             self.active_modifiers.insert(modifier);
@@ -474,11 +475,15 @@ mod tests {
     }
 
     #[test]
-    fn history_skips_repeats_and_keeps_the_newest_80() {
+    fn history_skips_a_repeat_of_the_last_entry_and_keeps_the_newest_80() {
         let mut composer = CommandComposer::default();
         composer.complete_submit("ls");
         composer.complete_submit("ls");
         assert_eq!(composer.history(), ["ls"]);
+        // Only the last entry is compared, so an older command comes back.
+        composer.complete_submit("pwd");
+        composer.complete_submit("ls");
+        assert_eq!(composer.history(), ["ls", "pwd", "ls"]);
         for i in 0..100 {
             composer.complete_submit(&format!("cmd {i}"));
         }

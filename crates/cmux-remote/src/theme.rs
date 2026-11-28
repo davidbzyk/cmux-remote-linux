@@ -67,19 +67,19 @@ pub const TERMINAL_SELECTION_OUTLINE: Color32 =
     Color32::from_rgba_unmultiplied_const(0xF1, 0xF2, 0xF8, 235);
 /// Selection handles and controls.
 pub const TERMINAL_SELECTION_CONTROL: Color32 = ACCENT_BLUE;
-/// The terminal cursor block: accent green at 85% (`TerminalView.swift:325`).
+/// The terminal cursor block: accent green at 85% (`TerminalView.swift:334`).
 pub const TERMINAL_CURSOR: Color32 = Color32::from_rgba_unmultiplied_const(0x9E, 0xCE, 0x6A, 217);
 /// The CRT scanline band over the terminal canvas: black at 11.46% (alpha 29), the mean
 /// darkness of `cmuxScanlines` over the darkened half of each 5 pt cycle, 0.18 × 2/π
 /// (`UI/CmuxShaders.metal:13-30`, with the defaults of `UI/CmuxTheme.swift:202`: line height
 /// 2.5, intensity 0.18, shift 0.4).
 pub const TERMINAL_SCANLINE: Color32 = Color32::from_black_alpha(29);
-/// The command field placeholder: ink at 65% (`WorkspaceView.swift:384`).
+/// The command field placeholder: ink at 65% (`WorkspaceView.swift:385`).
 pub const INK_PLACEHOLDER: Color32 = Color32::from_rgba_unmultiplied_const(0xC0, 0xCA, 0xF5, 166);
-/// The new-surface chip border: accent green at 75% (`WorkspaceView.swift:1044`).
+/// The new-surface chip border: accent green at 75% (`WorkspaceView.swift:1032`).
 pub const ACCENT_GREEN_BORDER: Color32 =
     Color32::from_rgba_unmultiplied_const(0x9E, 0xCE, 0x6A, 191);
-/// The battery badge: raised surface at 72% (`WorkspaceView.swift:1092`).
+/// The battery badge: raised surface at 72% (`WorkspaceView.swift:1079`).
 pub const BATTERY_BADGE_FILL: Color32 =
     Color32::from_rgba_unmultiplied_const(0x29, 0x2E, 0x42, 184);
 
@@ -152,7 +152,7 @@ pub const SECTION_RADIUS: u8 = 10;
 pub const PANEL_RADIUS: u8 = 12;
 /// Corner radius of the numbered tutorial steps.
 pub const STEP_RADIUS: u8 = 4;
-/// Corner radius of the CMD and LIVE input mode toggle (`WorkspaceView.swift:347`).
+/// Corner radius of the CMD and LIVE input mode toggle (`WorkspaceView.swift:366`).
 pub const TOGGLE_RADIUS: u8 = 5;
 /// Corner radius of unread badges.
 pub const BADGE_RADIUS: u8 = 3;

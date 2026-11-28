@@ -716,7 +716,8 @@ impl ActiveState {
         })
     }
 
-    /// `sendSymbol`: text, unless a modifier is armed.
+    /// `sendSymbol`: text, unless a modifier is armed (which nothing does yet; see
+    /// `CommandComposer::toggle`).
     pub fn send_symbol(&mut self, symbol: &str) -> Vec<UiAction> {
         if self.view.composer.active_modifiers.is_empty() {
             self.send_text(symbol)

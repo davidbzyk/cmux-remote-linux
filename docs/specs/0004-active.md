@@ -18,8 +18,9 @@
   - View logic maps 1:1 to Swift: chip rules (close only with more than one surface, busy
     opacity), the fallback surface after a close, the input feedback precedence
     (subscription error, then composer error, then input status), the live echo (48
-    characters, `␠ ⌫ ↵ ⇥ esc`), composer history (80 entries, no repeats), the one-shot
-    modifier, the battery icon and text, the inset arithmetic, and every label, identifier
+    characters, `␠ ⌫ ↵ ⇥ esc`), composer history (80 entries, skipping only a repeat of the last entry), the
+    one-shot modifier (ported, though nothing arms it on either side at `87bf21f`, so it is
+    unreachable in both apps), the battery icon and text, the inset arithmetic, and every label, identifier
     and accessibility text.
   - State is split as in Swift. `ActiveState` in the view model holds what the stores own
     (subscribed surface, `CellGrid`, revision, input status, subscription error, battery) and
@@ -42,7 +43,7 @@
     `100.x.y.z`).
 - **Changed on purpose** (each row is in `docs/porting-map.md`):
   - No software keyboard: the keyboard height is 0, and focus no longer moves the terminal
-    insets or hides the chip row.
+    insets. On iOS focus moves only the terminal's insets; the header and the chips stay.
   - Desktop input: LIVE mode passes the physical keyboard through (text, Enter, Backspace,
     Tab, Esc, arrows, Home, End, Page Up and Down, Delete, and Ctrl, Alt or Shift with a
     letter or one of those keys). Shift+Esc leaves the field. Ctrl+C, Ctrl+X and Ctrl+V send

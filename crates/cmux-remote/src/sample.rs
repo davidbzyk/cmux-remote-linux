@@ -4,7 +4,7 @@
 //! This stands in for `cmux_client`'s demo dispatch until the app is connected to it. The
 //! terminal side answers as `Demo/DemoRPCDispatch.swift` does: a subscribe pushes the surface's
 //! `screen.full` and then reads its text, sends succeed without echoing, and the battery reads
-//! 88% and charging. The screens duplicate `cmux_client::demo` until that crate is merged.
+//! 88% and charging.
 
 mod screens;
 

@@ -3,7 +3,8 @@
 //! Ported from `TerminalSelectionController`. The iOS controller writes the clipboard and
 //! plays haptics through injected seams. This one returns what happened instead: a
 //! [`CopyOutcome`] with the copied text, and a [`SelectionFeedback`] wherever iOS plays a
-//! haptic. Both seams are planned for the M4 view.
+//! haptic. The M4 view puts the text on egui's clipboard and drops the feedback, since a
+//! desktop has no haptics (`docs/porting-map.md`, the Copy row).
 
 use std::fmt;
 
