@@ -198,10 +198,10 @@ impl TerminalSurface {
             x: screen.cursor.x,
             y: screen.cursor.y,
         });
-        // The store keeps at most `MAX_ROWS` rows, so the grid takes every diff it builds.
+        // The store keeps at most `MAX_ROWS` rows, so the grid takes every diff it builds. A
+        // refused diff leaves the grid as it was; the next store change diffs against it again.
         if let Err(error) = self.grid.apply_diff(&ops) {
             log::warn!("the terminal grid refused the store's screen: {error}");
-            self.synced = None;
         }
     }
 }
