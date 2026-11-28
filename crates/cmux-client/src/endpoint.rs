@@ -51,7 +51,7 @@ mod tests {
     fn allows_only_tailscale_scoped_hosts() {
         // StoresTests.testEndpointPolicyAllowsOnlyTailscaleScopedHosts
         assert!(is_allowed_relay_host("mac.tailnet.ts.net"));
-        assert!(is_allowed_relay_host("100.115.102.6"));
+        assert!(is_allowed_relay_host("100.101.102.103"));
         assert!(!is_allowed_relay_host("example.com"));
         assert!(!is_allowed_relay_host("192.168.1.5"));
     }
