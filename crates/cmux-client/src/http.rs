@@ -72,8 +72,9 @@ impl fmt::Debug for HttpRequest {
     }
 }
 
-/// A response from the relay.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// A response from the relay. Its `Debug` output gives the body's length only, since the
+/// registration response carries the bearer token.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct HttpResponse {
     /// The status code.
     pub status: u16,
@@ -81,6 +82,16 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .finish()
+    }
 }
 
 impl HttpResponse {
@@ -306,6 +317,19 @@ fn content_length(headers: &[(String, String)]) -> Result<Option<usize>, HttpErr
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn response_debug_never_shows_the_body() {
+        let response = HttpResponse::new(200, r#"{"bearer":"tok-secret"}"#)
+            .with_header("Content-Type", "application/json");
+        let debug = format!("{response:?}");
+        assert!(!debug.contains("tok-secret"), "{debug}");
+        assert!(
+            debug.contains("200") && debug.contains("23 bytes"),
+            "{debug}"
+        );
+        assert!(debug.contains("application/json"), "{debug}");
+    }
 
     fn request(method: Method, path: &str, bearer: Option<&str>) -> HttpRequest {
         HttpRequest {

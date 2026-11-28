@@ -41,7 +41,8 @@ pub enum ConfigError {
     #[error("could not read the settings file: {0}")]
     Read(String),
     /// The file is not valid settings TOML. Defaults are used, and the next save moves the
-    /// file to `config.toml.bad` instead of overwriting it.
+    /// file to `config.toml.bad` (or `config.toml.bad.1`, `.bad.2`… when that name is taken)
+    /// instead of overwriting it.
     #[error("the settings file is not valid (defaults are in use): {0}")]
     Parse(String),
     /// Writing failed.
@@ -76,8 +77,9 @@ impl AppConfig {
     }
 
     /// Writes the settings, replacing the file in one step. An existing file that cannot be
-    /// loaded is first renamed to `config.toml.bad`, so a save never destroys settings the
-    /// user may want to fix by hand.
+    /// loaded is first renamed to the first free name of `config.toml.bad`,
+    /// `config.toml.bad.1`, `config.toml.bad.2`…, so a save never destroys settings the user
+    /// may want to fix by hand, including an earlier bad copy.
     ///
     /// # Errors
     ///
@@ -89,13 +91,31 @@ impl AppConfig {
             std::fs::create_dir_all(parent).map_err(failed)?;
         }
         if path.exists() && Self::load(path).is_err() {
-            std::fs::rename(path, path.with_extension("toml.bad")).map_err(failed)?;
-            log::warn!("settings: moved an unreadable config.toml aside to config.toml.bad");
+            let backup = free_backup_name(path)?;
+            std::fs::rename(path, &backup).map_err(failed)?;
+            let name = backup.file_name().unwrap_or_default().to_string_lossy();
+            log::warn!("settings: moved an unreadable settings file aside to {name}");
         }
         let temporary = path.with_extension("toml.tmp");
         std::fs::write(&temporary, text).map_err(failed)?;
         std::fs::rename(&temporary, path).map_err(failed)
     }
+}
+
+/// The most backups of unreadable settings files kept side by side.
+const MAX_BAD_COPIES: u32 = 1000;
+
+/// `config.toml.bad`, else the first of `config.toml.bad.1`, `.bad.2`… that does not exist.
+fn free_backup_name(path: &Path) -> Result<PathBuf, ConfigError> {
+    let taken = |candidate: &Path| candidate.symlink_metadata().is_ok();
+    let first = path.with_extension("toml.bad");
+    if !taken(&first) {
+        return Ok(first);
+    }
+    (1..MAX_BAD_COPIES)
+        .map(|n| path.with_extension(format!("toml.bad.{n}")))
+        .find(|candidate| !taken(candidate))
+        .ok_or_else(|| ConfigError::Save("too many unreadable settings files kept".into()))
 }
 
 /// What one bootstrap uses, resolved from the settings, the environment and the arguments.
@@ -249,6 +269,32 @@ mod tests {
 
         std::fs::write(&path, "host = \"my-mac\"").unwrap();
         assert_eq!(AppConfig::load(&path), Ok(saved("my-mac", 0)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_bad_file_gets_its_own_backup() {
+        let (dir, path) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let first = "port = \"not a number\"";
+        let second = "host = [";
+
+        std::fs::write(&path, first).unwrap();
+        AppConfig::default().save(&path).unwrap();
+        std::fs::write(&path, second).unwrap();
+        AppConfig::default().save(&path).unwrap();
+
+        let bad = path.with_extension("toml.bad");
+        assert_eq!(
+            std::fs::read_to_string(&bad).unwrap(),
+            first,
+            "the first copy stays"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("toml.bad.1")).unwrap(),
+            second
+        );
+        assert_eq!(AppConfig::load(&path), Ok(AppConfig::default()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
