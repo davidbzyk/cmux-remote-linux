@@ -7,7 +7,8 @@ use cmux_proto::CursorPos;
 use cmux_remote::active_state::TerminalSurface;
 use cmux_remote::theme::{self, Weight};
 use cmux_remote::views::terminal::{self, Insets, TerminalUi};
-use eframe::egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape, pos2};
+use cmux_term::SelectionPhase;
+use eframe::egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
@@ -18,6 +19,8 @@ struct Canvas {
     surface: TerminalSurface,
     terminal: TerminalUi,
     scroll_request: u64,
+    /// Whether any frame reported a click to type.
+    clicked: bool,
 }
 
 /// A surface showing the store's screen for `rows`, as the wiring copies it.
@@ -43,9 +46,17 @@ fn harness(surface: TerminalSurface) -> Harness<'static, Canvas> {
 }
 
 fn harness_stepping(surface: TerminalSurface, step_dt: f32) -> Harness<'static, Canvas> {
+    harness_sized(surface, SIZE, step_dt)
+}
+
+fn harness_sized(
+    surface: TerminalSurface,
+    size: [f32; 2],
+    step_dt: f32,
+) -> Harness<'static, Canvas> {
     let terminal = TerminalUi::new(&surface, false, 0);
     Harness::builder()
-        .with_size(SIZE)
+        .with_size(size)
         .with_step_dt(step_dt)
         .with_max_steps(12)
         // The glyphs under test are missing from the bundled fonts on purpose.
@@ -59,7 +70,7 @@ fn harness_stepping(surface: TerminalSurface, step_dt: f32) -> Harness<'static, 
                     bottom: 0.0,
                     safe_bottom: 0.0,
                 };
-                terminal::show(
+                canvas.clicked |= terminal::show(
                     ui,
                     area,
                     &canvas.surface,
@@ -73,6 +84,7 @@ fn harness_stepping(surface: TerminalSurface, step_dt: f32) -> Harness<'static, 
                 surface,
                 terminal,
                 scroll_request: 0,
+                clicked: false,
             },
         )
 }
@@ -242,14 +254,17 @@ fn scrolling_to_the_bottom_is_animated() {
     );
 }
 
-/// A long press at `from`, held a second, dragged to `to`, and released.
-fn long_press_drag(harness: &mut Harness<'_, Canvas>, from: Pos2, to: Pos2) {
-    let button = |pos, pressed| Event::PointerButton {
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
         pos,
         button: PointerButton::Primary,
         pressed,
         modifiers: Modifiers::NONE,
-    };
+    }
+}
+
+/// A long press at `from`, held a second, dragged to `to`, and released.
+fn long_press_drag(harness: &mut Harness<'_, Canvas>, from: Pos2, to: Pos2) {
     harness.event(Event::PointerMoved(from));
     harness.event(button(from, true));
     for _ in 0..4 {
@@ -280,12 +295,59 @@ fn hostile_frames_never_panic() {
             let canvas = canvas_rect(&harness);
             long_press_drag(
                 &mut harness,
-                canvas.min + eframe::egui::vec2(20.0, 12.0),
-                canvas.min + eframe::egui::vec2(300.0, 40.0),
+                canvas.min + vec2(20.0, 12.0),
+                canvas.min + vec2(300.0, 40.0),
             );
             let state = harness.state();
             let _ = state.surface.grid.selection_snapshot();
             let _ = terminal::accessibility_value(&state.surface.grid, state.terminal.controller());
         }
     }
+}
+
+/// A safety guard: a long press held still is also an egui click, since it ends under egui's
+/// 0.8 s and 6-point limits. The press is marked swallowed when the long press is recognized,
+/// so its release does not dismiss the selection it just made. On a canvas shorter than a
+/// handle's 44-point hit frame no handle is ever under the pointer, so nothing else stops
+/// that release from cancelling the selection.
+#[test]
+fn a_long_press_held_still_keeps_its_selection_on_a_short_canvas() {
+    let mut harness = harness_sized(
+        surface(20, &["hello world"], CursorPos::new(-1, -1)),
+        [430.0, 40.0],
+        0.25,
+    );
+    harness.run();
+    let row_height = harness
+        .ctx
+        .fonts_mut(|f| f.row_height(&theme::mono_font(8.0, Weight::Regular)));
+    let cell = cell_width(&harness);
+    #[allow(clippy::cast_possible_truncation)]
+    let at = canvas_rect(&harness).min
+        + vec2(
+            cmux_term::LEFT_INSET as f32 + 2.5 * cell,
+            cmux_term::TOP_INSET as f32 + 0.5 * row_height,
+        );
+
+    // Pressed, then held for two more quarter-second frames: the long press is recognized at
+    // 0.5 s, and the release in the next frame ends the press at 0.75 s.
+    harness.event(Event::PointerMoved(at));
+    harness.event(button(at, true));
+    for _ in 0..3 {
+        harness.step();
+    }
+    assert_eq!(
+        harness.state().terminal.controller().phase(),
+        SelectionPhase::Selecting
+    );
+    harness.event(button(at, false));
+    harness.run();
+
+    let state = harness.state();
+    assert_eq!(
+        state.terminal.controller().phase(),
+        SelectionPhase::Selected
+    );
+    assert!(state.terminal.controller().shows_action_controls());
+    assert!(!state.clicked, "a long press is no click to type");
 }

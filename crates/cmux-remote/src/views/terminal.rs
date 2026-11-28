@@ -5,7 +5,9 @@
 //! the selection frames, the text, underlines, the cursor, and the selection handles, under
 //! CRT scanlines. It scrolls both ways, zooms with Ctrl+wheel or a touchpad pinch, and selects
 //! text with a long press, as on iOS. The selection logic is `cmux_term`'s; this module feeds
-//! it pointer positions in canvas coordinates.
+//! it pointer positions in canvas coordinates. A plain click on the canvas is reported to the
+//! caller, which starts typing into the terminal (a desktop addition,
+//! `docs/specs/0007-click-to-type.md`).
 
 use std::borrow::Cow;
 
@@ -216,6 +218,9 @@ fn measure(ui: &Ui, font_size: f64) -> FontMetrics {
 
 /// Draws the terminal into `area`, the whole ACTIVE screen, with its viewport between the
 /// insets. When `interactive` is false (a screen fading out) it only paints.
+///
+/// Returns whether the canvas was clicked to type: a click with no selection shown that did
+/// not start a selection or a handle drag. A click that dismisses a selection does not count.
 pub fn show(
     ui: &mut Ui,
     area: Rect,
@@ -224,7 +229,7 @@ pub fn show(
     scroll_request: u64,
     state: &mut TerminalUi,
     interactive: bool,
-) {
+) -> bool {
     state.bridge_epochs(surface);
     if scroll_request != state.observed_scroll_request {
         state.observed_scroll_request = scroll_request;
@@ -279,6 +284,7 @@ pub fn show(
     );
     viewport_ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
     let allows_scrolling = state.controller.allows_scrolling() && state.drag.is_none();
+    let mut clicked = false;
     egui::ScrollArea::both()
         .id_salt("terminal-scroll")
         .auto_shrink([false, false])
@@ -321,7 +327,7 @@ pub fn show(
             widgets::describe(&response, Role::Image, "Terminal viewport background", true);
             widgets::accessibility_value(&response, || "opaque-black".to_owned());
             if interactive {
-                handle_pointer(ui, &response, canvas, clip, surface, &metrics, state);
+                clicked = handle_pointer(ui, &response, canvas, clip, surface, &metrics, state);
             }
         });
 
@@ -344,6 +350,7 @@ pub fn show(
     if state.controller.shows_action_controls() {
         selection_controls(ui, area, bottom + insets.safe_bottom.max(0.0), state);
     }
+    clicked
 }
 
 /// The viewport's accessibility value: the selection summary, or the first six rows with text.
@@ -650,7 +657,8 @@ fn visual_center(state: &TerminalUi, metrics: &FontMetrics, boundary: Boundary) 
     })
 }
 
-/// The long press, handle drag, and cancel tap recognizers.
+/// The long press, handle drag, and cancel tap recognizers. Returns whether the canvas was
+/// clicked to type (see [`show`]).
 fn handle_pointer(
     ui: &Ui,
     response: &egui::Response,
@@ -659,7 +667,7 @@ fn handle_pointer(
     surface: &TerminalSurface,
     metrics: &FontMetrics,
     state: &mut TerminalUi,
-) {
+) -> bool {
     let geometry = metrics.geometry();
     let visible = {
         let v = clip.intersect(canvas);
@@ -679,7 +687,7 @@ fn handle_pointer(
             i.time,
         )
     });
-    let Some(pos) = pos else { return };
+    let Some(pos) = pos else { return false };
     let point = canvas_point(canvas, pos);
 
     if pressed && response.hovered() {
@@ -761,17 +769,23 @@ fn handle_pointer(
         }
     }
 
-    // The cancel tap, and `TerminalCanvas.onTapGesture`: a tap off the handles dismisses a
-    // finished selection.
+    // The cancel tap, and `TerminalCanvas.onTapGesture` (`TerminalView.swift:97-101`): a tap
+    // off the handles dismisses a finished selection and does nothing else. With no selection
+    // shown, iOS does nothing; here the click is the desktop click to type.
     if response.clicked() && !std::mem::take(&mut state.swallow_click) {
-        if state.controller.phase() == SelectionPhase::Selected
-            && boundary_at(state, metrics, point, visible).is_none()
-        {
-            state.controller.cancel_selection();
+        match state.controller.phase() {
+            SelectionPhase::Selected => {
+                if boundary_at(state, metrics, point, visible).is_none() {
+                    state.controller.cancel_selection();
+                }
+            }
+            SelectionPhase::Idle => return true,
+            SelectionPhase::Selecting => {}
         }
     } else if released {
         state.swallow_click = false;
     }
+    false
 }
 
 /// `TerminalSelectionActionControls`, 12 pt above the bottom inset and the safe area

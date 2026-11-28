@@ -125,7 +125,7 @@ pub fn show(
     let terminal_state = state
         .terminal
         .get_or_insert_with(|| TerminalUi::new(&vm.active.surface, is_pad, scroll_request));
-    terminal::show(
+    let terminal_clicked = terminal::show(
         ui,
         screen,
         &vm.active.surface,
@@ -134,6 +134,9 @@ pub fn show(
         terminal_state,
         interactive,
     );
+    if terminal_clicked {
+        accessory::terminal_clicked(&mut state.accessory);
+    }
 
     surround_markers(ui, screen);
 
@@ -759,4 +762,57 @@ fn new_surface_chip(ui: &mut Ui, busy: bool) -> bool {
     widgets::accessibility_identifier(&response, "NewSurfaceButton");
     widgets::describe(&response, Role::Button, "New surface", !busy);
     response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::composer::TerminalInputMode;
+
+    /// One frame of ACTIVE in an iPhone-sized window.
+    fn frame(ctx: &egui::Context, vm: &mut ViewModel, state: &mut ActiveUi) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(430.0, 932.0))),
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let mut actions = Vec::new();
+            let _ = show(ui, vm, state, true, &mut actions);
+        });
+        // No renderer takes the font atlas here.
+        output.textures_delta.clear();
+    }
+
+    /// One frame of ACTIVE after a click on the terminal canvas.
+    fn frame_after_terminal_click(ctx: &egui::Context, vm: &mut ViewModel, state: &mut ActiveUi) {
+        accessory::terminal_clicked(&mut state.accessory);
+        frame(ctx, vm, state);
+    }
+
+    /// A safety guard: while the close dialog is open, a click on the terminal is dropped, and
+    /// not applied once the dialog closes. In the app the dialog's modal backdrop takes such a
+    /// click first (`tests/active.rs`), so only a unit test reaches this gate.
+    #[test]
+    fn a_terminal_click_is_dropped_while_the_close_dialog_is_open() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut vm = ViewModel::default();
+        let mut state = ActiveUi {
+            pending_close: Some(PendingClose {
+                surface_id: "SF".to_owned(),
+                title: "codex".to_owned(),
+            }),
+            ..ActiveUi::default()
+        };
+        frame_after_terminal_click(&ctx, &mut vm, &mut state);
+        assert_eq!(vm.active.view.input_mode, TerminalInputMode::Command);
+
+        state.pending_close = None;
+        frame(&ctx, &mut vm, &mut state);
+        assert_eq!(vm.active.view.input_mode, TerminalInputMode::Command);
+
+        // With no dialog, the same click switches to LIVE.
+        frame_after_terminal_click(&ctx, &mut vm, &mut state);
+        assert_eq!(vm.active.view.input_mode, TerminalInputMode::Live);
+    }
 }
