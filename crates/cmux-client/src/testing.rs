@@ -1,14 +1,17 @@
 //! An in-memory relay for testing code built on this crate, such as the egui app.
 //!
-//! Only the `test-support` feature compiles this module, and only dev-dependencies turn that
-//! feature on, so release builds never contain it. [`FakeRelay`] stands in for the relay at
-//! the crate's two transport seams: the [`HttpClient`] that pairs and the
-//! [`WsConnectionFactory`] that opens the socket. Nothing touches the network. RPCs are
-//! answered by [`DemoRpcDispatch`], so a paired app shows the demo workspaces. A test can
-//! make a method fail, hold a method or the registration until it releases it, or have the
-//! relay refuse registration with `403`.
+//! Only this crate's own tests (`cfg(test)`) and the `test-support` feature compile this
+//! module, and only dev-dependencies turn that feature on, so release builds never contain it.
+//! [`FakeRelay`] stands in for the relay at the crate's two transport seams: the
+//! [`HttpClient`] that pairs and the [`WsConnectionFactory`] that opens the socket. Nothing
+//! touches the network. RPCs are answered by [`DemoRpcDispatch`], so a paired app shows the
+//! demo workspaces. An unknown method, or a call missing a param the relay or cmux needs, is
+//! answered with an error, as the relay does (`invalid_params`), so a test sees a wrong call
+//! instead of a quiet success. A test can make a method fail, hold a method, one call, or the
+//! registration until it releases it, have the relay refuse registration with `403`, or
+//! refuse the revoke.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -83,6 +86,7 @@ struct Relay {
     registration_hold: Mutex<Option<Hold>>,
     failures: Mutex<HashMap<String, (String, String)>>,
     holds: Mutex<HashMap<String, Hold>>,
+    next_holds: Mutex<HashMap<String, VecDeque<Hold>>>,
     methods: Mutex<Vec<String>>,
     requests: Mutex<Vec<String>>,
 }
@@ -147,6 +151,17 @@ impl FakeRelay {
     pub fn hold(&self, method: &str) -> Hold {
         let hold = Hold::default();
         lock(&self.inner.holds).insert(method.to_owned(), hold.clone());
+        hold
+    }
+
+    /// Holds only the next call of `method` that no earlier `hold_next` has claimed. Two
+    /// calls hold the next two calls, one each.
+    pub fn hold_next(&self, method: &str) -> Hold {
+        let hold = Hold::default();
+        lock(&self.inner.next_holds)
+            .entry(method.to_owned())
+            .or_default()
+            .push_back(hold.clone());
         hold
     }
 
@@ -300,20 +315,82 @@ fn request(text: &str) -> Option<(String, String, Value)> {
 impl Relay {
     async fn answer(&self, id: &str, method: &str, params: Value) -> String {
         lock(&self.methods).push(method.to_owned());
+        let next = lock(&self.next_holds)
+            .get_mut(method)
+            .and_then(VecDeque::pop_front);
+        if let Some(hold) = next {
+            hold.wait().await;
+        }
         let hold = lock(&self.holds).get(method).cloned();
         if let Some(hold) = hold {
             hold.wait().await;
         }
         let failure = lock(&self.failures).get(method).cloned();
         if let Some((code, message)) = failure {
-            return json!({"id": id, "ok": false, "error": {"code": code, "message": message}})
-                .to_string();
+            return error_reply(id, &code, &message);
         }
-        let result = match self.dispatch.call(method, params).await {
-            Ok(response) => response.result.unwrap_or_else(|| json!({})),
-            Err(_) => json!({}),
-        };
-        json!({"id": id, "ok": true, "result": result}).to_string()
+        if let Err((code, message)) = check_call(method, &params) {
+            return error_reply(id, code, &message);
+        }
+        match self.dispatch.call(method, params).await {
+            Ok(mut response) => {
+                response.id = id.to_owned();
+                serde_json::to_string(&response).unwrap_or_else(|error| {
+                    error_reply(id, "internal", &format!("encoding the reply: {error}"))
+                })
+            }
+            Err(crate::rpc::RpcCallError::Rpc { code, message }) => {
+                error_reply(id, &code, &message)
+            }
+            Err(error) => error_reply(id, "internal", &error.to_string()),
+        }
+    }
+}
+
+fn error_reply(id: &str, code: &str, message: &str) -> String {
+    json!({"id": id, "ok": false, "error": {"code": code, "message": message}}).to_string()
+}
+
+/// The params each method needs before the relay or cmux can act on it: the ids it acts on
+/// and the text it sets. `None` for a method the relay does not know.
+fn required_params(method: &str) -> Option<&'static [&'static str]> {
+    Some(match method {
+        "host.capabilities" | "host.battery" | "workspace.list" => &[],
+        "workspace.create" => &["title"],
+        "workspace.rename" => &["workspace_id", "title"],
+        "workspace.select" | "workspace.close" | "surface.list" | "surface.create" => {
+            &["workspace_id"]
+        }
+        "surface.subscribe" | "surface.unsubscribe" | "surface.read_text" | "surface.focus" => {
+            &["surface_id"]
+        }
+        "surface.close" => &["workspace_id", "surface_id"],
+        "surface.send_text" => &["surface_id", "text"],
+        "surface.send_key" => &["surface_id", "key"],
+        "notification.create" => &["title"],
+        // The remote-file methods arrive with M6; their payloads are checked by `cmux-proto`.
+        _ if method.starts_with("file.upload.") || method.starts_with("terminal.artifact.") => &[],
+        _ => return None,
+    })
+}
+
+/// An error code and message when `method` is unknown or `params` misses a required key.
+fn check_call(method: &str, params: &Value) -> Result<(), (&'static str, String)> {
+    let Some(required) = required_params(method) else {
+        return Err(("method_not_found", format!("unknown method {method}")));
+    };
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|key| params.get(key).is_none_or(Value::is_null))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err((
+            "invalid_params",
+            format!("{method} needs {}", missing.join(", ")),
+        ))
     }
 }
 
@@ -409,6 +486,72 @@ mod tests {
         assert!(!close.is_finished());
         hold.release();
         within("close", close).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_next_call_hold_holds_one_call_each() {
+        let relay = FakeRelay::new();
+        let app = controller(&relay);
+        within("bootstrap", app.bootstrap()).await.unwrap();
+        eventually("connected", || {
+            app.connection() == ConnectionState::Connected
+        })
+        .await;
+        let workspace = app.stores().workspace;
+        let first = relay.hold_next("workspace.list");
+        let second = relay.hold_next("workspace.list");
+        let one = tokio::spawn({
+            let workspace = workspace.clone();
+            async move { workspace.refresh().await }
+        });
+        eventually("the first held call", || first.started()).await;
+        let two = tokio::spawn({
+            let workspace = workspace.clone();
+            async move { workspace.refresh().await }
+        });
+        eventually("the second held call", || second.started()).await;
+        first.release();
+        within("the first refresh", one).await.unwrap();
+        assert!(!two.is_finished());
+        second.release();
+        within("the second refresh", two).await.unwrap();
+        // Later calls are not held.
+        within("a third refresh", workspace.refresh()).await;
+    }
+
+    #[tokio::test]
+    async fn unknown_methods_and_missing_params_are_errors() {
+        let relay = FakeRelay::new();
+        let answer = |method: &'static str, params: Value| {
+            let relay = relay.clone();
+            async move {
+                let text = relay.inner.answer("7", method, params).await;
+                serde_json::from_str::<Value>(&text).unwrap()
+            }
+        };
+
+        let unknown = answer("workspace.nope", json!({})).await;
+        assert_eq!(unknown["ok"], json!(false));
+        assert_eq!(unknown["id"], json!("7"));
+        assert_eq!(unknown["error"]["code"], json!("method_not_found"));
+
+        let missing = answer("workspace.rename", json!({"title": "x"})).await;
+        assert_eq!(missing["ok"], json!(false));
+        assert_eq!(missing["error"]["code"], json!("invalid_params"));
+        assert!(
+            missing["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("workspace_id"),
+            "{missing}"
+        );
+
+        let fine = answer(
+            "workspace.rename",
+            json!({"workspace_id": "WS-DEMO-1", "title": "x"}),
+        )
+        .await;
+        assert_eq!(fine["ok"], json!(true));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
