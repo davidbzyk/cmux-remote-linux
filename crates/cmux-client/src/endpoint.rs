@@ -3,6 +3,13 @@
 //! Ported from `ios/CmuxRemote/Network/EndpointPolicy.swift`. The check is on the address
 //! string only: it keeps the client off the public internet by mistake, but it cannot prove
 //! the route runs through Tailscale.
+//!
+//! Addresses are parsed strictly: four decimal octets, no sign and no leading zeros (except a
+//! lone `0`). Swift's `Int(_:)` accepts both, but the system resolver reads a leading zero as
+//! octal, so `100.064.0.1` would dial `100.52.0.1`, a public address. This is a Swift bug
+//! fixed in the port.
+
+use std::net::Ipv4Addr;
 
 /// Whether `host` is a relay address the client may connect to: `localhost`, `127.0.0.1`,
 /// a `*.ts.net` name, or an IPv4 address in Tailscale's `100.64.0.0/10` range.
@@ -17,30 +24,13 @@ pub fn is_allowed_relay_host(host: &str) -> bool {
     if trimmed.ends_with(".ts.net") {
         return true;
     }
-    match ipv4_octets(&trimmed) {
-        Some([first, second, _, _]) => first == 100 && (64..=127).contains(&second),
-        None => false,
-    }
-}
-
-/// Parses four dot-separated decimal octets, as Swift's `IPv4` helper does.
-///
-/// Swift's `Int(_:)` accepts a leading `+` or `-` and leading zeros; `str::parse` does too,
-/// and the 0–255 range check rejects negatives.
-fn ipv4_octets(value: &str) -> Option<[i64; 4]> {
-    let parts: Vec<&str> = value.split('.').collect();
-    if parts.len() != 4 {
-        return None;
-    }
-    let mut octets = [0_i64; 4];
-    for (slot, part) in octets.iter_mut().zip(parts) {
-        let octet: i64 = part.parse().ok()?;
-        if !(0..=255).contains(&octet) {
-            return None;
+    match trimmed.parse::<Ipv4Addr>() {
+        Ok(address) => {
+            let [first, second, _, _] = address.octets();
+            first == 100 && (64..=127).contains(&second)
         }
-        *slot = octet;
+        Err(_) => false,
     }
-    Some(octets)
 }
 
 #[cfg(test)]
@@ -82,5 +72,24 @@ mod tests {
         ] {
             assert!(!is_allowed_relay_host(host), "{host}");
         }
+    }
+
+    #[test]
+    fn rejects_leading_zeros_and_signs_that_resolvers_read_as_another_address() {
+        // Swift bug fixed: `Int("064")` is 64, but glibc's resolver reads `064` as octal, so
+        // `100.064.0.1` dials 100.52.0.1, a public address, with the bearer in cleartext.
+        for host in [
+            "100.064.0.1",
+            "0100.64.0.1",
+            "100.64.0.01",
+            "100.64.00.1",
+            "+100.64.0.1",
+            "100.+64.0.1",
+            "100.-0.0.1",
+        ] {
+            assert!(!is_allowed_relay_host(host), "{host}");
+        }
+        assert!(is_allowed_relay_host("100.64.0.0"));
+        assert!(is_allowed_relay_host("100.100.0.10"));
     }
 }
