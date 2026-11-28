@@ -33,7 +33,7 @@ pub const MAX_ROW_SCALARS: usize = 4 * MAX_COLUMNS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FullFrameError {
     /// `rowsCount` is negative or larger than `MAX_ROWS`. Swift traps on a negative count and
-    /// allocates any positive one.
+    /// allocates for any count above `MAX_ROWS`.
     #[error("rowsCount {0} is outside 0..=MAX_ROWS")]
     RowCount(i64),
     /// The frame sends more than `MAX_ROWS` rows.
@@ -54,8 +54,8 @@ pub struct CellGrid {
     raw_rows: Vec<String>,
     render_rows: Vec<RenderRow>,
     cols: usize,
-    /// How many rows render to each non-zero column count. The largest key is the widest row,
-    /// which Swift recomputes with a scan of every row.
+    /// How many rows render to each non-zero column count. The largest key is the widest row.
+    /// Swift rescans every row, but only when the widest row shrinks.
     row_widths: BTreeMap<usize, usize>,
     /// The cursor exactly as the relay sent it. It may lie outside the grid (`-1, -1` hides
     /// it); see [`crate::TerminalLayoutPolicy::is_cursor_renderable`].
@@ -122,8 +122,10 @@ impl CellGrid {
     /// The widest render row's column count.
     ///
     /// It is not capped: width-2 glyphs can make a row up to `2 * MAX_ROW_SCALARS` columns
-    /// wide, past [`MAX_COLUMNS`]. That is enough, because the canvas width comes from
-    /// [`crate::TerminalLayoutPolicy::content_columns`], which caps at [`MAX_COLUMNS`].
+    /// wide, past [`MAX_COLUMNS`]. The canvas width comes from
+    /// [`crate::TerminalLayoutPolicy::content_columns`], which clips at [`MAX_COLUMNS`] where
+    /// Swift does not. Columns past the clip are not drawn, but selection and copy still cover
+    /// the whole row.
     pub fn max_rendered_columns(&self) -> usize {
         self.row_widths
             .last_key_value()

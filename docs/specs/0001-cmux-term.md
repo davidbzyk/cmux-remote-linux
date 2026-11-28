@@ -12,7 +12,8 @@ At upstream commit `87bf21f`, `ios/CmuxRemote/Terminal/`:
 
 - `ANSIParser.swift`: SGR parsing and the private `ESC[?2026;col;width;count z` width marker
 - `CellGrid.swift`: `CellGrid`, `TerminalRenderRow`, `TerminalRenderRun`
-- `TerminalCellWidth.swift`, `TerminalColumnSpan.swift`
+- `TerminalCellWidth.swift`, `TerminalColumnSpan.swift`, `TerminalFontMetrics.swift` (cell and
+  line arithmetic)
 - `TerminalGridLayout`, `TerminalGridPosition`, `TerminalGridEpoch`,
   `TerminalGridEpochChangeReason`, `TerminalGridGeometry`
 - `TerminalSelection`, `TerminalSelectionSnapshot`, `TerminalSelectionRow`, `TerminalTextRange`
@@ -39,8 +40,9 @@ At upstream commit `87bf21f`, `ios/CmuxRemote/Terminal/`:
   is in the Swift wide table (Hangul, CJK, fullwidth forms, U+2600-U+27BF, U+1F300-U+1FAFF,
   planes 2-3); otherwise 1. Control characters count as 1, as on iOS.
 - **Render rows** pin each run to terminal columns. An authoritative width marker overrides
-  the viewer's width when it starts at the projected column, fits within `cols`, and can be
-  reconciled by shrinking wide or growing narrow cells; otherwise the viewer widths stand.
+  the viewer's width when it starts at the projected column, fits within `cols`, its scalar
+  count fits in the row, and it can be reconciled by shrinking wide or growing narrow cells;
+  otherwise the viewer widths stand.
   Zero-width scalars join the previous run (same attributes) and the previous selection span.
   A width-1 cell joins the previous run when the attributes match, the previous run started
   with a width-1 cell, and the cell does not itself start a producer span. A run whose first
@@ -89,11 +91,13 @@ is listed with its reason in `docs/porting-map.md` under "Divergences in `cmux-t
   widest row in O(log n), and a batch of many clears blanks only rows written since the last
   clear.
 - **Platform.** No clipboard or haptics seams (a copy returns a `CopyOutcome`), a process-wide
-  counter for the epoch id, `Debug` output that leaves terminal text out, and general
-  categories from `unicode-properties` instead of ICU.
-- **Swift bugs fixed.** A zero-width scalar before a row's first glyph stays in the copy, a row
-  ending in a carriage return still counts as its own line, and a drag far below the text
-  selects the last row.
+  counter for the epoch id, `Debug` output that leaves terminal text out, general categories
+  from `unicode-properties` and grapheme clusters from `unicode-segmentation` instead of
+  Swift's Unicode data (how far they differ is not verified).
+- **Swift bugs fixed.** A zero-width scalar before a row's first glyph stays in the copy. The
+  port already matched two more fixes, now pinned by tests: a row ending in a carriage return
+  still counts as its own line, and a target row more than 2^53 rows away picks the nearest
+  row exactly.
 
 ## Tests
 
@@ -104,7 +108,8 @@ sessions, the epoch gate, the controller flows, overlay frames, cursor bounds, a
 half of the truecolor canvas test). New: cap and boundary tests, a test for each fixed Swift
 bug, producer-span edge cases, and proptest robustness tests (arbitrary rows, full frames, and
 diff batches never panic, stay within the caps, leave a rejected grid untouched, and hash
-exactly like `cmux_proto::diff::apply`; a row without escapes copies verbatim; accepted
+exactly like `cmux_proto::diff::apply`; a row without escapes copies verbatim unless all its
+scalars are zero-width, when it selects nothing; accepted
 producer spans set the columns), and a test that `Debug` output carries no row text.
 
 ## Out of scope

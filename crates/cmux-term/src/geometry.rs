@@ -263,9 +263,10 @@ fn clamped_index(value: f64, stride: f64) -> Option<i64> {
 
 /// The closest row with selectable text; ties go to the upper row.
 ///
-/// Swift measures the distance in `Double` (`TerminalGridGeometry.swift:93-94`). Past 2^53
-/// rows away, nearby rows round to the same distance and the tie picks the first row, so a
-/// drag far below the text selected up to row 0. The port measures the distance exactly.
+/// Swift measures the distance in `Double` (`TerminalGridGeometry.swift:93-94`). For a target
+/// more than 2^53 rows away, about 1e17 points from the text, nearby rows round to the same
+/// distance and the tie selected the first selectable row. Touch input cannot reach such a
+/// target. The port measures the distance exactly.
 fn nearest_selectable_row(target: i64, snapshot: &SelectionSnapshot) -> Option<i64> {
     (0i64..)
         .zip(snapshot.rows())
@@ -295,6 +296,8 @@ impl OverlayGeometry {
         let range = selection.range();
         let mut frames = Vec::new();
         for row_index in range.start().row..=range.end().row {
+            // Swift indexes `rows[rowIndex]` and traps on a missing row
+            // (`TerminalSelectionOverlayGeometry.swift:14`); the port skips it.
             let Some(row) = selection.snapshot().row(row_index) else {
                 continue;
             };

@@ -180,11 +180,12 @@ fn nearest_selectable_row_prefers_the_upper_row_on_a_tie() {
     );
 }
 
-// Swift bug fixed in the port: `TerminalGridGeometry.swift:93-94` measures row distance in
-// `Double`. A drag far below the text clamps to row `Int.max`, where rows 0 and 1 round to
-// the same distance, and the tie picks row 0. The port picks the last row.
+// Swift bug the port already avoided: `TerminalGridGeometry.swift:93-94` measures row
+// distance in `Double`. A point about 1e30 points below the text clamps the target to row
+// `Int.max`, more than 2^53 rows away, where rows 0 and 1 round to the same distance and the
+// tie picks row 0. Touch input cannot reach such a target. The port picks the nearest row.
 #[test]
-fn a_drag_far_below_the_text_clamps_to_the_last_row() {
+fn a_target_past_2_pow_53_rows_picks_the_nearest_row_exactly() {
     let snapshot = snapshot(&["A", "B"]);
     let geometry = GridGeometry::new(8.0, 16.0);
     assert_eq!(

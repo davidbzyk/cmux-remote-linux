@@ -97,7 +97,8 @@ pub enum AnsiColor {
 }
 
 impl AnsiColor {
-    /// Resolves the color to a theme token or an exact RGB value.
+    /// Resolves the color to a theme token or an exact RGB value. `Default` resolves to the
+    /// terminal text color; callers skip painting a `Default` background, as iOS does.
     pub fn resolve(self) -> PaletteColor {
         match self {
             Self::Default => PaletteColor::Theme(ThemeColor::TerminalText),

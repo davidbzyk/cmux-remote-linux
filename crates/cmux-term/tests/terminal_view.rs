@@ -580,7 +580,7 @@ fn selected_character_count_counts_grapheme_clusters_like_swift() {
     assert_eq!(controller.selected_character_count(), 2);
 }
 
-// Swift bug fixed in the port: `TerminalSelectionController.swift:44` splits on the
+// Swift bug the port already avoided: `TerminalSelectionController.swift:44` splits on the
 // `Character` "\n". A row ending in a carriage return joins the line feed into one "\r\n"
 // character, so Swift counts one line for two rows.
 #[test]

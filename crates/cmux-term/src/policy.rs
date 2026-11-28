@@ -67,8 +67,9 @@ impl TerminalLayoutPolicy {
     /// The columns the canvas spans: enough for the viewport, the grid, the cursor, and the
     /// widest row.
     ///
-    /// Safety guards: the result caps at [`MAX_COLUMNS`], and `cursor_x + 1` saturates where
-    /// Swift traps on overflow.
+    /// Safety guards: the result caps at [`MAX_COLUMNS`], where Swift's `contentColumns` is
+    /// uncapped, so columns past the cap are not drawn; selection and copy still cover the
+    /// whole row. `cursor_x + 1` saturates where Swift traps on overflow.
     pub fn content_columns(
         viewport_columns: usize,
         grid_columns: usize,

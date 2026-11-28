@@ -87,7 +87,7 @@ scheduled for the milestone that first needs it.
 
 | Milestone | Follow-up |
 |---|---|
-| M1 | Cap columns and cursor values before the grid allocates from them. Done: see "Divergences in `cmux-term`", items 1, 3, and 5. |
+| M1 | Cap columns and cursor values before the grid allocates from them. Done: see "Divergences in `cmux-term`", items 1, 3, 5, and 6. |
 | M2 | One entry point for inbound messages that tells unknown frame types apart from malformed `screen.*` frames (which must trigger `surface.read_text`), and keeps the `surface_id`. |
 | M2 | Decode the response `id` even when the error object is malformed, so the request is not left to time out. |
 | M2 | Tie each request type to its method and result type, and export the decode helpers for `cmux-client` payloads. |
@@ -130,27 +130,39 @@ four reasons: a **safety guard** against hostile or broken input, a **platform**
 |---|---|---|
 | 1 | **Sizes are capped before anything allocates.** `CellGrid::new` caps columns at `MAX_COLUMNS` (2,048) and rows at `cmux_proto::diff::MAX_ROWS` (10,000). Swift traps on a negative row count and stores a negative column count as is; the port makes both 0. A column count of 0 and a negative one reject every width marker alike, so rendering is the same. | safety guard |
 | 2 | **A row parses at most `MAX_ROW_SCALARS` (8,192) scalars.** Every scalar outside an escape sequence counts, control characters included. The rest are dropped from the render row and kept in the raw row, so the checksum still matches the relay. | safety guard |
-| 3 | **A full frame above the row cap is rejected.** `CellGrid::apply_full` and `CellGrid::from_screen` return `FullFrameError` when `rowsCount` is negative or above `MAX_ROWS`, or more than `MAX_ROWS` rows arrive, and leave the grid as it was. Swift traps on a negative count and allocates any other. | safety guard |
+| 3 | **A full frame above the row cap is rejected.** `CellGrid::apply_full` returns `FullFrameError` for a negative or over-`MAX_ROWS` `rowsCount` or more than `MAX_ROWS` rows; `CellGrid::from_screen` returns it for more than `MAX_ROWS` rows. Either way the grid is left as it was. Swift traps on a negative count and allocates for any other. | safety guard |
 | 4 | **A diff batch is checked before it touches the grid.** `SurfaceStore` applies ops one at a time: it skips a negative row and grows the grid for any large one. `CellGrid::apply_diff` uses the rules of `cmux_proto::diff::apply`: a negative row, or a row at or past `MAX_ROWS` that would grow the grid, rejects the whole batch and leaves the grid untouched, and the caller asks the relay for a fresh `screen.full`. | safety guard |
-| 5 | **Layout arithmetic is bounded.** `viewport_columns` returns 0 for a non-finite quotient, where Swift's `Int(_:)` traps, and caps at `MAX_COLUMNS`. `content_columns` saturates `cursor_x + 1`, where Swift traps on overflow, and caps at `MAX_COLUMNS`. `content_width` caps its columns at `MAX_COLUMNS` and `content_height` caps its rows at `MAX_ROWS`; inputs that come from a `CellGrid` are already within both caps, so those two never change a result for a grid. | safety guard |
-| 6 | **`SelectionRow::clamped_canonical_column` saturates** its distance arithmetic, where Swift traps on overflow. Only hand-built spans near `i64::MIN` or `i64::MAX` reach it. | safety guard |
-| 7 | **`Debug` output leaves terminal text out.** Every type that holds row text reports only its size, so a stray `{:?}` in a log or an error cannot leak terminal contents. | safety guard |
-| 8 | **Parsed cells are not stored.** iOS keeps the cells, the raw row, and the render row for every row. The port keeps the raw and render rows, and `CellGrid::cells` re-parses on demand. | efficiency |
-| 9 | **The widest row comes from a width map.** Swift rescans every row when the widest one shrinks. The port counts rows per width in a `BTreeMap`, so each row write costs O(log n). `max_rendered_columns` returns the same value. | efficiency |
-| 10 | **Repeated clears in one diff batch blank only the rows written since the last clear.** Every other row is already blank, so the grid ends exactly as after Swift's full clears, and a batch costs time linear in its length plus one pass over the rows. | efficiency |
-| 11 | **No clipboard or haptics seams.** `SelectionController::copy_selection` returns a `CopyOutcome`: the text for the app to put on the clipboard and `SelectionFeedback::CopyCompleted`, which iOS plays on every copy. The accessibility copy action returns `AccessibilityOutcome::Copied` with the same `CopyOutcome`. The other haptic moments come back as `SelectionFeedback`. The seams themselves are planned for M4. | platform |
-| 12 | **The grid epoch id is a process-wide counter**, where Swift uses a `UUID`. Only equality matters. | platform |
-| 13 | **General categories come from `unicode-properties`**, where Swift asks the platform's ICU. The two can disagree on scalars from different Unicode versions. A valid relay width marker overrides the viewer's widths for the scalars it covers; an invalid one is ignored and the viewer's widths stand. | platform |
+| 5 | **Layout arithmetic is bounded.** `viewport_columns` returns 0 for a non-finite quotient, where Swift's `Int(_:)` traps, and caps at `MAX_COLUMNS`. `content_columns` saturates `cursor_x + 1`, where Swift traps on overflow. `content_width` caps its columns at `MAX_COLUMNS` and `content_height` caps its rows at `MAX_ROWS`; inputs that come from a `CellGrid` are already within both caps, so those two never change a result for a grid. | safety guard |
+| 6 | **The canvas is clipped at `MAX_COLUMNS`.** `content_columns` caps its result at `MAX_COLUMNS` (2,048), where Swift's `contentColumns` is uncapped. Columns past the cap are not drawn, but selection and copy still cover the whole row. | safety guard |
+| 7 | **Overlay frames skip a missing row.** `OverlayGeometry::frames_with_origin` skips a row index the snapshot does not have, where Swift indexes `rows[rowIndex]` and traps (`TerminalSelectionOverlayGeometry.swift:14`). | safety guard |
+| 8 | **`SelectionRow::clamped_canonical_column` saturates** its distance arithmetic, where Swift traps on overflow. Only hand-built spans near `i64::MIN` or `i64::MAX` reach it. | safety guard |
+| 9 | **`Debug` output leaves terminal text out.** Every type that holds row text reports only its size, so a stray `{:?}` in a log or an error cannot leak terminal contents. | safety guard |
+| 10 | **Parsed cells are not stored.** iOS keeps the cells, the raw row, and the render row for every row. The port keeps the raw and render rows, and `CellGrid::cells` re-parses on demand. | efficiency |
+| 11 | **The widest row comes from a width map.** Swift rescans every row, but only when the widest one shrinks. The port counts rows per width in a `BTreeMap`, so each row write costs O(log n). `max_rendered_columns` returns the same value. | efficiency |
+| 12 | **Repeated clears in one diff batch blank only the rows written since the last clear.** Every other row is already blank, so the grid ends exactly as after Swift's full clears, and a batch costs time linear in its length plus one pass over the rows. | efficiency |
+| 13 | **No clipboard or haptics seams.** `SelectionController::copy_selection` returns a `CopyOutcome`: the text for the app to put on the clipboard and `SelectionFeedback::CopyCompleted`, which iOS plays on every copy. The accessibility copy action returns `AccessibilityOutcome::Copied` with the same `CopyOutcome`. The other haptic moments come back as `SelectionFeedback`. The seams themselves are planned for M4. | platform |
+| 14 | **The grid epoch id is a process-wide counter**, where Swift uses a `UUID`. Only equality matters. | platform |
+| 15 | **General categories come from `unicode-properties`**, where the Swift app uses Swift's Unicode data. The two can disagree on scalars from different Unicode versions; how far they differ is not verified. | platform |
+| 16 | **Grapheme clusters come from `unicode-segmentation`**, where `String.count` uses Swift's standard library. The selected character count can differ on scalars from newer Unicode versions, as in row 15; not verified. | platform |
+
+A relay width marker overrides the viewer's widths only when it passes the `RenderRow` checks;
+otherwise the viewer's widths stand, so row 15 matters only where no valid marker is sent.
+
+Open item, not verified: `Rect::intersects` treats rectangles that only touch as not
+intersecting. Whether `CGRect.intersects` agrees on that edge case has not been checked. It
+decides whether a selection handle exactly at the visible edge gets a hit frame.
 
 ### Swift bugs fixed in the port
 
-Each fix has a test that pins the fixed behavior. The first test fails on the code ported line for line from Swift; the port never had the other two bugs, so their tests pin the fix rather than reproduce a failure.
+Each fix has a test that pins the fixed behavior. The test for the leading zero-width scalar
+fails on the code ported line for line from Swift, and this round fixed it. The port already
+matched the other two fixes before this round, which only added their tests.
 
-| Swift | Bug | Fix | Test |
+| Swift (`ios/CmuxRemote/`) | Bug | Fix | Test |
 |---|---|---|---|
-| `Terminal/CellGrid.swift:131` | A zero-width scalar before the row's first glyph has no span to join, so it is dropped from the selection spans and lost from copied text, though `plainText` keeps it. | The scalar is held and put in front of the next glyph's span text. | `selection.rs`: `a_leading_zero_width_scalar_is_kept_in_the_copy`; `properties.rs`: `a_row_without_escapes_copies_verbatim` |
-| `Terminal/TerminalSelectionController.swift:44` | `selectedLineCount` splits on the `Character` `"\n"`. When a row ends with a carriage return, the CR and the joining LF form one `"\r\n"` character, so two rows count as one line. | Split on the `\n` scalar. | `terminal_view.rs`: `a_row_ending_in_a_carriage_return_still_counts_as_its_own_line` |
-| `Terminal/TerminalGridGeometry.swift:93-94` | `nearestSelectableRow` measures distance in `Double`. A drag far below the text clamps the target row to `Int.max`, where nearby rows round to the same distance, and the tie picks the top row. | Measure the distance exactly in integers. | `selection_geometry.rs`: `a_drag_far_below_the_text_clamps_to_the_last_row` |
+| `Terminal/CellGrid.swift:131` | A zero-width scalar before the row's first glyph has no span to join, so it is dropped from the selection spans and lost from copied text, though `plainText` keeps it. | The scalar is held and put in front of the next glyph's span text. | `selection.rs`: `a_leading_zero_width_scalar_is_kept_in_the_copy`; `properties.rs`: `a_row_without_escapes_copies_verbatim` (a row without escapes copies verbatim, except a row whose scalars are all zero-width, which selects nothing) |
+| `Terminal/TerminalSelectionController.swift:44` | `selectedLineCount` splits on the `Character` `"\n"`. When a row ends with a carriage return, the CR and the joining LF form one `"\r\n"` character, so two rows count as one line. | Split on the `\n` scalar. The port already did this before this round; the round added the test. | `terminal_view.rs`: `a_row_ending_in_a_carriage_return_still_counts_as_its_own_line` |
+| `Terminal/TerminalGridGeometry.swift:93-94` | `nearestSelectableRow` measures distance in `Double`. For a target row more than 2^53 rows away, about 1e17 points from the text, nearby rows round to the same distance and the tie picks the first selectable row. Touch input cannot reach such a target. | Measure the distance exactly in integers. The port already did this before this round; the round added the test. | `selection_geometry.rs`: `a_target_past_2_pow_53_rows_picks_the_nearest_row_exactly` |
 
 ### Notes for M4 (planned)
 
