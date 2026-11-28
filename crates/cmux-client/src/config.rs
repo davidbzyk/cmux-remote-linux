@@ -68,38 +68,58 @@ impl AppConfig {
     /// while it runs on [`AppConfig::default`]; the file is left as it is.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => {
-                toml::from_str(&text).map_err(|e| ConfigError::Parse(e.message().to_owned()))
-            }
+            Ok(text) => toml::from_str(&text).map_err(|e| {
+                let place = e
+                    .span()
+                    .map(|span| position(&text, span.start))
+                    .map(|(line, column)| format!("line {line}, column {column}: "))
+                    .unwrap_or_default();
+                ConfigError::Parse(format!(
+                    "{}: {place}{}",
+                    path.display(),
+                    e.message().trim_end()
+                ))
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(ConfigError::Read(e.kind().to_string())),
+            Err(e) => Err(ConfigError::Read(format!("{}: {e}", path.display()))),
         }
     }
 
     /// Writes the settings, replacing the file in one step. An existing file that cannot be
     /// loaded is first renamed to the first free name of `config.toml.bad`,
     /// `config.toml.bad.1`, `config.toml.bad.2`…, so a save never destroys settings the user
-    /// may want to fix by hand, including an earlier bad copy.
+    /// may want to fix by hand, including an earlier bad copy. Returns where that file went.
     ///
     /// # Errors
     ///
     /// Fails when the directory or file cannot be written.
-    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let failed = |e: std::io::Error| ConfigError::Save(e.kind().to_string());
+    pub fn save(&self, path: &Path) -> Result<Option<PathBuf>, ConfigError> {
+        let failed = |e: std::io::Error| ConfigError::Save(format!("{}: {e}", path.display()));
         let text = toml::to_string(self).map_err(|e| ConfigError::Save(e.to_string()))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(failed)?;
         }
+        let mut moved = None;
         if path.exists() && Self::load(path).is_err() {
             let backup = free_backup_name(path)?;
             std::fs::rename(path, &backup).map_err(failed)?;
             let name = backup.file_name().unwrap_or_default().to_string_lossy();
             log::warn!("settings: moved an unreadable settings file aside to {name}");
+            moved = Some(backup);
         }
         let temporary = path.with_extension("toml.tmp");
         std::fs::write(&temporary, text).map_err(failed)?;
-        std::fs::rename(&temporary, path).map_err(failed)
+        std::fs::rename(&temporary, path).map_err(failed)?;
+        Ok(moved)
     }
+}
+
+/// The 1-based line and column of the byte `offset` in `text`, in characters.
+fn position(text: &str, offset: usize) -> (usize, usize) {
+    let before = text.get(..offset).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    (line, column)
 }
 
 /// The most backups of unreadable settings files kept side by side.
@@ -315,8 +335,12 @@ mod tests {
             "load never writes"
         );
 
-        AppConfig::default().save(&path).unwrap();
         let bad = path.with_extension("toml.bad");
+        assert_eq!(
+            AppConfig::default().save(&path).unwrap(),
+            Some(bad.clone()),
+            "the save says where the file went"
+        );
         assert_eq!(
             std::fs::read_to_string(&bad).unwrap(),
             bad_text,
@@ -325,9 +349,38 @@ mod tests {
         assert_eq!(AppConfig::load(&path), Ok(AppConfig::default()));
 
         // A good file is simply replaced, and an older `.bad` copy is left alone.
-        saved("my-mac", 4400).save(&path).unwrap();
+        assert_eq!(saved("my-mac", 4400).save(&path).unwrap(), None);
         assert_eq!(std::fs::read_to_string(&bad).unwrap(), bad_text);
         assert_eq!(AppConfig::load(&path), Ok(saved("my-mac", 4400)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn errors_name_the_file_and_where_the_toml_breaks() {
+        let (dir, path) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let shown = path.display().to_string();
+
+        std::fs::write(&path, "host = \"my-mac\"\nport = \"not a number\"\n").unwrap();
+        let parse = AppConfig::load(&path).unwrap_err().to_string();
+        assert!(parse.contains(&shown), "{parse}");
+        assert!(parse.contains("line 2, column 8"), "{parse}");
+        assert!(parse.contains("expected u16"), "{parse}");
+        assert!(!parse.contains('\n'), "one line for the banner: {parse}");
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let read = AppConfig::load(&path).unwrap_err().to_string();
+        assert!(read.contains(&shown), "{read}");
+        assert!(
+            read.contains("directory"),
+            "the io error's own text: {read}"
+        );
+
+        let other = dir.join("other").join("config.toml");
+        std::fs::create_dir_all(other.with_extension("toml.tmp")).unwrap();
+        let save = AppConfig::default().save(&other).unwrap_err().to_string();
+        assert!(save.contains(&other.display().to_string()), "{save}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
