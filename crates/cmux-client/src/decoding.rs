@@ -90,12 +90,20 @@ pub fn swift_key(key: &str) -> String {
     out
 }
 
-/// An object with every key renamed by [`swift_key`]. When two keys rename to the same
-/// name, the first one in the map's order wins, as in Foundation.
+/// An object with every key renamed by [`swift_key`].
+///
+/// When two keys rename to the same name, Foundation leaves the winner unspecified. Here a
+/// key already in Swift form (`surfaceId`) wins over one renamed to it (`surface_id`), and
+/// among renamed keys the one that sorts first wins: `serde_json` is built without
+/// `preserve_order`, so the payload's own key order is not available.
 pub fn swift_keys(object: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
-    for (key, value) in object {
-        out.entry(swift_key(key)).or_insert_with(|| value.clone());
+    let (exact, renamed): (Vec<_>, Vec<_>) = object
+        .iter()
+        .map(|(key, value)| (swift_key(key), key, value))
+        .partition(|(renamed_to, key, _)| renamed_to == *key);
+    for (renamed_to, _, value) in exact.into_iter().chain(renamed) {
+        out.entry(renamed_to).or_insert_with(|| value.clone());
     }
     out
 }
@@ -634,6 +642,19 @@ mod tests {
         .unwrap();
         assert_eq!(camel.is_charging, Some(false));
         assert_eq!(camel.power_source.as_deref(), Some("Battery Power"));
+    }
+
+    #[test]
+    fn a_key_already_in_swift_form_wins_over_one_renamed_to_it() {
+        // `surfaceId` sorts before `surface_id` but after `Surface_id`, so both orders run.
+        for (exact, renamed) in [("surfaceId", "surface_id"), ("surfaceId", "Surface_id")] {
+            let object = json!({ exact: "exact", renamed: "renamed" });
+            let out = swift_keys(object.as_object().unwrap());
+            assert_eq!(out[exact], "exact", "{exact} vs {renamed}");
+        }
+        // Two renamed keys: the one that sorts first wins, every time.
+        let object = json!({"surface_id": "b", "surface__id": "a"});
+        assert_eq!(swift_keys(object.as_object().unwrap())["surfaceId"], "a");
     }
 
     #[test]
