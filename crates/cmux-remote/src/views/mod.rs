@@ -7,6 +7,7 @@ pub mod inbox;
 pub mod settings;
 pub mod splash;
 pub mod tab_bar;
+pub mod terminal;
 pub mod workspaces;
 
 use eframe::egui::Color32;
