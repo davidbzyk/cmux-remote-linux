@@ -21,11 +21,13 @@ use crate::ws::tests::FakeFactory;
 const HOST: &str = "100.64.0.7";
 
 /// The pairing routes: register and me succeed, revoke answers `delete_status`. A register
-/// can be held until the test adds a permit to `register_gate`.
+/// can be held until the test adds a permit to `register_gate`. A credential check (`GET
+/// /v1/devices/me`) can be held at `me_gate` and then fail as an unreachable relay.
 struct RelayHttp {
     requests: Mutex<Vec<(Method, String, Option<String>)>>,
     delete_status: Mutex<u16>,
     register_gate: Mutex<Option<Arc<Semaphore>>>,
+    me_gate: Mutex<Option<Arc<Semaphore>>>,
 }
 
 impl Default for RelayHttp {
@@ -34,6 +36,7 @@ impl Default for RelayHttp {
             requests: Mutex::new(Vec::new()),
             delete_status: Mutex::new(204),
             register_gate: Mutex::new(None),
+            me_gate: Mutex::new(None),
         }
     }
 }
@@ -43,6 +46,21 @@ impl RelayHttp {
         let gate = Arc::new(Semaphore::new(0));
         *lock(&self.register_gate) = Some(gate.clone());
         gate
+    }
+
+    /// Holds every later credential check until the gate gets a permit, then fails it with a
+    /// transport error, which is retryable.
+    fn gate_me_then_fail(&self) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        *lock(&self.me_gate) = Some(gate.clone());
+        gate
+    }
+
+    fn count(&self, method: Method, path: &str) -> usize {
+        lock(&self.requests)
+            .iter()
+            .filter(|(m, p, _)| *m == method && p == path)
+            .count()
     }
 
     fn paths(&self) -> Vec<(Method, String)> {
@@ -80,9 +98,15 @@ impl HttpClient for RelayHttp {
         let gate = register
             .then(|| lock(&self.register_gate).clone())
             .flatten();
+        let me = (request.method, request.path.as_str()) == (Method::Get, "/v1/devices/me");
+        let me_gate = me.then(|| lock(&self.me_gate).clone()).flatten();
         Box::pin(async move {
             if let Some(gate) = gate {
                 let _permit = gate.acquire().await;
+            }
+            if let Some(gate) = me_gate {
+                let _permit = gate.acquire().await;
+                return Err(HttpError::Transport("relay unreachable".into()));
             }
             Ok(response)
         })
@@ -508,6 +532,48 @@ async fn stores_from_a_session_that_is_no_longer_active_are_ignored() {
     let stores = fixture.app.stores();
     assert_eq!(stores.workspace.snapshot().workspaces[0].id, "w1");
     assert_eq!(stores.host_status.battery().percent, Some(88));
+}
+
+#[tokio::test]
+async fn a_failed_reconnect_check_shows_recovering() {
+    // `onRetryWaiting` sets `.recovering` (CmuxRemoteApp.swift:198-200).
+    let fixture = fixture(options(HOST, false));
+    let connection = fixture.connect_live().await;
+    let gate = fixture.http.gate_me_then_fail();
+    connection.emit_close(1006).await;
+    gate.add_permits(1);
+    eventually("recovering", || {
+        fixture.app.connection() == ConnectionState::Recovering
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stale_reconnect_check_does_not_mark_the_stores_that_replaced_it() {
+    // The reconnect preflight runs after the socket client dropped its cancel token, so an
+    // unpair cannot stop a credential check already in flight. When that check then fails
+    // with a retryable error it reports retry waiting, which must not reach the stores the
+    // unpair installed. Swift's `onRetryWaiting` has no guard (CmuxRemoteApp.swift:198-200).
+    let fixture = fixture(options(HOST, false));
+    let connection = fixture.connect_live().await;
+    let gate = fixture.http.gate_me_then_fail();
+    let checks = fixture.http.count(Method::Get, "/v1/devices/me");
+    connection.emit_close(1006).await;
+    eventually("the reconnect's credential check", || {
+        fixture.http.count(Method::Get, "/v1/devices/me") > checks
+    })
+    .await;
+
+    within("unpair", fixture.app.disconnect())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
+
+    gate.add_permits(1);
+    eventually("the check to fail", || gate.available_permits() == 0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
 }
 
 #[tokio::test]

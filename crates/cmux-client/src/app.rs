@@ -658,10 +658,19 @@ impl AppInner {
                 workspace.set_connection(connection_state_for_close(code));
                 app.runtime.spawn(app.deps.remote_files.deactivate(false));
             }),
+            // Swift bug fix: Swift's `onRetryWaiting` has no session check. A reconnect's
+            // credential check cannot be cancelled once it runs, so one that fails after an
+            // unpair or reconnect would mark the stores that replaced its session.
             on_retry_waiting: Box::new(move |_| {
-                if let Some(app) = waiting() {
-                    app.workspace().set_connection(ConnectionState::Recovering);
-                }
+                let Some(app) = waiting() else { return };
+                let workspace = {
+                    let state = lock(&app.state);
+                    if state.active_session.as_ref().map(LiveRelaySession::id) != Some(session_id) {
+                        return;
+                    }
+                    state.workspace.clone()
+                };
+                workspace.set_connection(ConnectionState::Recovering);
             }),
             on_failure: Box::new(move |error| {
                 let Some(app) = failed() else { return };
