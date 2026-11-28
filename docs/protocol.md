@@ -111,9 +111,11 @@ A response is a success when `ok` is absent or `true` and there is no `error`.
 - The relay's outbound queue holds 2 MiB or 1,024 frames. Under backpressure it replaces a
   surface's queued terminal updates with the newest `screen.full`. When that is not enough, it
   closes the connection.
-- The Linux client will refuse inbound messages larger than 8 MiB
+- The Linux client refuses inbound messages larger than 8 MiB
   (`cmux_proto::MAX_INBOUND_MESSAGE_BYTES`, enforced from M2). That admits the largest response
-  the contract allows, a 4 MiB thumbnail, which is about 5.6 MiB of base64.
+  the contract allows, a 4 MiB thumbnail, which is about 5.3 MiB (5.6 MB) of base64. Relay
+  1.1.4 cannot send any message over its 2 MiB outbound queue (it closes the connection
+  instead), so from that relay nothing over 2 MiB arrives.
 
 ## Methods
 
@@ -123,9 +125,9 @@ A response is a success when `ok` is absent or `true` and there is no `error`.
 |---|---|---|
 | `host.capabilities` | `{}` | `{"capabilities":["file.upload.v2","terminal.artifact.v1"]}` |
 | `host.battery` | `{}` | `{"available","percent","state","is_charging","power_source"}`; every field after `available` may be `null` |
-| `surface.subscribe` | `{"workspace_id","surface_id","lines"}` | `{}`; the relay then pushes `screen.full`. `lines` defaults to 200 (the iOS app sends 120) |
+| `surface.subscribe` | `{"workspace_id","surface_id","fps","lines"}` | `{}`; the relay then pushes `screen.full`. The clients send `fps: 15` and `lines: 120`, as iOS does; relay 1.1.4 ignores `fps`, and `lines` defaults to 200 |
 | `surface.unsubscribe` | `{"surface_id"}` | `{}` |
-| `surface.read_text` | `{"surface_id"}` | `{}`; the relay pushes an authoritative `screen.full` |
+| `surface.read_text` | `{"workspace_id","surface_id","lines"}` | `{}`; the relay pushes an authoritative `screen.full`. Relay 1.1.4 reads only `surface_id`; the clients also send `workspace_id` and `lines` (the screen's row count, at least 120), as iOS does |
 | `file.upload.begin/chunk/commit/cancel` | see `crates/cmux-proto/src/upload.rs` | |
 | `terminal.artifact.scan/stat/fetch/thumbnail` | see `crates/cmux-proto/src/artifact.rs` | |
 
@@ -187,7 +189,7 @@ Test vectors:
 |---|---|---|
 | `["a","b"]` | (0, 0) | `c82d4c69d2206773` |
 | `[]` | (0, 0) | `35d00b1d70cd91cb` |
-| `["\e[38;5;202mhot\e[0m","plain"]` | (1, 0) | `7326c9e46608aab3` |
+| `["\u001b[38;5;202mhot\u001b[0m","plain"]` | (1, 0) | `7326c9e46608aab3` |
 | `["x"]` | (-1, -1) | `0488e194d680a50b` |
 
 ### `event`
@@ -215,17 +217,27 @@ The `key` param of `surface.send_key` is modifiers in canonical order
 
 ## Open sequence
 
-On every connect and reconnect, the client:
+On every connect and reconnect, the iOS client:
 
 1. sends the hello,
-2. calls `host.capabilities`,
+2. connects the remote-file features, which calls `host.capabilities`,
 3. resubscribes the active surface (`surface.subscribe`, `surface.focus`, `surface.read_text`),
 4. calls `workspace.list`, then `surface.list` for each workspace,
 5. calls `host.battery`.
 
+The Linux client runs the same steps in the same order. Step 2 goes through its
+`RemoteFilesHook`, which is `NoRemoteFiles` until the remote-file features land in M6
+(planned), so it does not call `host.capabilities` on open yet. Separately, the Linux client
+sends `host.capabilities` every 30 s while the socket is open, as a liveness probe; a probe
+that times out forces a reconnect.
+
 Reconnects back off 1, 2, 4, 8, 16, then 30 seconds. Before each attempt, the client checks its
 credential with `GET /v1/devices/me`. Requests queued while disconnected are sent after the
-reconnect.
+reconnect. The Linux client first withdraws any whose call already ended (timed out after
+10 s, dropped, or failed), so a request the caller gave up on never runs late; iOS sends
+them all. Only queued requests are guaranteed withdrawn: a request whose write is already
+under way when its call ends can still reach the relay. If that write fails, the request is
+dropped instead of being queued again.
 
 ## Known relay limits
 

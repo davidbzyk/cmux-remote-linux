@@ -198,11 +198,47 @@ impl<'de> Deserialize<'de> for RemoteErrorCode {
 
 crate::rpc::serde_wire_decode!(HostCapabilitiesRequest, HostCapabilitiesResult);
 
+/// Ties each relay-owned request type to its method and result.
+macro_rules! remote_calls {
+    ($($request:ty => $method:ident, $output:ty;)*) => {
+        $(
+            impl crate::rpc::RemoteCall for $request {
+                const METHOD: RemoteRpcMethod = RemoteRpcMethod::$method;
+                type Output = $output;
+            }
+        )*
+    };
+}
+
+remote_calls! {
+    HostCapabilitiesRequest => HostCapabilities, HostCapabilitiesResult;
+    crate::upload::ChunkUploadBeginRequest => UploadBegin, crate::upload::ChunkUploadBeginResult;
+    crate::upload::ChunkUploadChunkRequest => UploadChunk, crate::upload::ChunkUploadChunkResult;
+    crate::upload::ChunkUploadCommitRequest => UploadCommit, crate::upload::ChunkUploadCommitResult;
+    crate::upload::ChunkUploadCancelRequest => UploadCancel, crate::upload::ChunkUploadCancelResult;
+    crate::artifact::TerminalArtifactScanRequest => ArtifactScan, crate::artifact::TerminalArtifactScanResult;
+    crate::artifact::TerminalArtifactStatRequest => ArtifactStat, crate::artifact::TerminalArtifactStatResult;
+    crate::artifact::TerminalArtifactFetchRequest => ArtifactFetch, crate::artifact::TerminalArtifactFetchResult;
+    crate::artifact::TerminalArtifactThumbnailRequest => ArtifactThumbnail, crate::artifact::TerminalArtifactThumbnailResult;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rpc::RpcResponse;
     use serde_json::json;
+
+    #[test]
+    fn remote_calls_name_their_method() {
+        use crate::rpc::RemoteCall;
+        let request = HostCapabilitiesRequest {}.to_request("1").unwrap();
+        assert_eq!(request.method, "host.capabilities");
+        assert_eq!(request.params, json!({}));
+        assert_eq!(
+            <crate::artifact::TerminalArtifactFetchRequest as RemoteCall>::METHOD.as_str(),
+            "terminal.artifact.fetch"
+        );
+    }
 
     #[test]
     fn method_names_match_the_relay() {
