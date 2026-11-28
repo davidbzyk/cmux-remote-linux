@@ -319,7 +319,10 @@ pub fn apply(vm: &mut ViewModel, action: &UiAction) -> Vec<UiAction> {
             subscribe(vm, workspace_id, surface_id);
             vm.active.subscribe_finished();
         }
-        UiAction::UnsubscribeSurface { surface_id } => vm.active.surface.release(surface_id),
+        UiAction::UnsubscribeSurface { surface_id } => {
+            vm.active.surface.release(surface_id);
+            vm.active.unsubscribe_finished();
+        }
         // The surface lists are already current: the demo edits them in place.
         UiAction::RefreshSurfaces { workspace_id } => {
             return vm.active.surfaces_refreshed(&vm.workspaces, workspace_id);

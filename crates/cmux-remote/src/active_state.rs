@@ -429,6 +429,8 @@ pub struct ActiveViewState {
     pending_close: Option<PendingClose>,
     /// The create or close clears `surface_action_in_flight` when its subscription returns.
     release_on_subscribe: bool,
+    /// The close clears `surface_action_in_flight` when its unsubscribe returns too.
+    release_on_unsubscribe: bool,
 }
 
 impl fmt::Debug for ActiveViewState {
@@ -529,6 +531,21 @@ impl ActiveState {
     pub fn subscribe_finished(&mut self) {
         self.request_scroll_to_bottom();
         if std::mem::take(&mut self.view.release_on_subscribe) {
+            self.release_when_done();
+        }
+    }
+
+    /// An `UnsubscribeSurface` returned.
+    pub fn unsubscribe_finished(&mut self) {
+        if std::mem::take(&mut self.view.release_on_unsubscribe) {
+            self.release_when_done();
+        }
+    }
+
+    /// Clears `surface_action_in_flight` once no round trip of the create or close is out,
+    /// as Swift's `defer` does after the last `await`.
+    fn release_when_done(&mut self) {
+        if !self.view.release_on_subscribe && !self.view.release_on_unsubscribe {
             self.view.surface_action_in_flight = false;
         }
     }
@@ -623,8 +640,9 @@ impl ActiveState {
 
     /// A `CloseSurface` returned. `workspaces` holds the refreshed surface list.
     ///
-    /// The in-flight flag clears when this result arrives, or when the next subscription
-    /// returns; Swift also waits for the unsubscribe round trip before it clears.
+    /// The in-flight flag clears once the unsubscribe of the closed surface and the
+    /// subscription of the next one have both returned, or now when neither is sent, as
+    /// Swift's `defer` runs after both `await`s (`WorkspaceView.swift:806-833`).
     pub fn surface_closed(
         &mut self,
         workspaces: &WorkspacesState,
@@ -643,6 +661,7 @@ impl ActiveState {
             actions.push(UiAction::UnsubscribeSurface {
                 surface_id: close.surface_id.clone(),
             });
+            self.view.release_on_unsubscribe = true;
         }
         if close.closing_active_surface {
             let refreshed = workspaces.surfaces(&close.workspace_id);
@@ -655,11 +674,11 @@ impl ActiveState {
                 self.preferred_surface_id = None;
                 self.show(&close.workspace_id, &next.id, &mut actions);
                 self.view.release_on_subscribe = true;
-                return actions;
+            } else {
+                self.view.active_surface_id = None;
             }
-            self.view.active_surface_id = None;
         }
-        self.view.surface_action_in_flight = false;
+        self.release_when_done();
         actions
     }
 
@@ -1323,7 +1342,38 @@ mod tests {
         let actions = active.surface_closed(&ws, Ok(()));
         assert_eq!(actions, [unsubscribe("A1"), subscribe("WS-A", "A2")]);
         assert_eq!(active.view.active_surface_id.as_deref(), Some("A2"));
+        active.unsubscribe_finished();
+        assert!(active.view.surface_action_in_flight);
         active.subscribe_finished();
+        assert!(!active.view.surface_action_in_flight);
+    }
+
+    /// Swift clears the flag in a `defer` that runs after the unsubscribe and the fallback
+    /// subscribe have both finished (`WorkspaceView.swift:806-833`), in either order here.
+    #[test]
+    fn a_close_stays_in_flight_until_its_unsubscribe_and_subscribe_finish() {
+        let mut ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.close_surface(&ws, "A1");
+        ws.set_surfaces("WS-A", rows(&["A2", "A3"]));
+        active.surface_closed(&ws, Ok(()));
+        assert!(active.view.surface_action_in_flight);
+        active.subscribe_finished();
+        assert!(
+            active.view.surface_action_in_flight,
+            "the unsubscribe is out"
+        );
+        active.unsubscribe_finished();
+        assert!(!active.view.surface_action_in_flight);
+
+        // With nothing left to show, only the unsubscribe holds it.
+        let mut ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.close_surface(&ws, "A1");
+        ws.set_surfaces("WS-A", Vec::new());
+        active.surface_closed(&ws, Ok(()));
+        assert!(active.view.surface_action_in_flight);
+        active.unsubscribe_finished();
         assert!(!active.view.surface_action_in_flight);
     }
 
@@ -1345,6 +1395,7 @@ mod tests {
         ws.set_surfaces("WS-A", Vec::new());
         assert_eq!(active.surface_closed(&ws, Ok(())), [unsubscribe("A1")]);
         assert_eq!(active.view.active_surface_id, None);
+        active.unsubscribe_finished();
         assert!(!active.view.surface_action_in_flight);
     }
 
