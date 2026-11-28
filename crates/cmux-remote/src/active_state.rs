@@ -323,6 +323,18 @@ pub struct ActiveState {
     /// `ContentView.requestedSurfaceId`: a surface to show once ACTIVE has the workspace, set
     /// when a notification is opened (M5).
     pub preferred_surface_id: Option<String>,
+    /// Closes out, kept when ACTIVE appears again (Linux fix): a new view does not pick a
+    /// surface being closed, and a close that returns to a gone view still moves the store
+    /// off the closed surface.
+    closes_in_flight: Vec<CloseInFlight>,
+}
+
+/// A close the view started, with the fallback it worked out before awaiting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CloseInFlight {
+    workspace_id: String,
+    surface_id: String,
+    fallback_id: Option<String>,
 }
 
 impl ActiveState {
@@ -485,12 +497,18 @@ impl ActiveState {
             self.view.surface_action_error = Some(LAST_SURFACE.to_owned());
             return Vec::new();
         }
+        let fallback_id = fallback_surface(surface_id, surfaces).map(|s| s.id.clone());
+        self.closes_in_flight.push(CloseInFlight {
+            workspace_id: workspace_id.to_owned(),
+            surface_id: surface_id.to_owned(),
+            fallback_id: fallback_id.clone(),
+        });
         self.view.pending_close = Some(PendingClose {
             workspace_id: workspace_id.to_owned(),
             surface_id: surface_id.to_owned(),
             closing_active_surface: self.view.active_workspace_id.as_deref() == Some(workspace_id)
                 && self.view.active_surface_id.as_deref() == Some(surface_id),
-            fallback_id: fallback_surface(surface_id, surfaces).map(|s| s.id.clone()),
+            fallback_id,
         });
         self.view.surface_action_error = None;
         self.view.surface_action_in_flight = true;
@@ -514,6 +532,7 @@ impl ActiveState {
         let Some(close) = self.view.pending_close.take() else {
             return actions;
         };
+        self.end_close(&close.surface_id);
         if let Err(error) = result {
             self.view.surface_action_error = Some(error);
             self.view.surface_action_in_flight = false;
@@ -542,6 +561,52 @@ impl ActiveState {
         }
         self.release_when_done();
         actions
+    }
+
+    /// Linux fix: a `CloseSurface` returned after ACTIVE appeared again. SwiftUI drops the old
+    /// view's writes, but Swift's old task still unsubscribes the store from the closed
+    /// surface and subscribes the fallback. Here that happens only while the store is still
+    /// on the closed surface, and the new view moves to the fallback too, so the terminal and
+    /// the chips agree. A failed close goes nowhere, as the old view's error would.
+    pub fn stale_close_finished(
+        &mut self,
+        workspaces: &WorkspacesState,
+        surface_id: &str,
+        result: Result<(), String>,
+    ) -> Vec<UiAction> {
+        let mut actions = Vec::new();
+        let Some(close) = self.end_close(surface_id) else {
+            return actions;
+        };
+        if result.is_err() || self.surface.subscribed.as_deref() != Some(surface_id) {
+            return actions;
+        }
+        actions.push(UiAction::UnsubscribeSurface {
+            surface_id: surface_id.to_owned(),
+        });
+        let refreshed = workspaces.surfaces(&close.workspace_id);
+        let next = close
+            .fallback_id
+            .as_deref()
+            .and_then(|id| refreshed.iter().find(|s| s.id == id))
+            .or_else(|| refreshed.first());
+        match next {
+            Some(next) => {
+                self.preferred_surface_id = None;
+                self.show(&close.workspace_id, &next.id, &mut actions);
+            }
+            None => self.view.active_surface_id = None,
+        }
+        actions
+    }
+
+    /// Forgets the close of `surface_id`, and gives it back.
+    fn end_close(&mut self, surface_id: &str) -> Option<CloseInFlight> {
+        let index = self
+            .closes_in_flight
+            .iter()
+            .position(|close| close.surface_id == surface_id)?;
+        Some(self.closes_in_flight.remove(index))
     }
 
     // MARK: input
@@ -718,7 +783,18 @@ impl ActiveState {
         {
             return true;
         }
-        match workspaces.surfaces(workspace_id).first() {
+        // Linux fix: not a surface being closed, while another is left.
+        let surfaces = workspaces.surfaces(workspace_id);
+        let first = surfaces
+            .iter()
+            .find(|surface| {
+                !self
+                    .closes_in_flight
+                    .iter()
+                    .any(|close| close.surface_id == surface.id)
+            })
+            .or_else(|| surfaces.first());
+        match first {
             Some(first) => {
                 let first = first.id.clone();
                 self.show(workspace_id, &first, actions);
@@ -1240,6 +1316,74 @@ mod tests {
         assert_eq!(active.surface_closed(&ws, Ok(())), []);
         assert_eq!(active.view.active_surface_id.as_deref(), Some("A1"));
         assert!(!active.view.surface_action_in_flight);
+    }
+
+    /// Linux fix: ACTIVE that appears again while a close is out does not pick the surface
+    /// being closed. Swift's `.task` shows the first surface, the closing one included.
+    #[test]
+    fn appearing_again_skips_a_surface_being_closed() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.close_surface(&ws, "A1");
+        let actions = active.appear(&ws);
+        assert_eq!(actions.first(), Some(&subscribe("WS-A", "A2")));
+        assert_eq!(active.view.active_surface_id.as_deref(), Some("A2"));
+    }
+
+    /// Linux fix: a close that returns after ACTIVE appeared again, with the store still on
+    /// the closed surface, releases it and shows the fallback the close worked out, as
+    /// Swift's old task does to the store, and the new view moves there too.
+    #[test]
+    fn a_stale_close_moves_the_store_and_the_view_off_the_closed_surface() {
+        let mut ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.close_surface(&ws, "A1");
+        active.appear(&ws);
+        set_surfaces(&mut ws, "WS-A", rows(&["A2", "A3"]));
+        let actions = active.stale_close_finished(&ws, "A1", Ok(()));
+        assert_eq!(actions, [unsubscribe("A1"), subscribe("WS-A", "A2")]);
+        assert_eq!(active.view.active_surface_id.as_deref(), Some("A2"));
+        assert!(!active.view.surface_action_in_flight);
+
+        // The close is over: a surface of that id may be picked again.
+        let ws = workspaces();
+        active.surface.sync(&store_state("A2", 1, 1, &[]));
+        active.appear(&ws);
+        assert_eq!(active.view.active_surface_id.as_deref(), Some("A1"));
+    }
+
+    /// With the store already elsewhere, or a failed close, a stale close changes nothing.
+    #[test]
+    fn a_stale_close_off_screen_or_failed_changes_nothing() {
+        let mut ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.close_surface(&ws, "A1");
+        active.appear(&ws);
+        active.surface.sync(&store_state("A2", 1, 1, &[]));
+        set_surfaces(&mut ws, "WS-A", rows(&["A2", "A3"]));
+        assert_eq!(active.stale_close_finished(&ws, "A1", Ok(())), []);
+        assert_eq!(active.view.active_surface_id.as_deref(), Some("A2"));
+
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.close_surface(&ws, "A1");
+        active.appear(&ws);
+        active.surface.sync(&store_state("A1", 1, 1, &[]));
+        let failed = active.stale_close_finished(&ws, "A1", Err("gone".to_owned()));
+        assert_eq!(failed, []);
+        assert_eq!(active.view.surface_action_error, None);
+    }
+
+    /// A close that returns to its own view ends too: the surface may be picked again.
+    #[test]
+    fn a_finished_close_is_no_longer_in_flight() {
+        let ws = workspaces();
+        let mut active = showing_a1(&ws);
+        active.close_surface(&ws, "A1");
+        active.surface_closed(&ws, Err("gone".to_owned()));
+        active.surface.sync(&store_state("A2", 1, 1, &[]));
+        active.appear(&ws);
+        assert_eq!(active.view.active_surface_id.as_deref(), Some("A1"));
     }
 
     #[test]

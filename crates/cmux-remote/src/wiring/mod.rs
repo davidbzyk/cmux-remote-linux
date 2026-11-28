@@ -334,8 +334,17 @@ impl Wiring {
         outcome: CallResult,
     ) {
         // SwiftUI rebuilt `WorkspaceView`'s `@State` when ACTIVE appeared again: the old
-        // task's writes, and the calls it would make next, go nowhere.
+        // task's writes, and the calls it would make next, go nowhere. Linux fix: a close
+        // still moves the store off the surface it closed, and the new view with it.
         if shell.active_appearance() != appearance {
+            if let ActiveJob::Close { surface_id } = job {
+                self.sync(&mut shell.vm);
+                let vm = &mut shell.vm;
+                let follow_ups =
+                    vm.active
+                        .stale_close_finished(&vm.workspaces, &surface_id, outcome.map(drop));
+                self.run(shell, follow_ups);
+            }
             return;
         }
         // Swift's code after the `await` reads the stores as they are now.
@@ -654,7 +663,10 @@ impl Wiring {
                 surface_id,
             } => {
                 let workspace = stores.workspace;
-                self.active_call(shell, ActiveJob::Close, async move {
+                let job = ActiveJob::Close {
+                    surface_id: surface_id.clone(),
+                };
+                self.active_call(shell, job, async move {
                     workspace
                         .close_surface(&workspace_id, &surface_id)
                         .await

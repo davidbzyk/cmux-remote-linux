@@ -1157,6 +1157,40 @@ fn closing_the_shown_surface_falls_back_to_the_next_one() {
     assert!(!wired.has_label("claude-code"));
 }
 
+/// Linux fix: a close that returns after ACTIVE appeared again. The new ACTIVE never shows
+/// the surface being closed, so when the close lands the store is on a live surface and its
+/// chip is the selected one. Swift's new view would show the closed surface's id with no
+/// chip, while its old task moves the store to the fallback.
+#[test]
+fn a_close_that_returns_after_active_reappeared_leaves_a_live_surface_with_its_chip() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let close = wired.relay.hold("surface.close");
+    wired.click("Close surface claude-code");
+    wired.click("Close claude-code");
+    wired.wait_until("the held close", |_| close.started());
+
+    wired.tap_id("WorkspaceBackButton");
+    wired.click("agent-lab");
+    wired.wait_until("ACTIVE again", |w| {
+        w.app().shell().tab() == Tab::Active && w.app().pending_actions() == 1
+    });
+    close.release();
+    wired.wait_until("the close to report", |w| {
+        close.finished()
+            && w.app().pending_actions() == 0
+            && w.app().shell().vm.workspaces.surfaces("WS-DEMO-1").len() == 2
+    });
+    wired.harness.run_steps(2);
+    let active = wired.active();
+    let subscribed = active.surface.subscribed.clone().unwrap();
+    assert_ne!(subscribed, "SF-DEMO-1A", "not the closed surface");
+    assert_eq!(active.view.active_surface_id.as_ref(), Some(&subscribed));
+    let chips = wired.app().shell().vm.workspaces.surfaces("WS-DEMO-1");
+    assert!(chips.iter().any(|surface| surface.id == subscribed));
+    assert!(wired.shows(&subscribed));
+}
+
 /// The store keeps the refusal (`subscriptionError`), the terminal stays blank, and the
 /// status line shows it.
 #[test]

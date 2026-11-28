@@ -35,8 +35,8 @@ pub(super) enum ActiveJob {
     Submit { command: TypedText },
     /// `surface_created`.
     Create { workspace_id: String },
-    /// `surface_closed`.
-    Close,
+    /// `surface_closed`, or `stale_close_finished` after ACTIVE appeared again.
+    Close { surface_id: String },
 }
 
 impl ActiveJob {
@@ -52,7 +52,7 @@ impl ActiveJob {
             ActiveJob::Input => "a terminal send",
             ActiveJob::Submit { .. } => "a command submit",
             ActiveJob::Create { .. } => Self::CREATE,
-            ActiveJob::Close => "a surface close",
+            ActiveJob::Close { .. } => "a surface close",
         }
     }
 }
@@ -144,7 +144,7 @@ pub(super) fn deliver(vm: &mut ViewModel, job: ActiveJob, outcome: CallResult) -
             &workspace_id,
             outcome.and_then(|id| id.ok_or_else(|| stopped(ActiveJob::CREATE))),
         ),
-        ActiveJob::Close => vm.active.surface_closed(&vm.workspaces, outcome.map(drop)),
+        ActiveJob::Close { .. } => vm.active.surface_closed(&vm.workspaces, outcome.map(drop)),
     }
 }
 
@@ -187,7 +187,10 @@ mod tests {
                 Ok(None)
             },
         );
-        let mut panics = spawn(&handle, &faults, &notifier, ActiveJob::Close, 1, async {
+        let close = ActiveJob::Close {
+            surface_id: "A1".to_owned(),
+        };
+        let mut panics = spawn(&handle, &faults, &notifier, close, 1, async {
             panic!("secret row text")
         });
         let mut quick = spawn(
