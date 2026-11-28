@@ -75,13 +75,19 @@ fn plain(size: [f32; 2]) -> Harness<'static, CmuxApp> {
 }
 
 /// Runs frames until the UI is at rest and every store call the frames queued has
-/// reported.
+/// reported. A surface create or close in flight keeps the busy spinner turning, so a run
+/// that starts while a call is out may not come to rest; it is tried again once the calls
+/// are done.
 fn settle<S: App>(harness: &mut Harness<'_, S>) {
-    harness.run();
-    if !harness.state().idle() {
+    for _ in 0..8 {
+        if harness.try_run().is_ok() && harness.state().idle() {
+            return;
+        }
         support::wait_until(harness, "the store calls", |h| h.state().idle());
-        harness.run();
     }
+    // Still not at rest: let `run` say why.
+    harness.run();
+    assert!(harness.state().idle(), "store calls still out");
 }
 
 /// The demo app showing ACTIVE for `workspace`, once its first surface is painted and the

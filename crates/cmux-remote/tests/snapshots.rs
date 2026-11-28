@@ -69,13 +69,15 @@ fn active(size: [f32; 2]) -> (Harness<'static, WiredApp>, support::TempDir) {
             .iter()
             .all(|id| unread.contains_key(*id))
     });
-    click(&mut harness, "agent-lab");
+    // Not `click`: its runs would start while ACTIVE's calls are out.
+    harness.get_by_label("agent-lab").click();
     support::wait_until(&mut harness, "the first surface", |h| {
         let active = &h.state().shell().vm.active;
         active.surface.rev > 0
             && active.battery.percent.is_some()
             && h.state().pending_actions() == 0
     });
+    harness.remove_cursor();
     harness.run();
     (harness, dir)
 }
