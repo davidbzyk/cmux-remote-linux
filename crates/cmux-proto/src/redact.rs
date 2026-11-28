@@ -9,6 +9,7 @@ use std::fmt;
 use serde_json::Value;
 
 use crate::diff::DiffOp;
+use crate::history::TerminalHistoryResult;
 use crate::rpc::{RpcRequest, RpcResponse};
 use crate::screen::Screen;
 use crate::wire::{ScreenDiff, ScreenFull};
@@ -61,6 +62,18 @@ impl fmt::Debug for ScreenFull {
             .field("cols", &self.cols)
             .field("rows_count", &self.rows_count)
             .field("cursor", &self.cursor)
+            .finish()
+    }
+}
+
+impl fmt::Debug for TerminalHistoryResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TerminalHistoryResult")
+            .field("surface_id", &self.surface_id)
+            .field("rows", &Rows(self.rows.len()))
+            .field("cols", &self.cols)
+            .field("scrollback_rows", &self.scrollback_rows)
+            .field("truncated", &self.truncated)
             .finish()
     }
 }
@@ -150,16 +163,25 @@ mod tests {
             result: Some(json!({"text": SECRET})),
             error: None,
         };
+        let history = TerminalHistoryResult {
+            surface_id: "s".into(),
+            rows: vec![SECRET.into(), String::new()],
+            cols: 20,
+            scrollback_rows: Some(1),
+            truncated: false,
+        };
         for text in [
             format!("{screen:?}"),
             format!("{full:?}"),
             format!("{diff:?}"),
             format!("{request:?}"),
             format!("{response:?}"),
+            format!("{history:?}"),
         ] {
             assert!(!text.contains(SECRET), "leaked in {text}");
         }
         assert!(format!("{screen:?}").contains("<1 rows>"));
+        assert!(format!("{history:?}").contains("<2 rows>"));
         assert!(format!("{request:?}").contains("surface.send_text"));
         assert!(format!("{response:?}").contains("\"text\""));
     }
