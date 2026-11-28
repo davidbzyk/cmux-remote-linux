@@ -89,16 +89,20 @@
   view on the same live surface; Swift left the terminal showing one surface under
   another's chip.
 - **Tests**: wired tests on `cmux_client::testing::FakeRelay`, which gains `push` (with a
-  test) to send a frame to the app, and now follows only an accepted `surface.subscribe`
-  with the demo screen:
+  test) to send a frame to the app and `answer` (with a test) to set a method's result, and
+  now follows only an accepted `surface.subscribe` with the demo screen:
   - opening ACTIVE subscribes and the `screen.full` push paints the rows;
   - a CMD submit records `surface.send_text` then `surface.send_key`;
   - a LIVE key records `surface.focus` then `surface.send_key`;
   - a second key reaches the relay, after the first, while the first one's reply is held;
   - a chip switch blanks the old rows at once, while another call is out;
   - a `read_text` that returns after a surface switch does not paint;
-  - closing the active surface falls back to the next one through the store;
-  - the battery badge shows the store's battery;
+  - the OK key sends `OK`, then Enter, and stops after a failed send;
+  - closing the active surface falls back to the next one through the store, and closing
+    the middle one shows the next, not the first one left;
+  - a screen push that changes nothing keeps the terminal's selection;
+  - the battery badge shows the store's battery, and a tap shows a new level;
+  - only the saved demo flag shows the `DEMO` badge, not `--demo`;
   - the status line goes Sending…, then Sent, then the failure text;
   - a checksum mismatch asks for `surface.read_text`;
   - a refused subscribe shows the store's error over a blank terminal;
@@ -107,8 +111,8 @@
   - `tests/active.rs` runs on the wired `--demo` app: the layout, composer, chips, LIVE
     field, paste key, selection, drawer and back. The tests that only check the actions a
     view queues run on the plain shell with nothing answering: the LIVE key sends, the
-    paste timing, the battery tap and the internal error banner. Unit tests cover the grid sync (rebuild on a new epoch
-    or store, a diff that keeps the epoch, no work on an unchanged store) and the battery
-    glyph.
+    paste timing, the battery tap and the internal error banner. Unit tests cover the grid
+    sync (rebuild on a new epoch or store, a diff that keeps the epoch, no work on an
+    unchanged store) and the battery glyph.
 - **Out of scope**: the preferred surface set by opening a notification (M5); the artifact
   control and attachments (M6).
