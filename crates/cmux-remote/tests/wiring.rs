@@ -20,7 +20,7 @@ use cmux_remote::theme;
 use cmux_remote::view_model::{ConnectionState, Tab};
 use cmux_remote::wiring::{Launch, WiredApp};
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers};
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use tokio::runtime::Runtime;
@@ -886,6 +886,71 @@ impl Wired {
     }
 }
 
+/// A pointer move with the primary button pressed or released at `pos`.
+fn pointer(wired: &mut Wired, pos: Pos2, pressed: bool) {
+    wired.harness.event(Event::PointerMoved(pos));
+    wired.harness.event(Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    wired.harness.step();
+}
+
+/// A screen push that changes nothing on screen keeps the selection: the grid keeps its
+/// epoch, so the terminal does not dismiss what was selected.
+#[test]
+fn a_selection_survives_a_screen_push_that_changes_nothing() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    wired.click("Selection Lab");
+    wired.wait_until("the selection lab on screen", |w| {
+        w.shows("SF-DEMO-SELECTION") && w.app().pending_actions() == 0
+    });
+    let viewport = wired
+        .harness
+        .get_by(|node| node.author_id() == Some("TerminalViewport"))
+        .rect();
+    let at = |dx: f32| {
+        pos2(
+            viewport.left() + viewport.width() * dx,
+            viewport.top() + viewport.height() * 0.2,
+        )
+    };
+    let (from, to) = (at(0.1), at(0.5));
+    pointer(&mut wired, from, true);
+    let pressed = wired.harness.ctx.input(|input| input.time);
+    while wired.harness.ctx.input(|input| input.time) - pressed < 0.6 {
+        wired.harness.step();
+    }
+    for step in 1..=4u8 {
+        let t = f32::from(step) / 4.0;
+        wired.harness.event(Event::PointerMoved(from.lerp(to, t)));
+        wired.harness.step();
+    }
+    pointer(&mut wired, to, false);
+    wired.settle();
+    let selected = |w: &Wired| {
+        w.harness
+            .get_by(|node| node.author_id() == Some("TerminalViewport"))
+            .value()
+            .unwrap_or_default()
+            .contains("characters selected")
+    };
+    assert!(selected(&wired), "the drag selects");
+
+    let mut frame = demo::screen_full("SF-DEMO-SELECTION").unwrap();
+    frame.rev = wired.active().surface.rev + 1;
+    let rev = frame.rev;
+    wired.relay.push(&PushFrame::ScreenFull(frame));
+    wired.wait_until("the push", |w| w.active().surface.rev == rev);
+    wired.harness.run_steps(2);
+    assert!(wired.shows("SF-DEMO-SELECTION"));
+    assert!(selected(&wired), "the selection survives the push");
+    assert!(wired.has_label("Copy terminal selection"));
+}
+
 #[test]
 fn opening_active_subscribes_and_the_pushed_screen_paints() {
     let mut wired = Wired::start(configured_relay());
@@ -998,6 +1063,40 @@ fn a_live_key_sends_a_key_after_focusing_the_surface() {
         wired.relay.methods()[before..],
         ["surface.focus", "surface.send_key"]
     );
+}
+
+/// `sendOK`: the text `OK`, then Enter, stopping at the first failure.
+#[test]
+fn the_ok_key_sends_ok_then_enter_and_stops_at_a_failure() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let before = wired.relay.methods().len();
+    wired.tap_id("send OK and enter");
+    wired.wait_until("OK and Enter", |w| {
+        w.status() == "Sent enter" && w.app().pending_actions() == 0
+    });
+    assert_eq!(
+        wired.relay.methods()[before..],
+        ["surface.send_text", "surface.focus", "surface.send_key"]
+    );
+    assert_eq!(
+        wired.relay.params_of("surface.send_text").last().unwrap()["text"],
+        "OK"
+    );
+    assert_eq!(
+        wired.relay.params_of("surface.send_key").last().unwrap()["key"],
+        "enter"
+    );
+
+    wired
+        .relay
+        .fail("surface.send_text", "denied", "not allowed");
+    let before = wired.relay.methods().len();
+    wired.tap_id("send OK and enter");
+    wired.wait_until("the failed OK", |w| {
+        w.status() == "denied: not allowed" && w.app().pending_actions() == 0
+    });
+    assert_eq!(wired.relay.methods()[before..], ["surface.send_text"]);
 }
 
 /// Swift starts each key as its own task, and the main actor sends the requests in order
@@ -1191,6 +1290,36 @@ fn a_close_that_returns_after_active_reappeared_leaves_a_live_surface_with_its_c
     let chips = wired.app().shell().vm.workspaces.surfaces("WS-DEMO-1");
     assert!(chips.iter().any(|surface| surface.id == subscribed));
     assert!(wired.shows(&subscribed));
+}
+
+/// Closing the middle surface shows the next one, not the first one left.
+#[test]
+fn closing_the_shown_middle_surface_falls_back_to_the_next_one_not_the_first() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    wired.click("codex");
+    wired.wait_until("codex on screen", |w| {
+        w.shows("SF-DEMO-1B") && w.app().pending_actions() == 0
+    });
+    wired.click("Close surface codex");
+    wired.click("Close codex");
+    wired.wait_until("omx on screen", |w| {
+        w.shows("SF-DEMO-1C") && !w.active().view.surface_action_in_flight
+    });
+    assert_eq!(
+        wired.active().view.active_surface_id.as_deref(),
+        Some("SF-DEMO-1C")
+    );
+    let ids: Vec<String> = wired
+        .app()
+        .shell()
+        .vm
+        .workspaces
+        .surfaces("WS-DEMO-1")
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert_eq!(ids, ["SF-DEMO-1A", "SF-DEMO-1C"]);
 }
 
 /// The store keeps the refusal (`subscriptionError`), the terminal stays blank, and the
