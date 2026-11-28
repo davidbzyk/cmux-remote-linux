@@ -23,10 +23,11 @@ pub struct RenderRun {
     pub attr: AnsiAttr,
     /// First column.
     pub start_column: usize,
-    /// Column count; 0 for a run of combining marks that could not join the previous run.
+    /// Column count; 0 for a run of zero-width scalars that could not join the previous run.
     pub columns: usize,
-    /// Whether later width-1 cells may join this run. Only runs that start with a width-1
-    /// cell (outside a producer width span) accept them.
+    /// Whether later width-1 cells may join this run. It is set when the run starts with a
+    /// width-1 cell, including one that starts a producer width span. A width-1 cell that
+    /// starts a producer span never joins an earlier run.
     pub can_merge_adjacent_cells: bool,
 }
 
@@ -82,6 +83,9 @@ impl RenderRow {
         let mut spans: Vec<ColumnSpan> = Vec::new();
         let mut plain_text = String::new();
         let mut column = 0usize;
+        // Zero-width scalars seen before the first span. Swift drops them from the copy text
+        // (`CellGrid.swift:131`); the port gives them to the first span instead.
+        let mut leading_zero_width = String::new();
 
         for (index, cell) in cells.iter().enumerate() {
             let starts_authoritative_span = authoritative[index].is_some();
@@ -93,14 +97,17 @@ impl RenderRow {
             plain_text.push(cell.character);
 
             if cell_columns == 0 {
-                if let Some(last) = spans.last_mut() {
-                    last.text.push(cell.character);
+                match spans.last_mut() {
+                    Some(last) => last.text.push(cell.character),
+                    None => leading_zero_width.push(cell.character),
                 }
             } else {
                 let start = to_i64(column);
+                let mut text = std::mem::take(&mut leading_zero_width);
+                text.push(cell.character);
                 spans.push(ColumnSpan::new(
                     start..start.saturating_add(to_i64(cell_columns)),
-                    cell.character.to_string(),
+                    text,
                 ));
             }
 

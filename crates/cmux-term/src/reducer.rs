@@ -1,8 +1,8 @@
 //! The selection lifecycle, free of gestures and the clipboard.
 //!
 //! Ported from `TerminalSelectionReducer` and its `Event`, `Effect`, and `Phase` types.
-//! Every gesture event carries the grid epoch it started in; events from an older epoch are
-//! ignored so a late callback cannot act on a screen that has since been replaced.
+//! Every gesture event carries the grid epoch it started in; events from a different epoch
+//! are ignored so a late callback cannot act on a screen that has since been replaced.
 
 use std::fmt;
 
@@ -34,14 +34,15 @@ pub enum SelectionEvent {
         /// The epoch the press began in.
         epoch: GridEpoch,
     },
-    /// The drag moved forward of the anchor.
+    /// The drag moved. The reducer handles `Move` and `Reverse` the same way; the controller
+    /// sends `Reverse` when the new focus is before the anchor and `Move` otherwise.
     Move {
         /// The new focus.
         to: GridPosition,
         /// The epoch the drag began in.
         epoch: GridEpoch,
     },
-    /// The drag moved before the anchor.
+    /// The drag moved to before the anchor. Handled exactly like `Move`.
     Reverse {
         /// The new focus.
         to: GridPosition,

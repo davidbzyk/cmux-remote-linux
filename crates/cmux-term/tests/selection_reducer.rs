@@ -19,7 +19,7 @@ fn epoch(raw: i64) -> GridEpoch {
 fn snapshot(raw_rows: &[&str]) -> SelectionSnapshot {
     let mut grid = CellGrid::new(80, i64::try_from(raw_rows.len()).unwrap());
     for (index, raw) in raw_rows.iter().enumerate() {
-        grid.replace_row(i64::try_from(index).unwrap(), raw);
+        set_row(&mut grid, i64::try_from(index).unwrap(), raw);
     }
     grid.selection_snapshot()
 }
@@ -164,7 +164,7 @@ fn stale_boundary_adjustment_is_ignored() {
 fn boundary_adjustment_preserves_the_immutable_snapshot_text() {
     let e = epoch(1);
     let mut grid = CellGrid::new(8, 1);
-    grid.replace_row(0, "ABCDE");
+    set_row(&mut grid, 0, "ABCDE");
     let immutable = grid.selection_snapshot();
     let mut reducer = SelectionReducer::new(e, 0);
     reducer.reduce(press(immutable.clone(), pos(0, 1), e));
@@ -174,7 +174,7 @@ fn boundary_adjustment_preserves_the_immutable_snapshot_text() {
     });
     reducer.reduce(SelectionEvent::End { epoch: e });
 
-    grid.replace_row(0, "changed");
+    set_row(&mut grid, 0, "changed");
     reducer.reduce(SelectionEvent::OrdinaryRevisionChanged { to: 1 });
     reducer.reduce(adjust(Boundary::End, 4, e));
 
@@ -227,12 +227,12 @@ fn cancel_pinch_and_repeated_interruptions_always_clear() {
 fn ordinary_revision_preserves_immutable_snapshot_and_selection() {
     let e = epoch(1);
     let mut grid = CellGrid::new(4, 1);
-    grid.replace_row(0, "A한B");
+    set_row(&mut grid, 0, "A한B");
     let immutable = grid.selection_snapshot();
     let mut reducer = SelectionReducer::new(e, 7);
     reducer.reduce(press(immutable.clone(), pos(0, 1), e));
 
-    grid.replace_row(0, "changed");
+    set_row(&mut grid, 0, "changed");
     reducer.reduce(SelectionEvent::OrdinaryRevisionChanged { to: 8 });
     reducer.reduce(SelectionEvent::Move {
         to: pos(0, 3),
@@ -274,6 +274,25 @@ fn epoch_change_clears_but_same_and_stale_epoch_events_do_not_corrupt_state() {
     assert!(reducer.selection().is_none());
     assert_eq!(reducer.phase(), SelectionPhase::Idle);
     assert_eq!(reducer.revision(), 0);
+}
+
+/// Fails to compile when a reason is added, so `ALL` and the test below get updated with it.
+fn reason_index(reason: EpochChangeReason) -> usize {
+    match reason {
+        EpochChangeReason::FullSnapshot => 0,
+        EpochChangeReason::Clear => 1,
+        EpochChangeReason::Reset => 2,
+        EpochChangeReason::SurfaceChanged => 3,
+    }
+}
+
+#[test]
+fn all_lists_every_epoch_change_reason_once_in_declaration_order() {
+    let indices: Vec<usize> = EpochChangeReason::ALL
+        .into_iter()
+        .map(reason_index)
+        .collect();
+    assert_eq!(indices, [0, 1, 2, 3]);
 }
 
 #[test]
@@ -377,4 +396,13 @@ fn boundary_observables_end_to_end() {
 #[test]
 fn negative_initial_revision_is_clamped_to_zero() {
     assert_eq!(SelectionReducer::new(GridEpoch::INITIAL, -5).revision(), 0);
+}
+
+/// Replaces one row the way the relay does, with a one-op `screen.diff`.
+fn set_row(grid: &mut CellGrid, y: i64, raw: &str) {
+    grid.apply_diff(&[cmux_proto::DiffOp::Row {
+        y,
+        text: raw.to_owned(),
+    }])
+    .unwrap();
 }

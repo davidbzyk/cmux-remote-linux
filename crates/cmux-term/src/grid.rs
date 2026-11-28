@@ -5,6 +5,7 @@
 //! raw ANSI string, which the screen checksum hashes, and the parsed render row, which the
 //! canvas draws and selection reads.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,13 +17,29 @@ use crate::parser::{AnsiAttr, AnsiCell, parse_limited};
 use crate::render::RenderRow;
 use crate::selection::SelectionSnapshot;
 
-/// The most columns a grid accepts. Larger column counts from the relay are capped here
-/// before anything is sized from them. Real terminals stay far below this.
+/// The most columns a grid accepts. Larger column counts from the relay are capped here, and
+/// the canvas never grows wider than this many columns. Real terminals stay far below it.
+/// A safety guard: Swift has no cap.
 pub const MAX_COLUMNS: usize = 2_048;
 
-/// The most printable scalars parsed from one row. The rest of the row is dropped from the
-/// render row (the raw row keeps it, so the checksum still matches the relay).
+/// The most scalars parsed into cells from one row: every scalar outside an escape sequence
+/// counts, control characters included. The rest of the row is dropped from the render row;
+/// the raw row keeps it, so the checksum still matches the relay. A safety guard: Swift has
+/// no cap.
 pub const MAX_ROW_SCALARS: usize = 4 * MAX_COLUMNS;
+
+/// A full frame (`screen.full` or `surface.read_text`) the grid refuses. The grid is left as
+/// it was; the caller should treat the frame as unusable and ask the relay for a fresh one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FullFrameError {
+    /// `rowsCount` is negative or larger than `MAX_ROWS`. Swift traps on a negative count and
+    /// allocates any positive one.
+    #[error("rowsCount {0} is outside 0..=MAX_ROWS")]
+    RowCount(i64),
+    /// The frame sends more than `MAX_ROWS` rows.
+    #[error("{0} rows exceed MAX_ROWS")]
+    TooManyRows(usize),
+}
 
 static NEXT_EPOCH_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -37,7 +54,9 @@ pub struct CellGrid {
     raw_rows: Vec<String>,
     render_rows: Vec<RenderRow>,
     cols: usize,
-    max_rendered_columns: usize,
+    /// How many rows render to each non-zero column count. The largest key is the widest row,
+    /// which Swift recomputes with a scan of every row.
+    row_widths: BTreeMap<usize, usize>,
     /// The cursor exactly as the relay sent it. It may lie outside the grid (`-1, -1` hides
     /// it); see [`crate::TerminalLayoutPolicy::is_cursor_renderable`].
     pub cursor: CursorPos,
@@ -54,7 +73,7 @@ impl CellGrid {
             raw_rows: vec![String::new(); rows],
             render_rows: vec![RenderRow::default(); rows],
             cols: clamp_count(cols, MAX_COLUMNS),
-            max_rendered_columns: 0,
+            row_widths: BTreeMap::new(),
             cursor: CursorPos::new(0, 0),
             epoch_id: next_epoch_id(),
             epoch_change_reason: EpochChangeReason::FullSnapshot,
@@ -62,14 +81,22 @@ impl CellGrid {
     }
 
     /// A grid holding `screen`, as built after an authoritative `surface.read_text`.
-    pub fn from_screen(screen: &Screen) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FullFrameError::TooManyRows`] when the screen has more than [`MAX_ROWS`]
+    /// rows.
+    pub fn from_screen(screen: &Screen) -> Result<Self, FullFrameError> {
+        if screen.rows.len() > MAX_ROWS {
+            return Err(FullFrameError::TooManyRows(screen.rows.len()));
+        }
         let rows = i64::try_from(screen.rows.len()).unwrap_or(i64::MAX);
         let mut grid = Self::new(screen.cols, rows);
         for (index, row) in (0i64..).zip(&screen.rows) {
             grid.replace_row(index, row);
         }
         grid.cursor = screen.cursor;
-        grid
+        Ok(grid)
     }
 
     /// The column count.
@@ -93,8 +120,14 @@ impl CellGrid {
     }
 
     /// The widest render row's column count.
+    ///
+    /// It is not capped: width-2 glyphs can make a row up to `2 * MAX_ROW_SCALARS` columns
+    /// wide, past [`MAX_COLUMNS`]. That is enough, because the canvas width comes from
+    /// [`crate::TerminalLayoutPolicy::content_columns`], which caps at [`MAX_COLUMNS`].
     pub fn max_rendered_columns(&self) -> usize {
-        self.max_rendered_columns
+        self.row_widths
+            .last_key_value()
+            .map_or(0, |(columns, _)| *columns)
     }
 
     /// Re-parses row `y` into cells. Empty when the row does not exist.
@@ -137,8 +170,8 @@ impl CellGrid {
     }
 
     /// Replaces row `y`, growing the grid when `y` is past the end. A negative `y` is
-    /// ignored, and so is a `y` that would grow the grid past [`MAX_ROWS`].
-    pub fn replace_row(&mut self, y: i64, raw: &str) {
+    /// ignored, as in Swift, and so is a `y` that would grow the grid past [`MAX_ROWS`].
+    pub(crate) fn replace_row(&mut self, y: i64, raw: &str) {
         let Ok(index) = usize::try_from(y) else {
             return;
         };
@@ -156,18 +189,35 @@ impl CellGrid {
     pub fn clear(&mut self) {
         self.raw_rows.iter_mut().for_each(String::clear);
         self.render_rows.fill(RenderRow::default());
-        self.max_rendered_columns = 0;
+        self.row_widths.clear();
         self.start_epoch(EpochChangeReason::Clear);
     }
 
     /// Applies a `screen.full`. The grid is rebuilt (a new lifetime) when the column count or
     /// row count changes, or when the frame sends a different number of rows than its
     /// `rowsCount`; otherwise the rows are replaced in place.
-    pub fn apply_full(&mut self, cols: i64, rows_count: i64, rows: &[String], cursor: CursorPos) {
-        let rows_sent = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FullFrameError`] without touching the grid when `rows_count` is outside
+    /// `0..=MAX_ROWS` or more than [`MAX_ROWS`] rows are sent.
+    pub fn apply_full(
+        &mut self,
+        cols: i64,
+        rows_count: i64,
+        rows: &[String],
+        cursor: CursorPos,
+    ) -> Result<(), FullFrameError> {
+        let row_count = usize::try_from(rows_count)
+            .ok()
+            .filter(|count| *count <= MAX_ROWS)
+            .ok_or(FullFrameError::RowCount(rows_count))?;
+        if rows.len() > MAX_ROWS {
+            return Err(FullFrameError::TooManyRows(rows.len()));
+        }
         if self.cols != clamp_count(cols, MAX_COLUMNS)
-            || self.row_count() != clamp_count(rows_count, MAX_ROWS)
-            || rows_sent != rows_count
+            || self.row_count() != row_count
+            || rows.len() != row_count
         {
             *self = Self::new(cols, rows_count);
         }
@@ -175,6 +225,7 @@ impl CellGrid {
             self.replace_row(index, row);
         }
         self.cursor = cursor;
+        Ok(())
     }
 
     /// Applies a `screen.diff`. Every op is checked first, with the rules of
@@ -196,7 +247,9 @@ impl CellGrid {
             }
         }
         // Rows written since the last clear; `None` until the first clear has blanked them
-        // all. Later clears blank only these, so a frame of many clears stays linear.
+        // all. Later clears blank only these. Every other row is already blank, so the result
+        // is the same as Swift's full clear, and with `row_widths` each blank costs O(log n):
+        // a batch costs time linear in its length plus one pass over the rows.
         let mut written: Option<Vec<usize>> = None;
         for op in ops {
             match op {
@@ -234,15 +287,18 @@ impl CellGrid {
         let new_columns = row.columns;
         raw.clone_into(slot);
         self.render_rows[index] = row;
-        if new_columns >= self.max_rendered_columns {
-            self.max_rendered_columns = new_columns;
-        } else if old_columns == self.max_rendered_columns {
-            self.max_rendered_columns = self
-                .render_rows
-                .iter()
-                .map(|row| row.columns)
-                .max()
-                .unwrap_or(0);
+        if old_columns != new_columns {
+            if old_columns > 0
+                && let Some(count) = self.row_widths.get_mut(&old_columns)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    self.row_widths.remove(&old_columns);
+                }
+            }
+            if new_columns > 0 {
+                *self.row_widths.entry(new_columns).or_insert(0) += 1;
+            }
         }
     }
 
@@ -257,7 +313,7 @@ impl fmt::Debug for CellGrid {
         f.debug_struct("CellGrid")
             .field("cols", &self.cols)
             .field("row_count", &self.raw_rows.len())
-            .field("max_rendered_columns", &self.max_rendered_columns)
+            .field("max_rendered_columns", &self.max_rendered_columns())
             .field("cursor", &self.cursor)
             .field("epoch_id", &self.epoch_id)
             .field("epoch_change_reason", &self.epoch_change_reason)
@@ -267,4 +323,26 @@ impl fmt::Debug for CellGrid {
 
 fn clamp_count(value: i64, max: usize) -> usize {
     usize::try_from(value).map_or(0, |value| value.min(max))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `CellGrid.replaceRow` starts with `guard y >= 0 else { return }`.
+    #[test]
+    fn replace_row_ignores_negative_rows_like_swift() {
+        let mut grid = CellGrid::new(80, 1);
+        grid.replace_row(-1, "y");
+        assert_eq!(grid.raw_rows(), [""]);
+    }
+
+    // Safety guard: Swift grows the grid for any row index.
+    #[test]
+    fn replace_row_never_grows_past_the_row_cap() {
+        let mut grid = CellGrid::new(80, 1);
+        grid.replace_row(i64::try_from(MAX_ROWS).unwrap_or(i64::MAX), "x");
+        grid.replace_row(i64::MAX, "x");
+        assert_eq!(grid.row_count(), 1);
+    }
 }

@@ -6,8 +6,8 @@
 //! glyph instead, and eight media-control symbols that have no text glyph on iOS are swapped
 //! for look-alikes.
 //!
-//! Only render-run text uses this; plain text and copied text keep the source scalars. The
-//! egui renderer may drop U+FE0E at draw time if its fonts lack the selector.
+//! Only render-run text uses this; plain text and copied text keep the source scalars.
+//! Whether the M4 egui renderer (planned) honors U+FE0E with its fonts is not verified.
 
 /// U+FE0E VARIATION SELECTOR-15, which requests text presentation.
 pub const TEXT_PRESENTATION_SELECTOR: char = '\u{FE0E}';
@@ -39,8 +39,9 @@ fn substitution(character: char) -> Option<&'static str> {
     })
 }
 
-/// Geometric shapes, miscellaneous symbols, dingbats, the lower pictograph band, and the BMP
-/// punctuation blocks iOS color-promotes.
+/// The blocks iOS may color-promote: arrows, miscellaneous technical, enclosed alphanumerics,
+/// geometric shapes, miscellaneous symbols, dingbats, miscellaneous symbols and arrows,
+/// miscellaneous symbols and pictographs, emoticons, and transport and map symbols.
 fn may_promote_to_emoji(character: char) -> bool {
     matches!(
         u32::from(character),

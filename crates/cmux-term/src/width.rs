@@ -3,8 +3,8 @@
 //! Ported from `TerminalCellWidth.swift`. The rules are deliberately the iOS ones, not the
 //! East Asian Width tables: a scalar is zero columns when its general category is a
 //! nonspacing mark, an enclosing mark, or a format character; two columns when it falls in
-//! the Swift wide table; otherwise one. Where the relay sends its `?2026` width marker, that
-//! marker wins over these rules (see `RenderRow`).
+//! the Swift wide table; otherwise one. A valid `?2026` width marker from the relay overrides
+//! these widths for the scalars it covers; an invalid one is ignored (see `RenderRow`).
 
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 

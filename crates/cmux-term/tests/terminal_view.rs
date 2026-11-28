@@ -16,14 +16,14 @@ fn pos(row: i64, column: i64) -> GridPosition {
     GridPosition::new(row, column)
 }
 
-fn pt(x: f32, y: f32) -> Point {
+fn pt(x: f64, y: f64) -> Point {
     Point::new(x, y)
 }
 
 fn snapshot(raw_rows: &[&str]) -> SelectionSnapshot {
     let mut grid = CellGrid::new(80, i64::try_from(raw_rows.len()).unwrap());
     for (index, raw) in raw_rows.iter().enumerate() {
-        grid.replace_row(i64::try_from(index).unwrap(), raw);
+        set_row(&mut grid, i64::try_from(index).unwrap(), raw);
     }
     grid.selection_snapshot()
 }
@@ -236,7 +236,9 @@ fn recognized_press_drag_and_explicit_copy_return_exact_snapshot_text() {
     );
     assert!(controller.shows_action_controls());
 
-    assert_eq!(controller.copy_selection().as_deref(), Some("A한B"));
+    let copy = controller.copy_selection().unwrap();
+    assert_eq!(copy.text(), "A한B");
+    assert_eq!(copy.feedback(), SelectionFeedback::CopyCompleted);
     assert_eq!(controller.phase(), SelectionPhase::Idle);
     assert!(controller.selection().is_none());
 }
@@ -523,10 +525,11 @@ fn accessibility_select_all_and_copy_preserve_spaces_and_empty_rows() {
     assert_eq!(controller.selected_character_count(), 8);
 
     let copied = controller.perform_accessibility_action(AccessibilityAction::Copy, &snapshot);
-    assert_eq!(
-        copied,
-        Some(AccessibilityOutcome::Copied("A  \n\n B ".to_owned()))
-    );
+    let Some(AccessibilityOutcome::Copied(copy)) = &copied else {
+        panic!("expected a copy, got {copied:?}");
+    };
+    assert_eq!(copy.text(), "A  \n\n B ");
+    assert_eq!(copy.feedback(), SelectionFeedback::CopyCompleted);
     assert_eq!(
         copied.map(|outcome| outcome.feedback()),
         Some(SelectionFeedback::CopyCompleted)
@@ -538,7 +541,9 @@ fn accessibility_select_all_and_copy_preserve_spaces_and_empty_rows() {
 fn copy_returns_the_text_for_the_caller_to_place_on_the_clipboard() {
     let mut controller = SelectionController::default();
     controller.select_all(&snapshot(&["A  ", "", " B "]));
-    assert_eq!(controller.copy_selection().as_deref(), Some("A  \n\n B "));
+    let copy = controller.copy_selection().unwrap();
+    assert_eq!(copy.feedback(), SelectionFeedback::CopyCompleted);
+    assert_eq!(copy.into_text(), "A  \n\n B ");
     assert_eq!(controller.copy_selection(), None);
 }
 
@@ -566,4 +571,35 @@ fn cursor_rendering_requires_both_coordinates_in_bounds() {
             "{cursor:?}"
         );
     }
+}
+
+#[test]
+fn selected_character_count_counts_grapheme_clusters_like_swift() {
+    let mut controller = SelectionController::default();
+    controller.select_all(&snapshot(&["e\u{301}🇰🇷"]));
+    assert_eq!(controller.selected_character_count(), 2);
+}
+
+// Swift bug fixed in the port: `TerminalSelectionController.swift:44` splits on the
+// `Character` "\n". A row ending in a carriage return joins the line feed into one "\r\n"
+// character, so Swift counts one line for two rows.
+#[test]
+fn a_row_ending_in_a_carriage_return_still_counts_as_its_own_line() {
+    let mut controller = SelectionController::default();
+    controller.select_all(&snapshot(&["A\r", "B"]));
+    assert_eq!(
+        controller.selection().map(Selection::text).as_deref(),
+        Some("A\r\nB")
+    );
+    assert_eq!(controller.selected_line_count(), 2);
+    assert_eq!(controller.selected_character_count(), 3);
+}
+
+/// Replaces one row the way the relay does, with a one-op `screen.diff`.
+fn set_row(grid: &mut CellGrid, y: i64, raw: &str) {
+    grid.apply_diff(&[cmux_proto::DiffOp::Row {
+        y,
+        text: raw.to_owned(),
+    }])
+    .unwrap();
 }

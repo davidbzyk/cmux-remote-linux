@@ -10,14 +10,14 @@ fn pos(row: i64, column: i64) -> GridPosition {
     GridPosition::new(row, column)
 }
 
-fn pt(x: f32, y: f32) -> Point {
+fn pt(x: f64, y: f64) -> Point {
     Point::new(x, y)
 }
 
 fn snapshot(raw_rows: &[&str]) -> SelectionSnapshot {
     let mut grid = CellGrid::new(80, i64::try_from(raw_rows.len()).unwrap());
     for (index, raw) in raw_rows.iter().enumerate() {
-        grid.replace_row(i64::try_from(index).unwrap(), raw);
+        set_row(&mut grid, i64::try_from(index).unwrap(), raw);
     }
     grid.selection_snapshot()
 }
@@ -76,10 +76,10 @@ fn strict_targets_reject_negative_non_finite_and_padding_coordinates() {
         pt(32.0, 8.0),
         pt(24.0, 20.0),
         pt(16.0, 32.0),
-        pt(f32::NAN, 8.0),
-        pt(16.0, f32::NAN),
-        pt(f32::INFINITY, 8.0),
-        pt(16.0, f32::NEG_INFINITY),
+        pt(f64::NAN, 8.0),
+        pt(16.0, f64::NAN),
+        pt(f64::INFINITY, 8.0),
+        pt(16.0, f64::NEG_INFINITY),
     ] {
         assert_eq!(
             geometry.strict_position(point, &snapshot),
@@ -92,7 +92,7 @@ fn strict_targets_reject_negative_non_finite_and_padding_coordinates() {
         None
     );
     assert_eq!(
-        GridGeometry::new(8.0, f32::INFINITY).strict_position(pt(16.0, 8.0), &snapshot),
+        GridGeometry::new(8.0, f64::INFINITY).strict_position(pt(16.0, 8.0), &snapshot),
         None
     );
 }
@@ -178,4 +178,30 @@ fn nearest_selectable_row_prefers_the_upper_row_on_a_tie() {
         geometry.clamped_position(pt(24.0, 20.0), &rows),
         Some(pos(0, 1))
     );
+}
+
+// Swift bug fixed in the port: `TerminalGridGeometry.swift:93-94` measures row distance in
+// `Double`. A drag far below the text clamps to row `Int.max`, where rows 0 and 1 round to
+// the same distance, and the tie picks row 0. The port picks the last row.
+#[test]
+fn a_drag_far_below_the_text_clamps_to_the_last_row() {
+    let snapshot = snapshot(&["A", "B"]);
+    let geometry = GridGeometry::new(8.0, 16.0);
+    assert_eq!(
+        geometry.clamped_position(pt(16.0, 1.0e30), &snapshot),
+        Some(GridPosition::new(1, 0))
+    );
+    assert_eq!(
+        geometry.clamped_position(pt(16.0, -1.0e30), &snapshot),
+        Some(GridPosition::new(0, 0))
+    );
+}
+
+/// Replaces one row the way the relay does, with a one-op `screen.diff`.
+fn set_row(grid: &mut CellGrid, y: i64, raw: &str) {
+    grid.apply_diff(&[cmux_proto::DiffOp::Row {
+        y,
+        text: raw.to_owned(),
+    }])
+    .unwrap();
 }

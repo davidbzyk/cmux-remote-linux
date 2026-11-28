@@ -1,10 +1,13 @@
 //! Bridges selection gestures and actions to the reducer.
 //!
 //! Ported from `TerminalSelectionController`. The iOS controller writes the clipboard and
-//! plays haptics through injected seams. This one returns what happened instead: the copied
-//! text, and a [`SelectionFeedback`] the app may turn into a sound or a visual cue.
+//! plays haptics through injected seams. This one returns what happened instead: a
+//! [`CopyOutcome`] with the copied text, and a [`SelectionFeedback`] wherever iOS plays a
+//! haptic. Both seams are planned for the M4 view.
 
 use std::fmt;
+
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::epoch::{EpochChangeReason, GridEpoch};
 use crate::geometry::{GesturePolicy, GridGeometry, OverlayGeometry, Point};
@@ -30,22 +33,46 @@ pub enum AccessibilityAction {
     Copy,
 }
 
-/// What an accessibility action produced. `Debug` output leaves copied text out.
+/// A completed copy: the text for the clipboard and the feedback iOS plays after writing it
+/// (`TerminalSelectionController.swift:101-102`). `Debug` output leaves the text out.
 #[derive(Clone, PartialEq, Eq, Hash)]
+pub struct CopyOutcome {
+    text: String,
+}
+
+impl CopyOutcome {
+    /// The copied text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The copied text, by value.
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    /// The feedback for a copy: always [`SelectionFeedback::CopyCompleted`].
+    pub fn feedback(&self) -> SelectionFeedback {
+        SelectionFeedback::CopyCompleted
+    }
+}
+
+impl fmt::Debug for CopyOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CopyOutcome")
+            .field("text", &Redacted(&self.text))
+            .field("feedback", &self.feedback())
+            .finish()
+    }
+}
+
+/// What an accessibility action produced.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AccessibilityOutcome {
     /// A selection began.
     SelectionStarted,
-    /// The selection was copied. Put the text on the clipboard.
-    Copied(String),
-}
-
-impl fmt::Debug for AccessibilityOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SelectionStarted => f.write_str("SelectionStarted"),
-            Self::Copied(text) => f.debug_tuple("Copied").field(&Redacted(text)).finish(),
-        }
-    }
+    /// The selection was copied.
+    Copied(CopyOutcome),
 }
 
 impl AccessibilityOutcome {
@@ -53,7 +80,7 @@ impl AccessibilityOutcome {
     pub fn feedback(&self) -> SelectionFeedback {
         match self {
             Self::SelectionStarted => SelectionFeedback::SelectionStarted,
-            Self::Copied(_) => SelectionFeedback::CopyCompleted,
+            Self::Copied(copy) => copy.feedback(),
         }
     }
 }
@@ -97,12 +124,19 @@ impl SelectionController {
         self.phase() == SelectionPhase::Selected && self.selection().is_some()
     }
 
-    /// The number of Unicode scalars selected.
+    /// The number of characters selected, counted as extended grapheme clusters like Swift's
+    /// `String.count`.
     pub fn selected_character_count(&self) -> usize {
-        self.selection().map_or(0, |s| s.text().chars().count())
+        self.selection()
+            .map_or(0, |s| s.text().graphemes(true).count())
     }
 
-    /// The number of lines selected, counting empty ones.
+    /// The number of lines selected, counting empty ones: one more than the number of `\n`
+    /// scalars in the selected text.
+    ///
+    /// Swift splits on the `Character` `"\n"` (`TerminalSelectionController.swift:42-45`).
+    /// When a row ends with a carriage return, the CR and the joining LF form one `"\r\n"`
+    /// character, so Swift counts one line too few. The port splits on the scalar.
     pub fn selected_line_count(&self) -> usize {
         self.selection().map_or(0, |s| s.text().split('\n').count())
     }
@@ -187,12 +221,12 @@ impl SelectionController {
         self.reducer.reduce(SelectionEvent::Cancel);
     }
 
-    /// Copies and dismisses the selection. Returns the text for the caller to put on the
-    /// clipboard; iOS follows a copy with [`SelectionFeedback::CopyCompleted`].
-    pub fn copy_selection(&mut self) -> Option<String> {
+    /// Copies and dismisses the selection. The caller puts the text on the clipboard and then
+    /// gives the feedback, as iOS does on every copy.
+    pub fn copy_selection(&mut self) -> Option<CopyOutcome> {
         let epoch = self.epoch();
         match self.reducer.reduce(SelectionEvent::Copy { epoch }) {
-            Some(SelectionEffect::CopyText(text)) => Some(text),
+            Some(SelectionEffect::CopyText(text)) => Some(CopyOutcome { text }),
             _ => None,
         }
     }

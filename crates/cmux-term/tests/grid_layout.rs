@@ -4,12 +4,12 @@
 
 use cmux_term::{CellGrid, GridLayout, Rect};
 
-const CELL_WIDTH: f32 = 7.0;
-const LINE_HEIGHT: f32 = 12.0;
+const CELL_WIDTH: f64 = 7.0;
+const LINE_HEIGHT: f64 = 12.0;
 
 fn frames(raw: &str, cols: i64) -> (CellGrid, Vec<Rect>) {
     let mut grid = CellGrid::new(cols, 1);
-    grid.replace_row(0, raw);
+    set_row(&mut grid, 0, raw);
     let layout = GridLayout::new(CELL_WIDTH, LINE_HEIGHT);
     let frames = grid.render_rows()[0]
         .runs
@@ -60,7 +60,16 @@ fn wide_glyph_at_row_end_occupies_exactly_two_cells() {
     assert_eq!(wide.min_x(), 2.0 * CELL_WIDTH);
     assert_eq!(wide.width, 2.0 * CELL_WIDTH);
     #[allow(clippy::cast_precision_loss)]
-    let grid_width = grid.cols() as f32 * CELL_WIDTH;
+    let grid_width = grid.cols() as f64 * CELL_WIDTH;
     assert_eq!(wide.max_x(), grid_width);
     assert_adjacent_frames_do_not_overlap(&frames);
+}
+
+/// Replaces one row the way the relay does, with a one-op `screen.diff`.
+fn set_row(grid: &mut CellGrid, y: i64, raw: &str) {
+    grid.apply_diff(&[cmux_proto::DiffOp::Row {
+        y,
+        text: raw.to_owned(),
+    }])
+    .unwrap();
 }

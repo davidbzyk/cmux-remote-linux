@@ -29,7 +29,7 @@ mod width;
 
 pub use color::{AnsiColor, NamedColor, PaletteColor, Rgb, ThemeColor, indexed_color};
 pub use controller::{
-    AccessibilityAction, AccessibilityOutcome, SelectionController, SelectionFeedback,
+    AccessibilityAction, AccessibilityOutcome, CopyOutcome, SelectionController, SelectionFeedback,
 };
 pub use epoch::{EpochChangeReason, GridEpoch};
 pub use geometry::{
@@ -37,7 +37,7 @@ pub use geometry::{
     OverlayGeometry, Point, Rect,
 };
 pub use glyph::{TEXT_PRESENTATION_SELECTOR, text_style_string};
-pub use grid::{CellGrid, MAX_COLUMNS, MAX_ROW_SCALARS};
+pub use grid::{CellGrid, FullFrameError, MAX_COLUMNS, MAX_ROW_SCALARS};
 pub use parser::{AnsiAttr, AnsiCell, SourceGeometry, parse, parse_limited};
 pub use policy::{
     FontMetrics, LEFT_INSET, TOP_INSET, TRAILING_CONTENT_PADDING, TerminalLayoutPolicy,

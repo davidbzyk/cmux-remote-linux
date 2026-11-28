@@ -11,7 +11,9 @@ publish.workspace = true
 
 [dependencies]
 cmux-proto.workspace = true
+thiserror.workspace = true
 unicode-properties.workspace = true
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

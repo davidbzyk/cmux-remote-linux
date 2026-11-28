@@ -1,9 +1,10 @@
 //! ANSI colors and the terminal palette.
 //!
 //! Ported from `ANSIColor` in `ANSIParser.swift` and the color mapping at the end of
-//! `TerminalView.swift`. The eight named colors and indexed colors 0-15 resolve to theme
-//! tokens (Tokyo Night Storm), so the crate names the token and the app's theme supplies the
-//! actual color. Everything else resolves to an exact RGB value.
+//! `TerminalView.swift`. The eight named colors, their bright forms, and indexed colors 0-14
+//! resolve to theme tokens (Tokyo Night Storm), so the crate names the token and the app's
+//! theme supplies the actual color. Indexed color 15 and everything else resolve to an exact
+//! RGB value, as in Swift.
 
 /// An exact 8-bit RGB color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,8 +81,8 @@ impl NamedColor {
 /// A cell's foreground or background color as the row declared it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AnsiColor {
-    /// The terminal default. As a foreground it draws as the terminal text color; as a
-    /// background it is not painted at all.
+    /// The terminal default. As a foreground it resolves to the terminal text color. As a
+    /// background, iOS paints nothing; the M4 view will do the same (planned).
     #[default]
     Default,
     /// A standard color (SGR 30-37, 40-47).
@@ -150,8 +151,9 @@ const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
 /// Resolves a 256-color palette index the way `ANSIColor.indexedColor` does.
 ///
-/// Indices 0-15 are theme tokens (8-15 repeat the accents, 8 is muted, 15 is pure white),
-/// 16-231 are the 6×6×6 color cube, and 232-255 are a gray ramp from 8 to 238.
+/// Indices 0-14 are theme tokens (8 is muted and 9-14 repeat the accents), 15 is exact white
+/// (`255, 255, 255`), 16-231 are the 6×6×6 color cube, and 232-255 are a gray ramp from 8 to
+/// 238.
 pub fn indexed_color(index: u8) -> PaletteColor {
     use ThemeColor::{
         AccentBlue, AccentCyan, AccentGreen, AccentMagenta, AccentRed, AccentYellow, Muted,

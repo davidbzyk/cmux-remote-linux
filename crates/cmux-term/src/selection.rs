@@ -4,8 +4,9 @@
 //! Ported from `TerminalGridPosition`, `TerminalTextRange`, `TerminalColumnSpan`,
 //! `TerminalSelectionRow`, `TerminalSelectionSnapshot`, and `TerminalSelection`. A snapshot is
 //! taken from the grid when a selection starts and never changes afterwards, so later screen
-//! updates cannot alter what the user selected. Positions always name the first column of a
-//! glyph, so either column of a wide glyph selects it once.
+//! updates cannot alter what the user selected. Gesture paths canonicalize a position to the
+//! first column of its glyph, and [`Selection::new`] accepts any column a glyph covers, so
+//! either column of a wide glyph selects it once.
 
 use std::fmt;
 use std::ops::Range;

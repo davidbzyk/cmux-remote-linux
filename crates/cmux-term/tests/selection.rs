@@ -14,7 +14,7 @@ fn render_row(raw: &str) -> RenderRow {
 fn snapshot_with_cols(raw_rows: &[&str], cols: i64) -> SelectionSnapshot {
     let mut grid = CellGrid::new(cols, i64::try_from(raw_rows.len()).unwrap());
     for (index, raw) in raw_rows.iter().enumerate() {
-        grid.replace_row(i64::try_from(index).unwrap(), raw);
+        set_row(&mut grid, i64::try_from(index).unwrap(), raw);
     }
     grid.selection_snapshot()
 }
@@ -43,12 +43,59 @@ fn mixed_width_row_caches_exact_selectable_spans() {
 }
 
 #[test]
-fn touching_either_wide_glyph_column_copies_it_once() {
-    for column in [1, 2] {
-        let selection =
-            Selection::new(snapshot(&["A한B"]), pos(0, column), pos(0, column)).unwrap();
-        assert_eq!(selection.text(), "한");
-    }
+fn touching_the_first_wide_glyph_column_copies_it_once() {
+    let selection = Selection::new(snapshot(&["A한B"]), pos(0, 1), pos(0, 1)).unwrap();
+    assert_eq!(selection.text(), "한");
+}
+
+#[test]
+fn touching_the_second_wide_glyph_column_copies_it_once() {
+    let selection = Selection::new(snapshot(&["A한B"]), pos(0, 2), pos(0, 2)).unwrap();
+    assert_eq!(selection.text(), "한");
+}
+
+#[test]
+fn wide_glyph_edges_select_whole_glyphs_in_either_direction() {
+    let snapshot = snapshot(&["가나다"]);
+    let forward = Selection::new(snapshot.clone(), pos(0, 1), pos(0, 3)).unwrap();
+    assert_eq!(forward.text(), "가나");
+    let reverse = Selection::new(snapshot.clone(), pos(0, 3), pos(0, 1)).unwrap();
+    assert_eq!(reverse.text(), "가나");
+    let middle = Selection::new(snapshot, pos(0, 3), pos(0, 4)).unwrap();
+    assert_eq!(middle.text(), "나다");
+}
+
+#[test]
+fn copy_across_a_glyph_substitution_keeps_the_source_scalars() {
+    let snapshot = snapshot(&["\u{23FA}ok"]);
+    let all = Selection::new(snapshot, pos(0, 0), pos(0, 2)).unwrap();
+    assert_eq!(all.text(), "\u{23FA}ok");
+}
+
+#[test]
+fn copying_a_text_presentation_glyph_leaves_out_the_selector() {
+    let snapshot = snapshot(&["\u{2600}"]);
+    let selection = Selection::new(snapshot, pos(0, 0), pos(0, 0)).unwrap();
+    assert_eq!(selection.text(), "\u{2600}");
+    assert!(!selection.text().contains('\u{FE0E}'));
+}
+
+// Swift bug fixed in the port: `CellGrid.swift:131` drops a zero-width scalar that comes
+// before the row's first span, so it is lost from the copy.
+#[test]
+fn a_leading_zero_width_scalar_is_kept_in_the_copy() {
+    let row = render_row("\u{200B}A");
+    assert_eq!(span_texts(row.selection_row()), ["\u{200B}A"]);
+    assert_eq!(span_columns(row.selection_row()), vec![0..1]);
+    let selection = Selection::new(snapshot(&["\u{200B}A"]), pos(0, 0), pos(0, 0)).unwrap();
+    assert_eq!(selection.text(), "\u{200B}A");
+}
+
+#[test]
+fn a_row_of_only_zero_width_scalars_has_nothing_to_select() {
+    let row = render_row("\u{301}\u{200B}");
+    assert!(row.selection_row().spans().is_empty());
+    assert_eq!(row.plain_text, "\u{301}\u{200B}");
 }
 
 #[test]
@@ -191,9 +238,9 @@ fn reversed_malformed_direct_range_returns_none_after_normalization() {
 #[test]
 fn snapshot_remains_stable_after_the_grid_changes() {
     let mut grid = CellGrid::new(4, 1);
-    grid.replace_row(0, "A한B");
+    set_row(&mut grid, 0, "A한B");
     let immutable = grid.selection_snapshot();
-    grid.replace_row(0, "changed");
+    set_row(&mut grid, 0, "changed");
 
     let selection = Selection::new(immutable, pos(0, 3), pos(0, 1)).unwrap();
     assert_eq!(selection.text(), "한B");
@@ -255,4 +302,13 @@ fn extreme_hand_built_spans_never_overflow() {
     let frames =
         cmux_term::OverlayGeometry::frames(&selection, cmux_term::GridLayout::new(8.0, 16.0));
     assert_eq!(frames.len(), 1);
+}
+
+/// Replaces one row the way the relay does, with a one-op `screen.diff`.
+fn set_row(grid: &mut CellGrid, y: i64, raw: &str) {
+    grid.apply_diff(&[cmux_proto::DiffOp::Row {
+        y,
+        text: raw.to_owned(),
+    }])
+    .unwrap();
 }

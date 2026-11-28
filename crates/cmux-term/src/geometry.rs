@@ -2,7 +2,9 @@
 //!
 //! Ported from `TerminalGridLayout`, `TerminalGridGeometry`,
 //! `TerminalSelectionOverlayGeometry`, and `TerminalSelectionGesturePolicy`. Coordinates are
-//! `f32`, egui's float type; Swift uses `CGFloat`.
+//! `f64`, like Swift's `CGFloat`; the M4 view converts to egui's `f32` when it draws.
+//! `max` and `min` follow Swift's definitions, NaN included, and rectangle edges follow
+//! `CGRect`'s standardized edges for negative sizes.
 
 use crate::epoch::GridEpoch;
 use crate::reducer::SelectionPhase;
@@ -13,14 +15,14 @@ use crate::selection::{Boundary, GridPosition, Selection, SelectionSnapshot};
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point {
     /// Horizontal coordinate.
-    pub x: f32,
+    pub x: f64,
     /// Vertical coordinate.
-    pub y: f32,
+    pub y: f64,
 }
 
 impl Point {
     /// Creates a point.
-    pub const fn new(x: f32, y: f32) -> Self {
+    pub const fn new(x: f64, y: f64) -> Self {
         Self { x, y }
     }
 
@@ -29,22 +31,23 @@ impl Point {
     }
 }
 
-/// An axis-aligned rectangle.
+/// An axis-aligned rectangle with `CGRect` semantics: the edges are those of the standardized
+/// rectangle, so a negative width or height extends left or up from the origin.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rect {
     /// Left edge.
-    pub x: f32,
+    pub x: f64,
     /// Top edge.
-    pub y: f32,
+    pub y: f64,
     /// Width.
-    pub width: f32,
+    pub width: f64,
     /// Height.
-    pub height: f32,
+    pub height: f64,
 }
 
 impl Rect {
     /// Creates a rectangle from its origin and size.
-    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
         Self {
             x,
             y,
@@ -54,37 +57,53 @@ impl Rect {
     }
 
     /// Left edge.
-    pub fn min_x(&self) -> f32 {
-        self.x
+    pub fn min_x(&self) -> f64 {
+        if self.width < 0.0 {
+            self.x + self.width
+        } else {
+            self.x
+        }
     }
 
     /// Right edge.
-    pub fn max_x(&self) -> f32 {
-        self.x + self.width
+    pub fn max_x(&self) -> f64 {
+        if self.width < 0.0 {
+            self.x
+        } else {
+            self.x + self.width
+        }
     }
 
     /// Top edge.
-    pub fn min_y(&self) -> f32 {
-        self.y
+    pub fn min_y(&self) -> f64 {
+        if self.height < 0.0 {
+            self.y + self.height
+        } else {
+            self.y
+        }
     }
 
     /// Bottom edge.
-    pub fn max_y(&self) -> f32 {
-        self.y + self.height
+    pub fn max_y(&self) -> f64 {
+        if self.height < 0.0 {
+            self.y
+        } else {
+            self.y + self.height
+        }
     }
 
     /// Horizontal center.
-    pub fn mid_x(&self) -> f32 {
+    pub fn mid_x(&self) -> f64 {
         self.x + self.width / 2.0
     }
 
     /// Vertical center.
-    pub fn mid_y(&self) -> f32 {
+    pub fn mid_y(&self) -> f64 {
         self.y + self.height / 2.0
     }
 
     /// The rectangle moved by `dx`, `dy`.
-    pub fn offset_by(self, dx: f32, dy: f32) -> Self {
+    pub fn offset_by(self, dx: f64, dy: f64) -> Self {
         Self::new(self.x + dx, self.y + dy, self.width, self.height)
     }
 
@@ -98,7 +117,7 @@ impl Rect {
     }
 
     /// Whether the two rectangles overlap with positive area. Rectangles that only touch do
-    /// not intersect.
+    /// not intersect; that edge case is not verified against `CGRect.intersects`.
     pub fn intersects(&self, other: &Rect) -> bool {
         self.min_x() < other.max_x()
             && other.min_x() < self.max_x()
@@ -111,14 +130,14 @@ impl Rect {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GridLayout {
     /// Width of one column.
-    pub cell_width: f32,
+    pub cell_width: f64,
     /// Height of one row.
-    pub line_height: f32,
+    pub line_height: f64,
 }
 
 impl GridLayout {
     /// Creates a layout from font metrics.
-    pub const fn new(cell_width: f32, line_height: f32) -> Self {
+    pub const fn new(cell_width: f64, line_height: f64) -> Self {
         Self {
             cell_width,
             line_height,
@@ -127,12 +146,12 @@ impl GridLayout {
 
     /// The frame of `columns` cells starting at `start_column` on `row`, relative to the
     /// grid's top-left corner.
-    #[allow(clippy::cast_precision_loss)] // grid coordinates are capped far below 2^24
+    #[allow(clippy::cast_precision_loss)] // the same rounding as Swift's CGFloat(Int)
     pub fn frame(&self, start_column: i64, columns: i64, row: i64) -> Rect {
         Rect::new(
-            start_column as f32 * self.cell_width,
-            row as f32 * self.line_height,
-            columns as f32 * self.cell_width,
+            start_column as f64 * self.cell_width,
+            row as f64 * self.line_height,
+            columns as f64 * self.cell_width,
             self.line_height,
         )
     }
@@ -149,9 +168,9 @@ pub struct GridGeometry {
     /// Where the grid's first cell starts on the canvas.
     pub origin: Point,
     /// Width of one column.
-    pub cell_width: f32,
+    pub cell_width: f64,
     /// Height of one row.
-    pub line_height: f32,
+    pub line_height: f64,
 }
 
 impl GridGeometry {
@@ -159,12 +178,12 @@ impl GridGeometry {
     pub const CANVAS_ORIGIN: Point = Point::new(16.0, 8.0);
 
     /// Geometry with the default canvas origin.
-    pub const fn new(cell_width: f32, line_height: f32) -> Self {
+    pub const fn new(cell_width: f64, line_height: f64) -> Self {
         Self::with_origin(Self::CANVAS_ORIGIN, cell_width, line_height)
     }
 
     /// Geometry with a custom origin.
-    pub const fn with_origin(origin: Point, cell_width: f32, line_height: f32) -> Self {
+    pub const fn with_origin(origin: Point, cell_width: f64, line_height: f64) -> Self {
         Self {
             origin,
             cell_width,
@@ -221,28 +240,32 @@ impl GridGeometry {
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // range checked first
-fn strict_index(value: f32, stride: f32) -> Option<i64> {
+fn strict_index(value: f64, stride: f64) -> Option<i64> {
     let quotient = (value / stride).floor();
-    (quotient.is_finite() && quotient >= i64::MIN as f32 && quotient < i64::MAX as f32)
+    (quotient.is_finite() && quotient >= i64::MIN as f64 && quotient < i64::MAX as f64)
         .then_some(quotient as i64)
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // range checked first
-fn clamped_index(value: f32, stride: f32) -> Option<i64> {
+fn clamped_index(value: f64, stride: f64) -> Option<i64> {
     let quotient = (value / stride).floor();
     if !quotient.is_finite() {
         return None;
     }
-    if quotient <= i64::MIN as f32 {
+    if quotient <= i64::MIN as f64 {
         return Some(i64::MIN);
     }
-    if quotient >= i64::MAX as f32 {
+    if quotient >= i64::MAX as f64 {
         return Some(i64::MAX);
     }
     Some(quotient as i64)
 }
 
 /// The closest row with selectable text; ties go to the upper row.
+///
+/// Swift measures the distance in `Double` (`TerminalGridGeometry.swift:93-94`). Past 2^53
+/// rows away, nearby rows round to the same distance and the tie picks the first row, so a
+/// drag far below the text selected up to row 0. The port measures the distance exactly.
 fn nearest_selectable_row(target: i64, snapshot: &SelectionSnapshot) -> Option<i64> {
     (0i64..)
         .zip(snapshot.rows())
@@ -365,23 +388,24 @@ impl GesturePolicy {
     /// How long a press must last to start a selection.
     pub const MINIMUM_PRESS_DURATION_SECS: f64 = 0.4;
     /// How far a press may move and still count as a press.
-    pub const MAXIMUM_PRESS_DISTANCE: f32 = 12.0;
+    pub const MAXIMUM_PRESS_DISTANCE: f64 = 12.0;
     /// The drag distance before a handle drag starts.
-    pub const MINIMUM_DRAG_DISTANCE: f32 = 0.0;
+    pub const MINIMUM_DRAG_DISTANCE: f64 = 0.0;
     /// The drawn handle ring's diameter.
-    pub const VISIBLE_HANDLE_DIAMETER: f32 = 12.0;
+    pub const VISIBLE_HANDLE_DIAMETER: f64 = 12.0;
     /// The drawn handle ring's outline width.
-    pub const VISIBLE_HANDLE_OUTLINE_WIDTH: f32 = 2.0;
+    pub const VISIBLE_HANDLE_OUTLINE_WIDTH: f64 = 2.0;
     /// The handle's hit target.
-    pub const HANDLE_HIT_DIAMETER: f32 = 44.0;
+    pub const HANDLE_HIT_DIAMETER: f64 = 44.0;
 
     /// Scrolling stays enabled except while a selection drag is in progress.
     pub fn allows_scrolling(phase: SelectionPhase) -> bool {
         phase != SelectionPhase::Selecting
     }
 
-    /// The handle's hit frame, clamped inside `visible`. `None` when the drawn ring is fully
-    /// outside `visible`.
+    /// The handle's 44-point hit frame, clamped inside `visible` on each axis. On an axis where
+    /// `visible` is shorter than 44 points, the frame is centered on `visible` instead. `None`
+    /// when the drawn ring is fully outside `visible`.
     pub fn bounded_hit_frame(visible_center: Point, visible: Rect) -> Option<Rect> {
         let side = Self::VISIBLE_HANDLE_DIAMETER;
         let ring = Rect::new(
@@ -398,12 +422,12 @@ impl GesturePolicy {
         let (min_x, max_x) = (visible.min_x(), visible.max_x() - side);
         let (min_y, max_y) = (visible.min_y(), visible.max_y() - side);
         let x = if min_x <= max_x {
-            (visible_center.x - half).max(min_x).min(max_x)
+            swift_min(swift_max(visible_center.x - half, min_x), max_x)
         } else {
             visible.mid_x() - half
         };
         let y = if min_y <= max_y {
-            (visible_center.y - half).max(min_y).min(max_y)
+            swift_min(swift_max(visible_center.y - half, min_y), max_y)
         } else {
             visible.mid_y() - half
         };
@@ -417,18 +441,23 @@ impl GesturePolicy {
         end_center: Point,
         bounds: Rect,
     ) -> Option<Boundary> {
-        [(Boundary::Start, start_center), (Boundary::End, end_center)]
-            .into_iter()
-            .filter_map(|(boundary, center)| {
-                let hit = Self::bounded_hit_frame(center, bounds)?;
-                hit.contains(point).then(|| {
-                    let dx = point.x - center.x;
-                    let dy = point.y - center.y;
-                    (boundary, dx * dx + dy * dy)
-                })
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(boundary, _)| boundary)
+        let mut best: Option<(Boundary, f64)> = None;
+        for (boundary, center) in [(Boundary::Start, start_center), (Boundary::End, end_center)] {
+            let Some(hit) = Self::bounded_hit_frame(center, bounds) else {
+                continue;
+            };
+            if !hit.contains(point) {
+                continue;
+            }
+            let dx = point.x - center.x;
+            let dy = point.y - center.y;
+            let distance = dx * dx + dy * dy;
+            // `min(by: <)` keeps the first of equal candidates.
+            if best.is_none_or(|(_, smallest)| distance < smallest) {
+                best = Some((boundary, distance));
+            }
+        }
+        best.map(|(boundary, _)| boundary)
     }
 }
 
@@ -527,6 +556,16 @@ impl BoundaryDragSession {
             self.reference_visual_center.y + translation.y - self.reference_translation.y,
         )
     }
+}
+
+/// Swift's `max(_:_:)`: `y >= x ? y : x`.
+pub(crate) fn swift_max(x: f64, y: f64) -> f64 {
+    if y >= x { y } else { x }
+}
+
+/// Swift's `min(_:_:)`: `y < x ? y : x`.
+pub(crate) fn swift_min(x: f64, y: f64) -> f64 {
+    if y < x { y } else { x }
 }
 
 fn to_i64(value: usize) -> i64 {
