@@ -26,9 +26,10 @@ use crate::rpc::{RpcCallError, RpcDispatch, require_ok, unwrap_result};
 use crate::util::{BoxFuture, ChangeNotifier, lock};
 
 /// The status a send ends on when it stops before finishing: it panicked, or the runtime
-/// is shutting down. Worded as the app's internal-error banner.
+/// is shutting down. The internal-error banner's words for a stopped terminal send, which
+/// the app checks.
 pub const SEND_STOPPED: &str =
-    "internal error: the send stopped unexpectedly. Restart cmux-remote.";
+    "internal error: a terminal send stopped unexpectedly. Restart cmux-remote.";
 
 /// How many lines of history a subscription asks for.
 pub const DEFAULT_SUBSCRIPTION_LINES: usize = 120;

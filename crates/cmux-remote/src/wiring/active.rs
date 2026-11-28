@@ -169,6 +169,15 @@ mod tests {
         }
     }
 
+    /// A send that stops reads the same on the status line (the store's) and the banner.
+    #[test]
+    fn a_stopped_send_reads_the_same_on_the_status_line_and_the_banner() {
+        assert_eq!(
+            cmux_client::stores::SEND_STOPPED,
+            stopped(ActiveJob::Input.what())
+        );
+    }
+
     /// Each call runs alone: one whose reply is out holds up no other, and one that panics
     /// reports the banner's words and stops no other.
     #[test]
