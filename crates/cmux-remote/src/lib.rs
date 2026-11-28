@@ -13,6 +13,7 @@ pub mod cli;
 pub mod fonts;
 pub mod icons;
 pub mod layout;
+pub mod logging;
 pub mod theme;
 pub mod view_model;
 pub mod views;

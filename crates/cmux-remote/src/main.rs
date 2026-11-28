@@ -24,6 +24,7 @@ fn main() -> ExitCode {
 }
 
 fn run_app(options: Options) -> ExitCode {
+    cmux_remote::logging::install();
     match cmux_remote::app::run(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
