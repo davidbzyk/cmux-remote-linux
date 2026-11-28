@@ -453,6 +453,22 @@ fn renaming_emits_the_new_title_and_disables_the_card() {
 }
 
 #[test]
+fn a_long_error_wraps_inside_the_window() {
+    // `Text(workspaceActionError).lineLimit(3)` (WorkspaceListView.swift:52-54) wraps.
+    let mut harness = local(NARROW);
+    let error = "denied: ".to_owned() + &"the relay refused this request ".repeat(4);
+    harness.state_mut().vm.workspace_activity.action_error = Some(error.clone());
+    harness.run();
+    let banner = harness.get_by_label(&error).rect();
+    assert!(
+        banner.max.x <= NARROW,
+        "the banner runs to x = {}",
+        banner.max.x
+    );
+    assert!(banner.height() > 20.0, "the banner did not wrap");
+}
+
+#[test]
 fn closing_asks_first_then_emits() {
     let mut harness = queued(WIDE);
     harness.get_by_label("Close workspace study-bot").click();

@@ -586,8 +586,10 @@ pub(crate) fn error_banner(ui: &mut Ui, error: &str) {
                 theme::ACCENT_RED,
                 ui.available_width(),
             );
+            // `.lineLimit(3)`. A label in a horizontal row extends by default, so ask for
+            // wrapping or a long error widens the whole page.
             job.wrap.max_rows = 3;
-            ui.label(job);
+            ui.add(egui::Label::new(job).wrap());
         });
     });
 }
