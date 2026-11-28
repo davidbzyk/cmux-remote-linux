@@ -51,8 +51,9 @@
   close frame without a code reports 1005, as URLSession does.
 - **RPC**: string ids, a 10 s deadline per call, a dropped call frees its slot, late
   responses are ignored, push frames go to one handler.
-- **Open sequence**: hello, remote-file init (M6 seam), resubscribe the active surface,
-  `workspace.list` plus `surface.list` per workspace, `host.battery`.
+- **Open sequence**: hello, remote-file init (M6 seam; iOS calls `host.capabilities` there,
+  the port's `NoRemoteFiles` does not yet), resubscribe the active surface, `workspace.list`
+  plus `surface.list` per workspace, `host.battery`.
 - **Stores**: the Swift rules, including the focus gate before every key, newest selection
   wins, frames for a released or rejected surface are dropped, and a checksum mismatch asks
   for `surface.read_text`. The notification inbox keeps 200 records, de-duplicates banners
@@ -60,7 +61,8 @@
 - **App controller** (`app::AppController`): bootstrap once, refusing an empty or
   non-Tailscale host; swap in the stores a session or demo mode builds; map auth failures and
   close codes to the Swift banner texts; reconnect; unpair (wipe, then revoke on the relay,
-  reporting the step that failed; a bootstrap queued before it never re-pairs);
+  reporting the step that failed; the wipe clears both credential backends; a bootstrap
+  queued before it, or a session built while it starts, never re-pairs);
   the test notification with its relay round trip; demo bootstrap with the inbox filled after
   1.5 s. Its methods return at once and run on the tokio runtime handle the app passes in.
 - **Settings** (`config`): a TOML file under `$XDG_CONFIG_HOME/cmux-remote/` replaces
@@ -68,7 +70,8 @@
   `--demo` or the saved demo flag start demo mode. `CMUX_FAKE_RELAY=1` or
   `--cmux-fake-relay` start it too, unless `CMUX_REAL_RELAY=1` or `--cmux-real-relay` opts
   out; that opt-out covers only the fake relay, not `--demo` or the saved flag. A settings
-  file that cannot be parsed is reported and kept as `config.toml.bad` on the next save.
+  file that cannot be parsed is reported and kept on the next save as `config.toml.bad`, or
+  the first free `config.toml.bad.N` when an earlier bad copy exists.
 
 ## Divergences
 

@@ -217,22 +217,27 @@ The `key` param of `surface.send_key` is modifiers in canonical order
 
 ## Open sequence
 
-On every connect and reconnect, the client:
+On every connect and reconnect, the iOS client:
 
 1. sends the hello,
-2. resubscribes the active surface (`surface.subscribe`, `surface.focus`, `surface.read_text`),
-3. calls `workspace.list`, then `surface.list` for each workspace,
-4. calls `host.battery`.
+2. connects the remote-file features, which calls `host.capabilities`,
+3. resubscribes the active surface (`surface.subscribe`, `surface.focus`, `surface.read_text`),
+4. calls `workspace.list`, then `surface.list` for each workspace,
+5. calls `host.battery`.
 
-No client calls `host.capabilities` on open. Separately, the Linux client sends
-`host.capabilities` every 30 s while the socket is open, as a liveness probe; a probe that
-times out forces a reconnect.
+The Linux client runs the same steps in the same order. Step 2 goes through its
+`RemoteFilesHook`, which is `NoRemoteFiles` until the remote-file features land in M6
+(planned), so it does not call `host.capabilities` on open yet. Separately, the Linux client
+sends `host.capabilities` every 30 s while the socket is open, as a liveness probe; a probe
+that times out forces a reconnect.
 
 Reconnects back off 1, 2, 4, 8, 16, then 30 seconds. Before each attempt, the client checks its
 credential with `GET /v1/devices/me`. Requests queued while disconnected are sent after the
 reconnect. The Linux client first withdraws any whose call already ended (timed out after
 10 s, dropped, or failed), so a request the caller gave up on never runs late; iOS sends
-them all.
+them all. Only queued requests are guaranteed withdrawn: a request whose write is already
+under way when its call ends can still reach the relay. If that write fails, the request is
+dropped instead of being queued again.
 
 ## Known relay limits
 
