@@ -405,7 +405,7 @@ impl SurfaceStore {
 
     /// Pins cmux's pane focus to the surface on screen, so key input lands there and not
     /// wherever the desktop window last focused. Errors are ignored.
-    pub async fn focus_current_surface(&self) {
+    async fn focus_current_surface(&self) {
         let Some((workspace_id, surface_id)) = self.selection() else {
             return;
         };

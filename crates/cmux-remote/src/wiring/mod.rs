@@ -6,8 +6,9 @@
 //! the shell's view model, draws the shell, then runs the actions the shell queued. Async
 //! actions run on the tokio runtime and report through a `oneshot` that the next frames poll
 //! with `try_recv`. ACTIVE's calls start on the UI thread in the order the view made them,
-//! and each runs on its own task (`active`). Settings are saved by a background writer. A task that panics raises the internal-error banner. See
-//! `docs/specs/0005-wiring.md` and `docs/specs/0006-active-wiring.md`.
+//! and each runs on its own task (`active`). Settings are saved by a background writer. A task
+//! that panics raises the internal-error banner. See `docs/specs/0005-wiring.md` and
+//! `docs/specs/0006-active-wiring.md`.
 
 mod active;
 mod faults;
@@ -25,10 +26,9 @@ use cmux_client::stores::{ConnectionState, SurfaceStore};
 use eframe::egui::{self, Ui};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
-use tokio::sync::oneshot::error::TryRecvError;
 
 use active::{ActiveJob, ActivePending, CallResult};
-use faults::{Faults, StartupGate, stopped};
+use faults::{Faults, StartupGate, take_outcome};
 use writer::{ConfigWriter, SaveReport};
 
 use crate::active_state::TerminalSurface;
@@ -274,9 +274,12 @@ impl Wiring {
     /// Copies the store snapshots, the writer's report and the fault banner into `vm`.
     fn sync(&mut self, vm: &mut ViewModel) {
         let stores = self.controller.stores();
-        stores
-            .workspace
-            .read(|state| vm.workspaces.clone_from(state));
+        // Copied only when it changed: a clone of every row would allocate on each frame.
+        stores.workspace.read(|state| {
+            if vm.workspaces != *state {
+                vm.workspaces.clone_from(state);
+            }
+        });
         stores.notifications.read(|state| vm.inbox.copy_from(state));
         copy_surface(
             &mut self.synced_surface,
@@ -303,16 +306,10 @@ impl Wiring {
     /// Finishes every action whose result has arrived.
     fn poll(&mut self, shell: &mut CmuxApp) {
         for mut pending in std::mem::take(&mut self.pending) {
-            let outcome = match pending.result.try_recv() {
-                Ok(outcome) => outcome,
-                Err(TryRecvError::Empty) => {
-                    self.pending.push(pending);
-                    continue;
-                }
-                // The reporting task ended without a result: the runtime is shutting down.
-                Err(TryRecvError::Closed) => Err(stopped(pending.kind.what())),
-            };
-            self.finish(shell, pending.kind, pending.appearance, outcome);
+            match take_outcome(&mut pending.result, pending.kind.what()) {
+                Some(outcome) => self.finish(shell, pending.kind, pending.appearance, outcome),
+                None => self.pending.push(pending),
+            }
         }
         for mut pending in std::mem::take(&mut self.active_pending) {
             match pending.take() {

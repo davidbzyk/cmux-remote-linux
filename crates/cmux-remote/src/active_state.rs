@@ -155,7 +155,11 @@ impl TerminalSurface {
         self.rev = state.rev;
         self.subscription_error
             .clone_from(&state.subscription_error);
-        self.input_status.clone_from(&state.input_status);
+        // Copied only when it changed: a derived `clone_from` would allocate the status text on
+        // every frame.
+        if self.input_status != state.input_status {
+            self.input_status = state.input_status.clone();
+        }
         let source = SyncedScreen::of(state);
         let applied = match self.synced {
             Some(shown) if shown == source => return,
@@ -239,6 +243,19 @@ fn fallback_surface<'a>(surface_id: &str, surfaces: &'a [SurfaceRow]) -> Option<
     } else {
         Some(candidate)
     }
+}
+
+/// The surface a close shows once the list is refreshed (`nextSurface`): the fallback the
+/// close worked out, if the list still has it, else the first surface.
+fn surface_after_close<'a>(
+    workspaces: &'a WorkspacesState,
+    workspace_id: &str,
+    fallback_id: Option<&str>,
+) -> Option<&'a SurfaceRow> {
+    let refreshed = workspaces.surfaces(workspace_id);
+    fallback_id
+        .and_then(|id| refreshed.iter().find(|s| s.id == id))
+        .or_else(|| refreshed.first())
 }
 
 /// Where a flow waiting on `refreshSurfaces` picks up.
@@ -545,12 +562,11 @@ impl ActiveState {
             self.view.release_on_unsubscribe = true;
         }
         if close.closing_active_surface {
-            let refreshed = workspaces.surfaces(&close.workspace_id);
-            let next = close
-                .fallback_id
-                .as_deref()
-                .and_then(|id| refreshed.iter().find(|s| s.id == id))
-                .or_else(|| refreshed.first());
+            let next = surface_after_close(
+                workspaces,
+                &close.workspace_id,
+                close.fallback_id.as_deref(),
+            );
             if let Some(next) = next {
                 self.preferred_surface_id = None;
                 self.show(&close.workspace_id, &next.id, &mut actions);
@@ -584,13 +600,11 @@ impl ActiveState {
         actions.push(UiAction::UnsubscribeSurface {
             surface_id: surface_id.to_owned(),
         });
-        let refreshed = workspaces.surfaces(&close.workspace_id);
-        let next = close
-            .fallback_id
-            .as_deref()
-            .and_then(|id| refreshed.iter().find(|s| s.id == id))
-            .or_else(|| refreshed.first());
-        match next {
+        match surface_after_close(
+            workspaces,
+            &close.workspace_id,
+            close.fallback_id.as_deref(),
+        ) {
             Some(next) => {
                 self.preferred_surface_id = None;
                 self.show(&close.workspace_id, &next.id, &mut actions);
@@ -796,8 +810,7 @@ impl ActiveState {
             .or_else(|| surfaces.first());
         match first {
             Some(first) => {
-                let first = first.id.clone();
-                self.show(workspace_id, &first, actions);
+                self.show(workspace_id, &first.id, actions);
                 true
             }
             None => {

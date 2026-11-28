@@ -64,11 +64,6 @@ pub struct ActiveUi {
 }
 
 impl ActiveUi {
-    /// Whether the close confirmation is up.
-    pub fn dialog_open(&self) -> bool {
-        self.pending_close.is_some()
-    }
-
     /// The terminal's state, once the terminal has been drawn.
     pub fn terminal(&self) -> Option<&TerminalUi> {
         self.terminal.as_ref()
@@ -97,8 +92,7 @@ pub fn show(
 ) -> Option<ActiveEvent> {
     let interactive = ui.is_enabled();
     if interactive {
-        let changes = vm.active.observe(&vm.workspaces);
-        actions.extend(changes);
+        actions.extend(vm.active.observe(&vm.workspaces));
     }
     let screen = ui.max_rect();
     let size_class = SizeClass::from_width(screen.width());
@@ -321,10 +315,10 @@ fn header(
         bottom = surface_rows(ui, vm, state, &workspace_id, chips, actions);
     }
     // Linux: a background task panicked.
-    if let Some(error) = vm.internal_error.clone() {
+    if let Some(error) = &vm.internal_error {
         error_line(
             ui,
-            &error,
+            error,
             (left, right),
             bottom + HEADER_STACK_SPACING,
             "InternalErrorBanner",
@@ -361,10 +355,10 @@ fn surface_rows(
         None => {}
     }
 
-    match vm.active.view.surface_action_error.clone() {
+    match &vm.active.view.surface_action_error {
         Some(error) => error_line(
             ui,
-            &error,
+            error,
             (chips.left(), chips.right()),
             chips.bottom() + HEADER_STACK_SPACING,
             "SurfaceActionError",

@@ -10,6 +10,8 @@ use std::sync::Arc;
 use cmux_client::ChangeNotifier;
 use cmux_client::stores::{ConnectionState, WorkspaceStore};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -20,6 +22,19 @@ const INTERNAL_ERROR: &str = "internal error";
 /// banner's words, which a screen also shows for its own call.
 pub(crate) fn stopped(what: &str) -> String {
     format!("{INTERNAL_ERROR}: {what} stopped unexpectedly. Restart cmux-remote.")
+}
+
+/// Takes a call's result once it has been sent. A reporting task that ended without sending
+/// one, because it panicked or the runtime is shutting down, reads as [`stopped`].
+pub(crate) fn take_outcome<T>(
+    result: &mut oneshot::Receiver<Result<T, String>>,
+    what: &str,
+) -> Option<Result<T, String>> {
+    match result.try_recv() {
+        Ok(outcome) => Some(outcome),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Closed) => Some(Err(stopped(what))),
+    }
 }
 
 /// Records background tasks that panicked, for the internal-error banner. Cheap to clone.
@@ -43,7 +58,7 @@ impl Faults {
     }
 
     /// Logs that `what` panicked and raises the banner.
-    pub(crate) fn report(&self, what: &str) {
+    fn report(&self, what: &str) {
         log::error!("{what} panicked");
         self.banner.send_replace(Some(stopped(what)));
         self.notifier.notify();

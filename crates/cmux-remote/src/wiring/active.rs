@@ -14,9 +14,8 @@ use std::future::Future;
 use cmux_client::ChangeNotifier;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
-use tokio::sync::oneshot::error::TryRecvError;
 
-use super::faults::{Faults, stopped};
+use super::faults::{Faults, stopped, take_outcome};
 use crate::view_model::{TypedText, UiAction, ViewModel};
 
 /// What an ACTIVE call returns: the new surface's id for a create, nothing for the others.
@@ -43,7 +42,7 @@ pub(super) enum ActiveJob {
 
 impl ActiveJob {
     /// What a create is, for the internal-error banner.
-    pub(super) const CREATE: &'static str = "a surface create";
+    const CREATE: &'static str = "a surface create";
 
     /// What the call is, for the internal-error banner.
     fn what(&self) -> &'static str {
@@ -71,11 +70,7 @@ impl ActivePending {
     /// The result, once the call has returned. A call that ended without one, because it
     /// panicked or the runtime is shutting down, reports the banner's message.
     pub(super) fn take(&mut self) -> Option<CallResult> {
-        match self.result.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Closed) => Some(Err(stopped(self.job.what()))),
-        }
+        take_outcome(&mut self.result, self.job.what())
     }
 }
 

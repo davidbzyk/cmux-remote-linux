@@ -10,9 +10,9 @@
 //! instead of a quiet success. An accepted `surface.subscribe` is followed by the demo
 //! surface's `screen.full`, as the relay starts streaming. Each request is noted as it
 //! arrives, before any answer ([`FakeRelay::methods`]). A test can make a method fail or
-//! give it an answer, hold a method, one call, or the registration or the revoke until it releases it, have the
-//! relay refuse registration with `403`, refuse the revoke, or push a frame to every open
-//! socket.
+//! give it an answer, hold a method, one call, or the registration or the revoke until it
+//! releases it, have the relay refuse registration with `403`, refuse the revoke, or push a
+//! frame to every open socket.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -332,14 +332,14 @@ impl WsConnection for MemoryConnection {
             let incoming = self.incoming_tx.clone();
             tokio::spawn(async move {
                 let (reply, holds) = relay.answer(&id, &method, params.clone()).await;
-                // A relay streams only a surface it subscribed.
                 let accepted = serde_json::from_str::<Value>(&reply)
                     .is_ok_and(|reply| reply.get("ok") == Some(&Value::Bool(true)));
-                let screen = (method == "surface.subscribe" && accepted)
-                    .then(|| params.get("surface_id").and_then(Value::as_str))
-                    .flatten()
-                    .and_then(demo::screen_full)
-                    .and_then(|frame| serde_json::to_string(&PushFrame::ScreenFull(frame)).ok());
+                // A relay streams only a surface it subscribed.
+                let screen = if method == "surface.subscribe" && accepted {
+                    screen_after_subscribe(&params)
+                } else {
+                    None
+                };
                 let _replying = lock(&replies);
                 let _ = incoming.send(reply);
                 if let Some(screen) = screen {
@@ -378,6 +378,13 @@ fn request(text: &str) -> Option<(String, String, Value)> {
     let method = value.get("method")?.as_str()?.to_owned();
     let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
     Some((id, method, params))
+}
+
+/// The `screen.full` the relay sends after a subscribe that names a demo surface.
+fn screen_after_subscribe(params: &Value) -> Option<String> {
+    let surface_id = params.get("surface_id")?.as_str()?;
+    let frame = demo::screen_full(surface_id)?;
+    serde_json::to_string(&PushFrame::ScreenFull(frame)).ok()
 }
 
 impl Relay {
@@ -661,7 +668,6 @@ mod tests {
         .await;
     }
 
-    /// The texts a socket receives for one `surface.subscribe`, up to a pause.
     /// A socket to `relay`, with callbacks that do nothing.
     async fn socket(relay: &FakeRelay) -> Arc<dyn WsConnection> {
         let on_open: OpenCallback = Arc::new(|| Box::pin(async {}));
