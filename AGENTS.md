@@ -53,7 +53,11 @@ them use `cmux-proto`.
   raw hex values. Add the token first. See [DESIGN.md](DESIGN.md).
 - **Small diffs.** One feature per pull request. Imperative, sentence-case commit subject
   with no prefix, and a body that explains why.
-- **Branches only.** After the baseline commit, never commit to `main` directly. Work in a
-  git worktree at `.worktrees/<slug>` on its own branch and open a pull request.
+- **Branches only.** After the baseline commit, never commit to `main` directly. Until the
+  first public release the repository is local only: each milestone gets its own branch (in a
+  git worktree at `.worktrees/<slug>` when milestones run in parallel), starts with a spec in
+  `docs/specs/`, and merges into `main` once the four checks pass. A local code review runs at
+  milestone checkpoints. After the repository is published, every change goes through a pull
+  request.
 - **Plain English in docs.** Mark unbuilt features as planned. Hedges do not count as evidence:
   write "verified" or "not verified".
