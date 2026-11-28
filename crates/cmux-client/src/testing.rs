@@ -79,6 +79,7 @@ struct Relay {
     dispatch: DemoRpcDispatch,
     credentials: MemoryStore,
     deny_registration: AtomicBool,
+    refuse_revoke: AtomicBool,
     registration_hold: Mutex<Option<Hold>>,
     failures: Mutex<HashMap<String, (String, String)>>,
     holds: Mutex<HashMap<String, Hold>>,
@@ -123,6 +124,11 @@ impl FakeRelay {
     /// Refuses registration with `403`, as a relay whose Tailscale policy denies the device.
     pub fn deny_registration(&self) {
         self.inner.deny_registration.store(true, Ordering::SeqCst);
+    }
+
+    /// Answers `DELETE /v1/devices/me` with `500`, so an unpair's revoke step fails.
+    pub fn refuse_revoke(&self) {
+        self.inner.refuse_revoke.store(true, Ordering::SeqCst);
     }
 
     /// Holds every registration until the returned hold is released.
@@ -181,7 +187,13 @@ impl HttpClient for FakeRelay {
                 (Method::Get, "/v1/devices/me") => {
                     HttpResponse::new(200, json!({"device_id": DEVICE_ID}).to_string())
                 }
-                (Method::Delete, "/v1/devices/me") => HttpResponse::new(204, ""),
+                (Method::Delete, "/v1/devices/me") => {
+                    if self.inner.refuse_revoke.load(Ordering::SeqCst) {
+                        HttpResponse::new(500, "")
+                    } else {
+                        HttpResponse::new(204, "")
+                    }
+                }
                 _ => HttpResponse::new(404, ""),
             };
             Ok(response)
