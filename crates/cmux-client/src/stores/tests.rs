@@ -8,13 +8,15 @@ use std::time::Duration;
 use cmux_proto::diff::MAX_ROWS;
 use cmux_proto::{
     CursorPos, DiffOp, EventCategory, EventFrame, Key, KeyModifier, NotificationRecord, PushFrame,
-    RpcResponse, ScreenChecksum, ScreenDiff, ScreenFull,
+    RpcRequest, RpcResponse, ScreenChecksum, ScreenDiff, ScreenFull,
 };
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use super::*;
 use crate::ChangeNotifier;
-use crate::rpc::{RpcCallError, RpcDispatch};
+use crate::rpc::tests::RecordingTransport;
+use crate::rpc::{RpcCallError, RpcClient, RpcDispatch};
 use crate::test_support::{
     Call, FailingRpc, RateLimitingRpc, StubRpc, SubscribeRejectingRpc, UnsubscribeGatingRpc,
     eventually, ok_response, within,
@@ -709,6 +711,129 @@ async fn surface_store_reports_input_dispatch_failure() {
     };
     assert!(message.contains("closed") || message.contains("offline"));
     assert!(status.is_error());
+}
+
+// MARK: what a call does before its first await, and input order
+
+/// A surface store on a real [`RpcClient`]: the test reads each request as it goes out and
+/// answers it.
+fn store_on_client() -> (
+    SurfaceStore,
+    Arc<RpcClient>,
+    mpsc::UnboundedReceiver<String>,
+) {
+    let (transport, sent) = RecordingTransport::new();
+    let rpc = Arc::new(RpcClient::new(transport));
+    (surface_store(rpc.clone()), rpc, sent)
+}
+
+async fn next_request(sent: &mut mpsc::UnboundedReceiver<String>) -> RpcRequest {
+    serde_json::from_str(&within("a request", sent.recv()).await.unwrap()).unwrap()
+}
+
+fn answer(rpc: &RpcClient, request: &RpcRequest) {
+    rpc.handle_incoming(&json!({"id": request.id, "ok": true}).to_string());
+}
+
+/// Swift's `dispatchInput` says `.sending` before its first `await`, and the request is on
+/// its way before the call runs.
+#[tokio::test]
+async fn a_send_says_sending_and_queues_its_request_before_it_runs() {
+    let (store, rpc, mut sent) = store_on_client();
+    let send = store.send_text("w1", "s1", "ls");
+    assert_eq!(store.snapshot().input_status, InputStatus::Sending);
+    assert_eq!(rpc.pending_count(), 1);
+    let send = tokio::spawn(send);
+    let request = next_request(&mut sent).await;
+    assert_eq!(request.method, "surface.send_text");
+    answer(&rpc, &request);
+    within("the send", send).await.unwrap().unwrap();
+    assert_eq!(
+        store.snapshot().input_status,
+        InputStatus::Sent("Sent ls".into())
+    );
+}
+
+/// Two keys go out in the order they were typed, and the second does not wait for the
+/// first one's reply, even when the focus replies come back the other way round.
+#[tokio::test]
+async fn keys_go_out_in_order_without_waiting_for_each_reply() {
+    let (store, rpc, mut sent) = store_on_client();
+    let tab = tokio::spawn(store.send_key("w1", "s1", &Key::Tab));
+    let esc = tokio::spawn(store.send_key("w1", "s1", &Key::Esc));
+    let focus_tab = next_request(&mut sent).await;
+    let focus_esc = next_request(&mut sent).await;
+    assert_eq!(focus_tab.method, "surface.focus");
+    assert_eq!(focus_esc.method, "surface.focus");
+    answer(&rpc, &focus_esc);
+    answer(&rpc, &focus_tab);
+    let first = next_request(&mut sent).await;
+    let second = next_request(&mut sent).await;
+    assert_eq!(
+        [&first.params["key"], &second.params["key"]],
+        ["tab", "esc"]
+    );
+    answer(&rpc, &first);
+    answer(&rpc, &second);
+    within("tab", tab).await.unwrap().unwrap();
+    within("esc", esc).await.unwrap().unwrap();
+}
+
+/// Linux fix: in Swift a key's focus round trip lets a text typed after the key reach the
+/// relay first. The text waits until the key has gone out.
+#[tokio::test]
+async fn a_text_typed_after_a_key_goes_out_after_the_key() {
+    let (store, rpc, mut sent) = store_on_client();
+    let key = tokio::spawn(store.send_key("w1", "s1", &Key::Tab));
+    let text = tokio::spawn(store.send_text("w1", "s1", "a"));
+    let focus = next_request(&mut sent).await;
+    assert_eq!(focus.method, "surface.focus");
+    assert_eq!(rpc.pending_count(), 1, "the text waits for the key");
+    answer(&rpc, &focus);
+    let key_request = next_request(&mut sent).await;
+    let text_request = next_request(&mut sent).await;
+    assert_eq!(key_request.method, "surface.send_key");
+    assert_eq!(text_request.method, "surface.send_text");
+    answer(&rpc, &text_request);
+    answer(&rpc, &key_request);
+    within("the key", key).await.unwrap().unwrap();
+    within("the text", text).await.unwrap().unwrap();
+}
+
+/// Swift switches the identity before its first `await`, so the old surface's rows never
+/// show under the new selection.
+#[tokio::test]
+async fn a_subscribe_switches_the_surface_before_it_runs() {
+    let (store, rpc, _sent) = store_on_client();
+    store.set_selection(Some("w1"), Some("s1"));
+    store.ingest(&full_frame("s1", 1, "old"));
+    let subscribe = store.subscribe("w1", "s2");
+    let state = store.snapshot();
+    assert_eq!(state.subscribed.as_deref(), Some("s2"));
+    assert!(state.screen.rows.iter().all(String::is_empty));
+    assert_eq!(rpc.pending_count(), 1, "the unsubscribe of s1 is queued");
+    drop(subscribe);
+}
+
+/// Linux addition: Swift's `catch` always ends on `.failed`. A send that stops before it
+/// ends, here by panicking, must not leave the status at Sending.
+#[tokio::test]
+async fn a_send_that_panics_ends_failed_not_sending() {
+    struct Panics;
+    impl RpcDispatch for Panics {
+        fn call<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: Value,
+        ) -> BoxFuture<'a, Result<RpcResponse, RpcCallError>> {
+            Box::pin(async { panic!("dispatch blew up") })
+        }
+    }
+    let store = surface_store(Arc::new(Panics));
+    let send = tokio::spawn(store.send_text("w1", "s1", "ls"));
+    assert!(send.await.unwrap_err().is_panic());
+    let status = store.snapshot().input_status;
+    assert!(matches!(status, InputStatus::Failed(_)), "{status:?}");
 }
 
 // MARK: read_text resync

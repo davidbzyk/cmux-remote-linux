@@ -5,17 +5,30 @@
 //! depend on the renderer. Every row rule of `CellGrid` that the store relies on is ported:
 //! a new grid has blank rows, a negative row index is ignored, a row past the end grows
 //! the grid with blank rows, and `clear` blanks rows in place and starts a new epoch.
+//!
+//! The calls a view starts (`subscribe`, `unsubscribe` and the sends) do what Swift does
+//! before its first `await` at once: they switch the selection or set the input status and
+//! start the first request, then return the rest as a future. So calls started in order
+//! reach the relay in order, as Swift's main-actor tasks do, without waiting for each
+//! other's replies.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use cmux_proto::diff::MAX_ROWS;
-use cmux_proto::{CursorPos, DiffOp, Key, PushFrame, ScreenFull, hasher};
-use serde_json::json;
+use cmux_proto::{CursorPos, DiffOp, Key, PushFrame, RpcResponse, ScreenFull, hasher};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio::sync::oneshot::error::TryRecvError;
 
 use crate::decoding::{decode_read_text, read_text_screen};
 use crate::rpc::{RpcCallError, RpcDispatch, require_ok, unwrap_result};
-use crate::util::{ChangeNotifier, lock};
+use crate::util::{BoxFuture, ChangeNotifier, lock};
+
+/// The status a send ends on when it stops before finishing: it panicked, or the runtime
+/// is shutting down. Worded as the app's internal-error banner.
+pub const SEND_STOPPED: &str =
+    "internal error: the send stopped unexpectedly. Restart cmux-remote.";
 
 /// How many lines of history a subscription asks for.
 pub const DEFAULT_SUBSCRIPTION_LINES: usize = 120;
@@ -153,6 +166,8 @@ struct Internal {
     /// in-flight frames must not repaint the cleared screen.
     released_surface_id: Option<String>,
     next_epoch: u64,
+    /// Closes when the newest send's last input request has started, or the send ended.
+    last_input: Option<oneshot::Receiver<()>>,
 }
 
 impl Internal {
@@ -168,6 +183,7 @@ impl Internal {
             },
             released_surface_id: None,
             next_epoch: 1,
+            last_input: None,
         }
     }
 
@@ -279,9 +295,11 @@ impl SurfaceStore {
         });
     }
 
-    /// Shows `surface_id`. The newest selection wins: the identity switches before any
-    /// `await`, and a selection that a newer one replaced while it waited stops.
-    pub async fn subscribe(&self, workspace_id: &str, surface_id: &str) {
+    /// Shows `surface_id`. The newest selection wins: the identity switches now, before the
+    /// returned future runs, and a selection that a newer one replaced while it waited stops.
+    /// The first request (the previous surface's unsubscribe, or else the subscription) is
+    /// started now too.
+    pub fn subscribe(&self, workspace_id: &str, surface_id: &str) -> BoxFuture<'static, ()> {
         // `Some(previous)` when the selection switched to `surface_id`.
         let switched = self.update(|internal| {
             let state = &mut internal.state;
@@ -296,18 +314,31 @@ impl SurfaceStore {
             internal.blank_current();
             Some(previous)
         });
-        if let Some(Some(previous)) = switched {
-            self.unsubscribe(&previous).await;
-            // A newer selection may have started while the unsubscribe was in flight.
-            if !self.is_subscribed(surface_id) {
+        let first = match switched {
+            Some(Some(previous)) => First::Unsubscribe(self.unsubscribe(&previous)),
+            _ => First::Subscription(self.request_subscription(workspace_id, surface_id)),
+        };
+        let store = self.clone();
+        let workspace_id = workspace_id.to_owned();
+        let surface_id = surface_id.to_owned();
+        Box::pin(async move {
+            let subscribed = match first {
+                First::Unsubscribe(unsubscribe) => {
+                    unsubscribe.await;
+                    // A newer selection may have started while the unsubscribe was in flight.
+                    if !store.is_subscribed(&surface_id) {
+                        return;
+                    }
+                    store.request_subscription(&workspace_id, &surface_id).await
+                }
+                First::Subscription(subscription) => subscription.await,
+            };
+            if !subscribed {
                 return;
             }
-        }
-        if !self.request_subscription(workspace_id, surface_id).await {
-            return;
-        }
-        self.focus_current_surface().await;
-        self.request_full(surface_id).await;
+            store.focus_current_surface().await;
+            store.request_full(&surface_id).await;
+        })
     }
 
     /// Subscribes the current selection again, after a reconnect.
@@ -322,19 +353,33 @@ impl SurfaceStore {
         self.request_full(&surface_id).await;
     }
 
-    async fn request_subscription(&self, workspace_id: &str, surface_id: &str) -> bool {
+    /// Starts `surface.subscribe`; the future records the answer when the selection is still
+    /// `surface_id`, and says whether the subscription stands.
+    fn request_subscription(
+        &self,
+        workspace_id: &str,
+        surface_id: &str,
+    ) -> BoxFuture<'static, bool> {
         let params = json!({
             "workspace_id": workspace_id,
             "surface_id": surface_id,
             "fps": 15,
             "lines": DEFAULT_SUBSCRIPTION_LINES,
         });
-        let result = self
-            .inner
-            .rpc
-            .call("surface.subscribe", params)
-            .await
-            .and_then(require_ok);
+        let call = self.start("surface.subscribe", params);
+        let store = self.clone();
+        let surface_id = surface_id.to_owned();
+        Box::pin(async move {
+            let result = call.await.and_then(require_ok);
+            store.subscription_answered(&surface_id, result)
+        })
+    }
+
+    fn subscription_answered(
+        &self,
+        surface_id: &str,
+        result: Result<RpcResponse, RpcCallError>,
+    ) -> bool {
         self.update(|internal| {
             let state = &mut internal.state;
             if state.subscribed.as_deref() != Some(surface_id) {
@@ -373,9 +418,9 @@ impl SurfaceStore {
             .await;
     }
 
-    /// Stops streaming `surface_id`. When it is the selection, the screen clears and its
-    /// late frames are dropped. Errors are ignored.
-    pub async fn unsubscribe(&self, surface_id: &str) {
+    /// Stops streaming `surface_id`. When it is the selection, the screen clears now and its
+    /// late frames are dropped; the request starts now too. Errors are ignored.
+    pub fn unsubscribe(&self, surface_id: &str) -> BoxFuture<'static, ()> {
         self.update(|internal| {
             if internal.state.subscribed.as_deref() == Some(surface_id) {
                 internal.state.subscribed = None;
@@ -384,11 +429,19 @@ impl SurfaceStore {
                 internal.blank_current();
             }
         });
-        let _ = self
-            .inner
-            .rpc
-            .call("surface.unsubscribe", json!({"surface_id": surface_id}))
-            .await;
+        let call = self.start("surface.unsubscribe", json!({"surface_id": surface_id}));
+        Box::pin(async move {
+            let _ = call.await;
+        })
+    }
+
+    /// Starts a call on the dispatch now, so it keeps its place among the calls after it.
+    fn start(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> BoxFuture<'static, Result<RpcResponse, RpcCallError>> {
+        self.inner.rpc.clone().start(method, params)
     }
 
     /// Applies a push frame. A checksum mismatch, and (Linux additions) a frame that fails
@@ -568,17 +621,18 @@ impl SurfaceStore {
     }
 
     /// Sends text. The status reads `Sent <trimmed text>`, or `Sent text` when it is all
-    /// whitespace.
+    /// whitespace. The status says Sending now, and the request starts now unless an
+    /// earlier send's input has not gone out yet.
     ///
     /// # Errors
     ///
-    /// Returns the call's error, after setting the failed status.
-    pub async fn send_text(
+    /// The future returns the call's error, after setting the failed status.
+    pub fn send_text(
         &self,
         workspace_id: &str,
         surface_id: &str,
         text: &str,
-    ) -> Result<(), RpcCallError> {
+    ) -> BoxFuture<'static, Result<(), RpcCallError>> {
         let trimmed = text.trim();
         let message = if trimmed.is_empty() {
             "Sent text".to_owned()
@@ -586,10 +640,12 @@ impl SurfaceStore {
             format!("Sent {trimmed}")
         };
         let params = json!({"workspace_id": workspace_id, "surface_id": surface_id, "text": text});
-        self.dispatch_input(message, async {
-            require_ok(self.inner.rpc.call("surface.send_text", params).await?).map(drop)
+        let mut turn = self.begin_input();
+        let call = turn.request("surface.send_text", params, true);
+        Box::pin(async move {
+            let result = call.await.and_then(require_ok).map(drop);
+            turn.end(message, result)
         })
-        .await
     }
 
     /// Sends a command as one line of text followed by Enter. Line breaks become spaces;
@@ -597,69 +653,79 @@ impl SurfaceStore {
     ///
     /// # Errors
     ///
-    /// Returns the first failing call's error, after setting the failed status.
-    pub async fn submit_command(
+    /// The future returns the first failing call's error, after setting the failed status.
+    pub fn submit_command(
         &self,
         workspace_id: &str,
         surface_id: &str,
         command: &str,
-    ) -> Result<(), RpcCallError> {
+    ) -> BoxFuture<'static, Result<(), RpcCallError>> {
         let single_line = single_line(command.trim());
         if single_line.is_empty() {
-            return self.send_key(workspace_id, surface_id, &Key::Enter).await;
+            return self.send_key(workspace_id, surface_id, &Key::Enter);
         }
         let text_params =
             json!({"workspace_id": workspace_id, "surface_id": surface_id, "text": single_line});
         let key_params = json!({"workspace_id": workspace_id, "surface_id": surface_id, "key": Key::Enter.encode()});
-        self.dispatch_input(format!("Sent {single_line}"), async {
-            require_ok(
-                self.inner
-                    .rpc
-                    .call("surface.send_text", text_params)
-                    .await?,
-            )?;
-            require_ok(self.inner.rpc.call("surface.send_key", key_params).await?).map(drop)
+        let mut turn = self.begin_input();
+        let text = turn.request("surface.send_text", text_params, false);
+        Box::pin(async move {
+            let result = match text.await.and_then(require_ok) {
+                Ok(_) => turn
+                    .request("surface.send_key", key_params, true)
+                    .await
+                    .and_then(require_ok)
+                    .map(drop),
+                Err(error) => Err(error),
+            };
+            turn.end(format!("Sent {single_line}"), result)
         })
-        .await
     }
 
     /// Sends one key. Focus is pinned first (errors ignored), because cmux only delivers
-    /// the synthesized key event to the focused surface.
+    /// the synthesized key event to the focused surface. The status says Sending and the
+    /// focus request starts now; the key follows the focus reply.
     ///
     /// # Errors
     ///
-    /// Returns the `surface.send_key` error, after setting the failed status.
-    pub async fn send_key(
+    /// The future returns the `surface.send_key` error, after setting the failed status.
+    pub fn send_key(
         &self,
         workspace_id: &str,
         surface_id: &str,
         key: &Key,
-    ) -> Result<(), RpcCallError> {
+    ) -> BoxFuture<'static, Result<(), RpcCallError>> {
         let encoded = key.encode();
         let focus = json!({"workspace_id": workspace_id, "surface_id": surface_id});
         let params =
             json!({"workspace_id": workspace_id, "surface_id": surface_id, "key": encoded});
-        self.dispatch_input(format!("Sent {encoded}"), async {
-            let _ = self.inner.rpc.call("surface.focus", focus).await;
-            require_ok(self.inner.rpc.call("surface.send_key", params).await?).map(drop)
+        let mut turn = self.begin_input();
+        let focus = self.start("surface.focus", focus);
+        Box::pin(async move {
+            let _ = focus.await;
+            let result = turn
+                .request("surface.send_key", params, true)
+                .await
+                .and_then(require_ok)
+                .map(drop);
+            turn.end(format!("Sent {encoded}"), result)
         })
-        .await
     }
 
-    async fn dispatch_input(
-        &self,
-        success: String,
-        operation: impl Future<Output = Result<(), RpcCallError>>,
-    ) -> Result<(), RpcCallError> {
-        self.update(|internal| internal.state.input_status = InputStatus::Sending);
-        let result = operation.await;
-        self.update(|internal| {
-            internal.state.input_status = match &result {
-                Ok(()) => InputStatus::Sent(success),
-                Err(error) => InputStatus::Failed(error.to_string()),
-            };
+    /// Swift's `dispatchInput` up to its first `await`: the status says Sending. The send
+    /// also takes its turn behind the previous one.
+    fn begin_input(&self) -> InputTurn {
+        let (done, next) = oneshot::channel();
+        let previous = self.update(|internal| {
+            internal.state.input_status = InputStatus::Sending;
+            internal.last_input.replace(next)
         });
-        result
+        InputTurn {
+            store: self.clone(),
+            previous: still_waiting(previous),
+            done: Some(done),
+            ended: false,
+        }
     }
 
     /// Forgets everything, on disconnect.
@@ -671,6 +737,96 @@ impl SurfaceStore {
             internal.blank_current();
         });
     }
+}
+
+/// The request a subscribe starts at once.
+enum First {
+    /// The previous surface's `surface.unsubscribe`.
+    Unsubscribe(BoxFuture<'static, ()>),
+    /// The new surface's `surface.subscribe`.
+    Subscription(BoxFuture<'static, bool>),
+}
+
+/// One send's place in line (Linux fix). Swift starts each send's requests as its task
+/// reaches them, so a text typed after a key can reach the relay while the key waits for its
+/// focus reply, and lands first. A send's input requests (`surface.send_text` and
+/// `surface.send_key`) start only after the previous send's last one has, so input reaches
+/// the relay in the order it was typed, without waiting for replies.
+///
+/// It also ends the status (Linux addition): Swift's `catch` always ends on `.failed`, and a
+/// send that stops before it ends, by panicking or at shutdown, says [`SEND_STOPPED`]
+/// instead of Sending forever.
+struct InputTurn {
+    store: SurfaceStore,
+    /// Closes once the previous send's last input request has started.
+    previous: Option<oneshot::Receiver<()>>,
+    /// Dropped once this send's last input request has started, or the send stops.
+    done: Option<oneshot::Sender<()>>,
+    ended: bool,
+}
+
+impl InputTurn {
+    /// Starts an input request in turn: now when the previous send's input has gone out,
+    /// else once it has. After the `last` one, the next send may go.
+    fn request(
+        &mut self,
+        method: &'static str,
+        params: Value,
+        last: bool,
+    ) -> BoxFuture<'static, Result<RpcResponse, RpcCallError>> {
+        let done = if last { self.done.take() } else { None };
+        let store = self.store.clone();
+        match still_waiting(self.previous.take()) {
+            None => {
+                let call = store.start(method, params);
+                drop(done);
+                call
+            }
+            Some(previous) => Box::pin(async move {
+                let _ = previous.await;
+                let call = store.start(method, params);
+                drop(done);
+                call.await
+            }),
+        }
+    }
+
+    /// Records how the send ended, as Swift's `dispatchInput` does after its `await`.
+    fn end(
+        mut self,
+        success: String,
+        result: Result<(), RpcCallError>,
+    ) -> Result<(), RpcCallError> {
+        self.ended = true;
+        self.store.update(|internal| {
+            internal.state.input_status = match &result {
+                Ok(()) => InputStatus::Sent(success),
+                Err(error) => InputStatus::Failed(error.to_string()),
+            };
+        });
+        result
+    }
+}
+
+impl Drop for InputTurn {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        self.store.update(|internal| {
+            if internal.state.input_status == InputStatus::Sending {
+                internal.state.input_status = InputStatus::Failed(SEND_STOPPED.to_owned());
+            }
+        });
+    }
+}
+
+/// The previous send's signal, while its last input request has yet to start.
+fn still_waiting(previous: Option<oneshot::Receiver<()>>) -> Option<oneshot::Receiver<()>> {
+    previous.and_then(|mut previous| match previous.try_recv() {
+        Err(TryRecvError::Empty) => Some(previous),
+        _ => None,
+    })
 }
 
 /// Swift's `trimmed.map { $0.isNewline ? " " : String($0) }.joined()`. `Character` is a
