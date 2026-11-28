@@ -1161,9 +1161,18 @@ fn a_drawer_pick_in_another_workspace_shows_the_picked_surface() {
     settle(&mut harness);
     harness.get_by_label("lazygit").click();
     settle(&mut harness);
-    let view = &harness.state().shell().vm.active.view;
-    assert_eq!(view.active_workspace_id.as_deref(), Some("WS-DEMO-2"));
-    assert_eq!(view.active_surface_id.as_deref(), Some("SF-DEMO-2C"));
+    let vm = &harness.state().shell().vm;
+    assert_eq!(
+        vm.active.view.active_workspace_id.as_deref(),
+        Some("WS-DEMO-2")
+    );
+    assert_eq!(
+        vm.active.view.active_surface_id.as_deref(),
+        Some("SF-DEMO-2C")
+    );
+    // `onPick` selected the workspace in the store, and the store streams the pick.
+    assert_eq!(vm.workspaces.selected_id.as_deref(), Some("WS-DEMO-2"));
+    assert_eq!(vm.active.surface.subscribed.as_deref(), Some("SF-DEMO-2C"));
     // The chip row now shows study-bot's surfaces with lazygit selected.
     assert!(harness.query_by_label("lazygit").is_some());
     assert!(harness.query_by_label("codex").is_none());

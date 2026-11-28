@@ -7,9 +7,11 @@
 //! touches the network. RPCs are answered by [`DemoRpcDispatch`], so a paired app shows the
 //! demo workspaces. An unknown method, or a call missing a param the relay or cmux needs, is
 //! answered with an error, as the relay does (`invalid_params`), so a test sees a wrong call
-//! instead of a quiet success. A test can make a method fail, hold a method, one call, or the
-//! registration or the revoke until it releases it, have the relay refuse registration with
-//! `403`, refuse the revoke, or push a frame to every open socket.
+//! instead of a quiet success. An accepted `surface.subscribe` is followed by the demo
+//! surface's `screen.full`, as the relay starts streaming. A test can make a method fail,
+//! hold a method, one call, or the registration or the revoke until it releases it, have the
+//! relay refuse registration with `403`, refuse the revoke, or push a frame to every open
+//! socket.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -291,8 +293,12 @@ impl WsConnection for MemoryConnection {
             let incoming = self.incoming_tx.clone();
             tokio::spawn(async move {
                 let reply = relay.answer(&id, &method, params.clone()).await;
+                // A relay streams only a surface it subscribed.
+                let accepted = serde_json::from_str::<Value>(&reply)
+                    .is_ok_and(|reply| reply.get("ok") == Some(&Value::Bool(true)));
                 let _ = incoming.send(reply);
                 if method == "surface.subscribe"
+                    && accepted
                     && let Some(frame) = params
                         .get("surface_id")
                         .and_then(Value::as_str)
@@ -603,6 +609,45 @@ mod tests {
             surface.read(|s| s.rev == 99 && s.screen.rows == ["pushed"])
         })
         .await;
+    }
+
+    /// The texts a socket receives for one `surface.subscribe`, up to a pause.
+    async fn subscribe_traffic(relay: &FakeRelay) -> Vec<String> {
+        let on_open: OpenCallback = Arc::new(|| Box::pin(async {}));
+        let on_close: CloseCallback = Arc::new(|_| Box::pin(async {}));
+        let socket = relay
+            .make_connection("ws://test", &[], &[], on_open, on_close)
+            .await;
+        let request = json!({
+            "id": "r1",
+            "method": "surface.subscribe",
+            "params": {"workspace_id": "WS-DEMO-1", "surface_id": "SF-DEMO-1A"},
+        });
+        socket.send(request.to_string()).await.unwrap();
+        let mut texts = Vec::new();
+        while let Ok(Ok(Some(text))) =
+            tokio::time::timeout(Duration::from_millis(300), socket.receive_text()).await
+        {
+            texts.push(text);
+        }
+        texts
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_accepted_subscribe_is_followed_by_the_screen() {
+        let texts = subscribe_traffic(&FakeRelay::new()).await;
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[1].contains("screen.full"), "{texts:?}");
+    }
+
+    /// A relay streams only a surface it subscribed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_subscribe_gets_no_screen() {
+        let relay = FakeRelay::new();
+        relay.fail("surface.subscribe", "not_found", "no such surface");
+        let texts = subscribe_traffic(&relay).await;
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains("not_found"), "{texts:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

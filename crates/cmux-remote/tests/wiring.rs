@@ -1042,6 +1042,30 @@ fn closing_the_shown_surface_falls_back_to_the_next_one() {
     assert!(!wired.has_label("claude-code"));
 }
 
+/// The store keeps the refusal (`subscriptionError`), the terminal stays blank, and the
+/// status line shows it.
+#[test]
+fn a_refused_subscribe_shows_the_store_error() {
+    let mut wired = Wired::start(configured_relay());
+    wired.wait_for_demo_workspaces();
+    wired
+        .relay
+        .fail("surface.subscribe", "not_found", "no such surface");
+    wired.click("agent-lab");
+    wired.wait_until("the refusal", |w| {
+        w.status() == "Couldn't open this terminal (not_found)"
+    });
+    let surface = &wired.active().surface;
+    assert_eq!(surface.subscribed.as_deref(), Some("SF-DEMO-1A"));
+    assert!(surface.grid.raw_rows().iter().all(String::is_empty));
+    assert!(
+        !wired
+            .relay
+            .methods()
+            .contains(&"surface.read_text".to_owned())
+    );
+}
+
 #[test]
 fn the_battery_badge_shows_the_host_status_store() {
     let mut wired = Wired::start(configured_relay());
