@@ -721,9 +721,7 @@ impl SurfaceStore {
                 Err(error) => return Err(HistoryError::failed(&error)),
             };
             if history.surface_id != request.surface_id {
-                return Err(HistoryError::failed(&RpcCallError::Decode(
-                    "surface.read_history result names another surface".to_owned(),
-                )));
+                return Err(HistoryError::Failed("unexpected result".to_owned()));
             }
             cap_history_rows(&mut history);
             Ok(history)

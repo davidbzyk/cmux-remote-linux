@@ -162,7 +162,7 @@ pub fn screen_full(surface_id: &str) -> Option<ScreenFull> {
 }
 
 /// How many scrollback rows a demo surface's history has above its screen.
-const DEMO_SCROLLBACK_ROWS: usize = 40;
+const DEMO_SCROLLBACK_ROWS: i64 = 40;
 
 /// A demo surface's `surface.read_history` result: numbered scrollback rows, then its screen,
 /// as wide as its `screen.full`. Linux addition for the history view.
@@ -176,7 +176,7 @@ pub fn history(surface_id: &str) -> Option<TerminalHistoryResult> {
         surface_id: surface_id.to_owned(),
         rows,
         cols: screen.cols,
-        scrollback_rows: Some(i64::try_from(DEMO_SCROLLBACK_ROWS).unwrap_or(i64::MAX)),
+        scrollback_rows: Some(DEMO_SCROLLBACK_ROWS),
         truncated: false,
     })
 }

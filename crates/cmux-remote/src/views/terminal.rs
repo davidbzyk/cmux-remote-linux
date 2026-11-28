@@ -22,9 +22,9 @@ use cmux_term::{
     SelectionPhase, TEXT_PRESENTATION_SELECTOR, TerminalLayoutPolicy, cell_columns,
 };
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Event, Painter, Pos2, Rect, Role, Sense,
-    Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, scroll_area::ScrollAreaOutput,
-    style::ScrollAnimation, vec2,
+    self, Align2, Color32, CornerRadius, Event, Painter, Pos2, Rect, Role, Sense, Shadow, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2, pos2, scroll_area::ScrollAreaOutput, style::ScrollAnimation,
+    vec2,
 };
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -277,11 +277,12 @@ impl ContentLayout {
         let padding = TerminalLayoutPolicy::bottom_scroll_padding(metrics.line_height);
         // Point sizes; narrowing for layout is intended.
         #[allow(clippy::cast_possible_truncation)]
+        let (width, height, padding) = (width as f32, height as f32, padding as f32);
         Self {
             columns,
-            width: width as f32,
-            height: height as f32,
-            padding: padding as f32,
+            width,
+            height,
+            padding,
         }
     }
 }
@@ -310,11 +311,16 @@ fn vertical_wheel(ui: &Ui) -> f32 {
     })
 }
 
-/// Whether a scroll area ended its frame at its top, and at its bottom.
-fn scroll_edges<R>(output: &ScrollAreaOutput<R>) -> (bool, bool) {
+/// Whether a scroll area ended its frame at its top.
+fn scrolled_to_top<R>(output: &ScrollAreaOutput<R>) -> bool {
+    output.state.clamped_offset().y <= SCROLL_EDGE
+}
+
+/// Whether a scroll area ended its frame at its bottom.
+fn scrolled_to_bottom<R>(output: &ScrollAreaOutput<R>) -> bool {
     let offset = output.state.clamped_offset().y;
     let max = (output.content_size.y - output.inner_rect.height()).max(0.0);
-    (offset <= SCROLL_EDGE, offset >= max - SCROLL_EDGE)
+    offset >= max - SCROLL_EDGE
 }
 
 /// Cell metrics for `font_size`, measured from the bundled Geist Mono faces like
@@ -369,12 +375,7 @@ pub fn show(
         .rect_filled(area, 0.0, theme::TERMINAL_VIEWPORT_BG);
 
     let grid = &surface.grid;
-    let ContentLayout {
-        columns: content_columns,
-        width: content_width,
-        height: content_height,
-        padding,
-    } = ContentLayout::new(viewport, grid, &metrics);
+    let layout = ContentLayout::new(viewport, grid, &metrics);
 
     let mut viewport_ui = ui.new_child(
         UiBuilder::new()
@@ -389,11 +390,12 @@ pub fn show(
             .then_some(HistoryGesture::Enter);
     state.history_at_bottom = false;
     let mut scroll_area = egui::ScrollArea::both();
-    if std::mem::take(&mut state.showed_history) && std::mem::take(&mut state.scroll_to_bottom) {
-        // Back from history: the live terminal jumps to its bottom, since the view changed
-        // anyway, and a wheel still settling would cancel an animated scroll at once.
+    // Back from history, the live terminal jumps to its bottom rather than animating: the view
+    // changed anyway, and a wheel still settling would cancel an animated scroll at once.
+    let back_from_history = std::mem::take(&mut state.showed_history);
+    if back_from_history && std::mem::take(&mut state.scroll_to_bottom) {
         scroll_area = scroll_area
-            .vertical_scroll_offset((content_height + padding - viewport.height()).max(0.0));
+            .vertical_scroll_offset((layout.height + layout.padding - viewport.height()).max(0.0));
     }
     let mut clicked = false;
     let output = scroll_area
@@ -408,20 +410,20 @@ pub fn show(
         .show(&mut viewport_ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let (canvas, response) =
-                ui.allocate_exact_size(vec2(content_width, content_height), Sense::click());
+                ui.allocate_exact_size(vec2(layout.width, layout.height), Sense::click());
             if std::mem::take(&mut state.scroll_to_bottom) {
                 // Only the vertical scroll view scrolls (`verticalScroll.scrollTo`), to the
                 // bottom anchor below the padding; the columns in view stay. The scroll
                 // area takes the delta after this frame's content, so it bounds the target
                 // by the content as it is now.
-                let bottom = (content_height + padding - viewport.height()).max(0.0);
+                let bottom = (layout.height + layout.padding - viewport.height()).max(0.0);
                 let offset = viewport.top() - canvas.top();
                 ui.scroll_with_delta_animation(
                     vec2(0.0, offset - bottom),
                     ScrollAnimation::duration(SCROLL_TO_BOTTOM_SECS),
                 );
             }
-            ui.allocate_exact_size(vec2(content_width, padding), Sense::hover());
+            ui.allocate_exact_size(vec2(layout.width, layout.padding), Sense::hover());
             let clip = ui.clip_rect();
             paint_canvas(
                 ui.painter(),
@@ -429,7 +431,7 @@ pub fn show(
                 clip,
                 grid,
                 &metrics,
-                content_columns,
+                layout.columns,
                 state.controller.selection(),
                 state.controller.phase() == SelectionPhase::Selected,
             );
@@ -441,7 +443,7 @@ pub fn show(
                 clicked = handle_pointer(ui, &response, canvas, clip, surface, &metrics, state);
             }
         });
-    state.live_at_top = scroll_edges(&output).0;
+    state.live_at_top = scrolled_to_top(&output);
 
     let viewport_response = ui.interact(
         viewport,
@@ -530,7 +532,7 @@ pub fn show_history(
             paint_scanlines(ui.painter(), canvas, clip);
             clicked = interactive && response.clicked();
         });
-    state.history_at_bottom = scroll_edges(&output).1;
+    state.history_at_bottom = scrolled_to_bottom(&output);
 
     let viewport_response = ui.interact(
         viewport,
@@ -644,7 +646,7 @@ fn history_pill(ui: &mut Ui, viewport: Rect, label: &str, back: bool, interactiv
     );
     let clicked = interactive && response.clicked();
     if interactive {
-        response.on_hover_cursor(CursorIcon::PointingHand);
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     clicked
 }
@@ -1172,7 +1174,7 @@ fn control(
 ) -> egui::Response {
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let corner = CornerRadius::same(theme::KEYCAP_RADIUS);
     let painter = ui.painter();
     painter.rect_filled(rect, corner, fill);

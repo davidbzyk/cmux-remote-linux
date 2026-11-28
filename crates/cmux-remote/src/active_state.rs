@@ -542,7 +542,7 @@ impl ActiveState {
     /// A `SubscribeSurface` returned: pin the terminal to the bottom. Linux: a history view
     /// the user scrolled into stays; the live terminal is at the bottom when they return.
     pub fn subscribe_finished(&mut self) {
-        self.view.scroll_to_bottom_request = self.view.scroll_to_bottom_request.wrapping_add(1);
+        self.pin_to_bottom();
         if std::mem::take(&mut self.view.release_on_subscribe) {
             self.release_when_done();
         }
@@ -567,6 +567,11 @@ impl ActiveState {
     /// history view, since the bottom it scrolls to is the live terminal's.
     pub fn request_scroll_to_bottom(&mut self) {
         self.view.history = HistoryView::Live;
+        self.pin_to_bottom();
+    }
+
+    /// `scrollToBottomRequest &+= 1`: the live terminal scrolls to its bottom.
+    fn pin_to_bottom(&mut self) {
         self.view.scroll_to_bottom_request = self.view.scroll_to_bottom_request.wrapping_add(1);
     }
 
