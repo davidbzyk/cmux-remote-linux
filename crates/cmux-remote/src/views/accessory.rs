@@ -69,11 +69,11 @@ pub struct AccessoryUi {
 }
 
 /// Records a click on the terminal canvas, a desktop addition
-/// (`docs/specs/0007-click-to-type.md`). The next [`show`] applies it where the CMD/LIVE
-/// chip's click is applied, after the paste guard: CMD mode with an empty draft switches to
-/// LIVE through the chip's own switch, CMD mode with a draft focuses the CMD field and keeps
-/// the draft, and LIVE mode gives the LIVE field focus. It is dropped when the deck may not
-/// take keys then.
+/// (`docs/specs/0007-click-to-type.md`). The next [`show`] applies it after the requested
+/// paste is taken and before the deck is drawn: CMD mode with an empty draft switches to LIVE
+/// through the chip's own switch, CMD mode with a draft focuses the CMD field and keeps the
+/// draft, and LIVE mode gives the LIVE field focus. It is dropped when the deck may not take
+/// keys or is not interactive then.
 pub fn terminal_clicked(state: &mut AccessoryUi) {
     state.terminal_click = true;
 }
@@ -1220,12 +1220,14 @@ mod tests {
         );
     }
 
-    /// One frame of the deck with `keyboard` as given, after a click on the terminal.
+    /// One frame of the deck with `keyboard` and `interactive` as given, after a click on the
+    /// terminal.
     fn deck_after_terminal_click(
         ctx: &egui::Context,
         active: &mut ActiveState,
         state: &mut AccessoryUi,
         keyboard: bool,
+        interactive: bool,
     ) {
         terminal_clicked(state);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1238,12 +1240,16 @@ mod tests {
                 active,
                 state,
                 keyboard,
-                true,
+                interactive,
                 &mut actions,
             );
         });
         // No renderer takes the font atlas here.
         output.textures_delta.clear();
+    }
+
+    fn has_focus(ctx: &egui::Context, field: Field) -> bool {
+        ctx.memory(|m| m.has_focus(field_id(field)))
     }
 
     #[test]
@@ -1254,30 +1260,40 @@ mod tests {
         let mut state = AccessoryUi::default();
 
         // The drawer or the close dialog is open: the click is dropped, not kept for later.
-        deck_after_terminal_click(&ctx, &mut active, &mut state, false);
+        deck_after_terminal_click(&ctx, &mut active, &mut state, false, true);
         assert_eq!(active.view.input_mode, TerminalInputMode::Command);
+        assert_eq!(state.focus, None);
         assert!(!state.terminal_click);
+
+        // ACTIVE is the old tab fading out under a tab switch: the click is dropped too.
+        deck_after_terminal_click(&ctx, &mut active, &mut state, true, false);
+        assert_eq!(active.view.input_mode, TerminalInputMode::Command);
+        assert_eq!(state.focus, None);
+        assert!(!state.terminal_click);
+        assert!(!has_focus(&ctx, Field::Command) && !has_focus(&ctx, Field::Live));
 
         // A draft in the CMD field: the click keeps it and focuses that field.
         active.view.composer.draft = "ls".to_owned();
-        deck_after_terminal_click(&ctx, &mut active, &mut state, true);
+        assert!(!has_focus(&ctx, Field::Command));
+        deck_after_terminal_click(&ctx, &mut active, &mut state, true, true);
         assert_eq!(active.view.input_mode, TerminalInputMode::Command);
         assert_eq!(active.view.composer.draft, "ls");
         assert_eq!(state.focus, None);
-        assert!(ctx.memory(|m| m.has_focus(field_id(Field::Command))));
+        assert!(has_focus(&ctx, Field::Command));
 
         // An empty draft: the chip's switch, and the LIVE field took the focus request.
         active.view.composer.draft.clear();
-        deck_after_terminal_click(&ctx, &mut active, &mut state, true);
+        deck_after_terminal_click(&ctx, &mut active, &mut state, true, true);
         assert_eq!(active.view.input_mode, TerminalInputMode::Live);
         assert_eq!(state.focus, None);
-        assert!(ctx.memory(|m| m.has_focus(field_id(Field::Live))));
+        assert!(has_focus(&ctx, Field::Live));
 
         // Already LIVE: the click only asks for focus, and the mode stays.
         ctx.memory_mut(|m| m.surrender_focus(field_id(Field::Live)));
-        deck_after_terminal_click(&ctx, &mut active, &mut state, true);
+        assert!(!has_focus(&ctx, Field::Live));
+        deck_after_terminal_click(&ctx, &mut active, &mut state, true, true);
         assert_eq!(active.view.input_mode, TerminalInputMode::Live);
-        assert!(ctx.memory(|m| m.has_focus(field_id(Field::Live))));
+        assert!(has_focus(&ctx, Field::Live));
     }
 
     #[test]
