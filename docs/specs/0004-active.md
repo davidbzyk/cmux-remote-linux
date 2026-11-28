@@ -54,7 +54,7 @@
     on a deck control hands it back (on iOS deck buttons never take first responder). Only
     the dismiss key drops it.
   - The wheel and the touchpad scroll the terminal; a mouse drag neither scrolls nor selects,
-    and a long press selects as on iOS. Scroll to bottom moves only the vertical offset.
+    a finger drag on a touch screen scrolls, and a long press selects as on iOS. Scroll to bottom moves only the vertical offset.
   - Swift bug fixed: picking a surface of another workspace in the drawer lands on that
     workspace's first surface, because the `selectedId` change runs `switchWorkspace`.
 - **Tests**: `CommandComposerTests` (composer, translator, accessory layout vectors), the
