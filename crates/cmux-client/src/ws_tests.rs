@@ -800,7 +800,10 @@ async fn rejected_bearer_preflight_stops_reconnect_loop() {
     for (error, code) in [
         (AuthError::PairingRemoved, CLOSE_PAIRING_REMOVED),
         (AuthError::RegistrationDenied, CLOSE_REGISTRATION_DENIED),
-        (AuthError::InvalidRelayResponse, CLOSE_PREFLIGHT_FAILED),
+        (
+            AuthError::InvalidRelayResponse("x".into()),
+            CLOSE_PREFLIGHT_FAILED,
+        ),
     ] {
         let factory = FakeFactory::new();
         let gate = SleepGate::new();

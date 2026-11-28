@@ -4,7 +4,8 @@
 //! Linux the [`AutoStore`] uses the desktop Secret Service (GNOME Keyring, KWallet) over
 //! D-Bus and falls back to a `0600` JSON file in `$XDG_STATE_HOME/cmux-remote/` when no
 //! Secret Service answers. The choice is made once per process so the three keys never
-//! split across two backends.
+//! split across two backends; a pairing left in the file by an earlier fallback moves into
+//! the keyring when it answers again.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -379,15 +380,44 @@ pub enum CredentialBackend {
     File,
 }
 
+/// Where the pairing is kept, for Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialStatus {
+    /// The backend in use.
+    pub backend: CredentialBackend,
+    /// Why the file is used instead of the keyring; never contains a stored value.
+    pub fallback_reason: Option<String>,
+}
+
+/// Connects to the keyring backend; tests swap in an in-memory one.
+pub(crate) type KeyringConnector = Arc<
+    dyn Fn() -> BoxFuture<'static, Result<Arc<dyn CredentialStore>, CredentialError>> + Send + Sync,
+>;
+
 enum Chosen {
-    Secret(SecretServiceStore),
-    File(FileStore),
+    Keyring(Arc<dyn CredentialStore>),
+    File { store: FileStore, reason: String },
+}
+
+impl Chosen {
+    fn store(&self) -> &dyn CredentialStore {
+        match self {
+            Chosen::Keyring(store) => store.as_ref(),
+            Chosen::File { store, .. } => store,
+        }
+    }
 }
 
 /// Secret Service when one answers, otherwise the file store; decided on first use.
+///
+/// Linux additions: when the keyring answers but holds no pairing while the `0600` file
+/// does (a run that fell back earlier), the pairing moves into the keyring and the file copy
+/// is deleted. When the file is used instead, [`fallback_reason`](Self::fallback_reason)
+/// says why, for Settings, and the reason is logged.
 pub struct AutoStore {
     service: String,
     file: FileStore,
+    connect_keyring: KeyringConnector,
     chosen: OnceCell<Chosen>,
 }
 
@@ -403,9 +433,26 @@ impl fmt::Debug for AutoStore {
 impl AutoStore {
     /// A store for `service` whose fallback file lives at `file_path`.
     pub fn new(service: &str, file_path: impl Into<PathBuf>) -> Self {
+        let owned = service.to_owned();
+        let connect: KeyringConnector = Arc::new(move || {
+            let service = owned.clone();
+            Box::pin(async move {
+                let store = SecretServiceStore::connect(&service).await?;
+                Ok(Arc::new(store) as Arc<dyn CredentialStore>)
+            })
+        });
+        Self::with_keyring(service, file_path, connect)
+    }
+
+    pub(crate) fn with_keyring(
+        service: &str,
+        file_path: impl Into<PathBuf>,
+        connect_keyring: KeyringConnector,
+    ) -> Self {
         Self {
             service: service.to_owned(),
             file: FileStore::new(file_path),
+            connect_keyring,
             chosen: OnceCell::new(),
         }
     }
@@ -424,39 +471,87 @@ impl AutoStore {
     /// The backend in use, once one has been chosen.
     pub fn backend(&self) -> Option<CredentialBackend> {
         self.chosen.get().map(|chosen| match chosen {
-            Chosen::Secret(_) => CredentialBackend::SecretService,
-            Chosen::File(_) => CredentialBackend::File,
+            Chosen::Keyring(_) => CredentialBackend::SecretService,
+            Chosen::File { .. } => CredentialBackend::File,
+        })
+    }
+
+    /// Why the file store is in use instead of the keyring, once chosen. Never contains a
+    /// stored value.
+    pub fn fallback_reason(&self) -> Option<&str> {
+        match self.chosen.get() {
+            Some(Chosen::File { reason, .. }) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// The backend and fallback reason, once a backend has been chosen.
+    pub fn status(&self) -> Option<CredentialStatus> {
+        Some(CredentialStatus {
+            backend: self.backend()?,
+            fallback_reason: self.fallback_reason().map(str::to_owned),
         })
     }
 
     /// Chooses the backend if needed and returns it.
     pub async fn resolve_backend(&self) -> CredentialBackend {
-        match self.store().await {
-            Chosen::Secret(_) => CredentialBackend::SecretService,
-            Chosen::File(_) => CredentialBackend::File,
+        match self.chosen().await {
+            Chosen::Keyring(_) => CredentialBackend::SecretService,
+            Chosen::File { .. } => CredentialBackend::File,
         }
     }
 
-    async fn store(&self) -> &Chosen {
-        self.chosen
-            .get_or_init(|| async {
-                match SecretServiceStore::connect(&self.service).await {
-                    Ok(store) => Chosen::Secret(store),
-                    Err(_) => Chosen::File(self.file.clone()),
-                }
-            })
-            .await
+    async fn chosen(&self) -> &Chosen {
+        self.chosen.get_or_init(|| self.choose()).await
     }
+
+    async fn choose(&self) -> Chosen {
+        let fall_back = |reason: String| {
+            log::warn!("credentials: using the 0600 file: {reason}");
+            Chosen::File {
+                store: self.file.clone(),
+                reason,
+            }
+        };
+        let keyring = match (self.connect_keyring)().await {
+            Ok(keyring) => keyring,
+            Err(error) => return fall_back(format!("the keyring is unavailable ({error})")),
+        };
+        match migrate_file_pairing(keyring.as_ref(), &self.file).await {
+            Ok(()) => Chosen::Keyring(keyring),
+            Err(error) => fall_back(format!(
+                "the saved pairing could not move into the keyring ({error})"
+            )),
+        }
+    }
+}
+
+/// Moves a pairing from the file into a keyring that holds none, then deletes the file copy.
+async fn migrate_file_pairing(
+    keyring: &dyn CredentialStore,
+    file: &FileStore,
+) -> Result<(), CredentialError> {
+    if keyring.get(KEY_BEARER).await?.is_some() {
+        return Ok(());
+    }
+    // A file that cannot be read holds nothing to move; the keyring is still usable.
+    let Ok(Some(bearer)) = file.get(KEY_BEARER).await else {
+        return Ok(());
+    };
+    for key in [KEY_DEVICE_ID, KEY_RELAY_HOST] {
+        if let Some(value) = file.get(key).await? {
+            keyring.set(key, &value).await?;
+        }
+    }
+    keyring.set(KEY_BEARER, &bearer).await?;
+    file.wipe().await?;
+    log::info!("credentials: moved the saved pairing from the file into the keyring");
+    Ok(())
 }
 
 impl CredentialStore for AutoStore {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>, CredentialError>> {
-        Box::pin(async move {
-            match self.store().await {
-                Chosen::Secret(store) => store.get(key).await,
-                Chosen::File(store) => store.get(key).await,
-            }
-        })
+        Box::pin(async move { self.chosen().await.store().get(key).await })
     }
 
     fn set<'a>(
@@ -464,30 +559,15 @@ impl CredentialStore for AutoStore {
         key: &'a str,
         value: &'a str,
     ) -> BoxFuture<'a, Result<(), CredentialError>> {
-        Box::pin(async move {
-            match self.store().await {
-                Chosen::Secret(store) => store.set(key, value).await,
-                Chosen::File(store) => store.set(key, value).await,
-            }
-        })
+        Box::pin(async move { self.chosen().await.store().set(key, value).await })
     }
 
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), CredentialError>> {
-        Box::pin(async move {
-            match self.store().await {
-                Chosen::Secret(store) => store.delete(key).await,
-                Chosen::File(store) => store.delete(key).await,
-            }
-        })
+        Box::pin(async move { self.chosen().await.store().delete(key).await })
     }
 
     fn wipe(&self) -> BoxFuture<'_, Result<(), CredentialError>> {
-        Box::pin(async move {
-            match self.store().await {
-                Chosen::Secret(store) => store.wipe().await,
-                Chosen::File(store) => store.wipe().await,
-            }
-        })
+        Box::pin(async move { self.chosen().await.store().wipe().await })
     }
 }
 
@@ -560,6 +640,108 @@ mod tests {
         std::fs::write(&path, "secret-token-not-json").unwrap();
         let error = FileStore::new(&path).get("bearer").await.unwrap_err();
         assert!(!error.to_string().contains("secret-token"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    fn keyring(store: &MemoryStore) -> KeyringConnector {
+        let store = store.clone();
+        Arc::new(move || {
+            let store: Arc<dyn CredentialStore> = Arc::new(store.clone());
+            Box::pin(async move { Ok(store) })
+        })
+    }
+
+    async fn seed_file(path: &Path) -> FileStore {
+        let file = FileStore::new(path);
+        file.set(KEY_DEVICE_ID, "d1").await.unwrap();
+        file.set(KEY_BEARER, "tok-1").await.unwrap();
+        file.set(KEY_RELAY_HOST, "my-mac.tail.ts.net")
+            .await
+            .unwrap();
+        file
+    }
+
+    #[tokio::test]
+    async fn a_pairing_left_in_the_file_moves_into_an_empty_keyring() {
+        let path = temp_path();
+        let file = seed_file(&path).await;
+        let keys = MemoryStore::new();
+        let store = AutoStore::with_keyring(CREDENTIAL_SERVICE, &path, keyring(&keys));
+
+        assert_eq!(
+            store.get(KEY_BEARER).await.unwrap().as_deref(),
+            Some("tok-1")
+        );
+
+        assert_eq!(store.backend(), Some(CredentialBackend::SecretService));
+        assert_eq!(store.fallback_reason(), None);
+        assert_eq!(
+            store.status(),
+            Some(CredentialStatus {
+                backend: CredentialBackend::SecretService,
+                fallback_reason: None,
+            })
+        );
+        assert_eq!(
+            keys.get(KEY_DEVICE_ID).await.unwrap().as_deref(),
+            Some("d1")
+        );
+        assert_eq!(
+            keys.get(KEY_RELAY_HOST).await.unwrap().as_deref(),
+            Some("my-mac.tail.ts.net")
+        );
+        assert_eq!(
+            file.get(KEY_BEARER).await.unwrap(),
+            None,
+            "no plaintext copy is left"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_keyring_pairing_wins_over_the_file() {
+        let path = temp_path();
+        let file = seed_file(&path).await;
+        let keys = MemoryStore::new();
+        keys.set(KEY_BEARER, "tok-keyring").await.unwrap();
+        let store = AutoStore::with_keyring(CREDENTIAL_SERVICE, &path, keyring(&keys));
+
+        assert_eq!(
+            store.get(KEY_BEARER).await.unwrap().as_deref(),
+            Some("tok-keyring")
+        );
+        assert_eq!(
+            file.get(KEY_BEARER).await.unwrap().as_deref(),
+            Some("tok-1")
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_keyring_falls_back_to_the_file_and_says_why() {
+        let path = temp_path();
+        seed_file(&path).await;
+        let refuse: KeyringConnector = Arc::new(|| {
+            Box::pin(async { Err(CredentialError("secret service connect: timed out".into())) })
+        });
+        let store = AutoStore::with_keyring(CREDENTIAL_SERVICE, &path, refuse);
+
+        assert_eq!(
+            store.get(KEY_BEARER).await.unwrap().as_deref(),
+            Some("tok-1")
+        );
+
+        assert_eq!(store.backend(), Some(CredentialBackend::File));
+        let reason = store.fallback_reason().unwrap();
+        assert!(reason.contains("timed out"), "{reason}");
+        assert!(!reason.contains("tok-1"));
+        assert_eq!(
+            store.status(),
+            Some(CredentialStatus {
+                backend: CredentialBackend::File,
+                fallback_reason: Some(reason.to_owned()),
+            })
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 

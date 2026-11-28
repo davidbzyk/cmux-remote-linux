@@ -1,47 +1,148 @@
 //! Tests for the app controller: the bootstrap guards, the store swap, close-code banners,
 //! unpair with server-side revoke, test notifications, and demo mode.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 use super::*;
+use crate::auth::BearerToken;
 use crate::config::AppOptions;
-use crate::credentials::MemoryStore;
+use crate::credentials::{CredentialError, CredentialStore, MemoryStore};
 use crate::http::{HttpError, HttpRequest, HttpResponse, Method};
 use crate::session::tests::{methods, play_relay};
-use crate::test_support::eventually;
+use crate::test_support::{eventually, within};
 use crate::util::BoxFuture;
 use crate::ws::tests::FakeFactory;
 
 const HOST: &str = "100.64.0.7";
 
-/// The pairing routes: register, me and revoke always succeed.
-#[derive(Default)]
+/// The pairing routes: register and me succeed, revoke answers `delete_status`. A register
+/// can be held until the test adds a permit to `register_gate`.
 struct RelayHttp {
     requests: Mutex<Vec<(Method, String, Option<String>)>>,
+    delete_status: Mutex<u16>,
+    register_gate: Mutex<Option<Arc<Semaphore>>>,
+}
+
+impl Default for RelayHttp {
+    fn default() -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+            delete_status: Mutex::new(204),
+            register_gate: Mutex::new(None),
+        }
+    }
+}
+
+impl RelayHttp {
+    fn gate_register(&self) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        *lock(&self.register_gate) = Some(gate.clone());
+        gate
+    }
+
+    fn paths(&self) -> Vec<(Method, String)> {
+        lock(&self.requests)
+            .iter()
+            .map(|(method, path, _)| (*method, path.clone()))
+            .collect()
+    }
 }
 
 impl HttpClient for RelayHttp {
     fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, HttpError>> {
+        let register =
+            (request.method, request.path.as_str()) == (Method::Post, "/v1/devices/me/register");
         let body = match (request.method, request.path.as_str()) {
             (Method::Post, "/v1/devices/me/register") => r#"{"device_id":"d1","token":"tok-1"}"#,
             (Method::Get, "/v1/devices/me") => r#"{"device_id":"d1"}"#,
             _ => "",
         };
         let status = if request.method == Method::Delete {
-            204
+            *lock(&self.delete_status)
         } else {
             200
         };
-        lock(&self.requests).push((request.method, request.path.clone(), request.bearer.clone()));
+        lock(&self.requests).push((
+            request.method,
+            request.path.clone(),
+            request.bearer.as_ref().map(BearerToken::authorization),
+        ));
         let response = HttpResponse {
             status,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: body.as_bytes().to_vec(),
         };
-        Box::pin(async move { Ok(response) })
+        let gate = register
+            .then(|| lock(&self.register_gate).clone())
+            .flatten();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await;
+            }
+            Ok(response)
+        })
+    }
+}
+
+/// A [`MemoryStore`] whose wipe can be held or failed and whose reads can be failed.
+#[derive(Default)]
+struct ScriptedStore {
+    inner: MemoryStore,
+    wipe_gate: Mutex<Option<Arc<Semaphore>>>,
+    fail_wipe: AtomicBool,
+    fail_reads: AtomicBool,
+}
+
+impl ScriptedStore {
+    fn gate_wipe(&self) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        *lock(&self.wipe_gate) = Some(gate.clone());
+        gate
+    }
+
+    fn refuse(&self) -> CredentialError {
+        CredentialError("secret service call: locked".into())
+    }
+}
+
+impl CredentialStore for ScriptedStore {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>, CredentialError>> {
+        Box::pin(async move {
+            if self.fail_reads.load(Ordering::SeqCst) {
+                return Err(self.refuse());
+            }
+            self.inner.get(key).await
+        })
+    }
+
+    fn set<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+    ) -> BoxFuture<'a, Result<(), CredentialError>> {
+        self.inner.set(key, value)
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), CredentialError>> {
+        self.inner.delete(key)
+    }
+
+    fn wipe(&self) -> BoxFuture<'_, Result<(), CredentialError>> {
+        let gate = lock(&self.wipe_gate).clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await;
+            }
+            if self.fail_wipe.load(Ordering::SeqCst) {
+                return Err(self.refuse());
+            }
+            self.inner.wipe().await
+        })
     }
 }
 
@@ -49,6 +150,7 @@ struct Fixture {
     app: AppController,
     factory: Arc<FakeFactory>,
     http: Arc<RelayHttp>,
+    credentials: Arc<ScriptedStore>,
     store: MemoryStore,
 }
 
@@ -64,9 +166,10 @@ fn options(host: &str, demo: bool) -> AppOptions {
 fn fixture(options: AppOptions) -> Fixture {
     let factory = FakeFactory::new();
     let http = Arc::new(RelayHttp::default());
-    let store = MemoryStore::new();
+    let credentials = Arc::new(ScriptedStore::default());
+    let store = credentials.inner.clone();
     let deps = AppDeps {
-        credentials: Arc::new(store.clone()),
+        credentials: credentials.clone(),
         http: http.clone(),
         ws_factory: factory.clone(),
         remote_files: Arc::new(NoRemoteFiles),
@@ -74,14 +177,21 @@ fn fixture(options: AppOptions) -> Fixture {
             config.reconnect_delay = Arc::new(|_| Box::pin(async {}));
             config.liveness_interval = None;
         })),
+        auto_store: None,
     };
     let app = AppController::new(Handle::current(), options, deps, ChangeNotifier::none());
     Fixture {
         app,
         factory,
         http,
+        credentials,
         store,
     }
+}
+
+/// Lets every spawned task run; time is paused in the tests that call it.
+async fn settle() {
+    tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
 impl Fixture {
@@ -112,6 +222,19 @@ fn messages_and_close_codes_follow_swift() {
     assert_eq!(
         connection_message(&AuthError::RelayRejected(418)),
         "The relay returned an invalid response."
+    );
+    assert_eq!(
+        connection_message(&AuthError::InvalidRelayResponse(
+            "response too large".into()
+        )),
+        "The relay returned an invalid response."
+    );
+    assert_eq!(
+        connection_message(&AuthError::Credentials(CredentialError(
+            "secret service connect: timed out".into()
+        ))),
+        "The pairing store failed (secret service connect: timed out). Unlock the desktop \
+         keyring, or check the credentials file."
     );
     assert_eq!(
         connection_state_for_close(4403),
@@ -199,7 +322,10 @@ async fn disconnect_wipes_revokes_and_closes() {
     let connection = fixture.connect_live().await;
     assert!(!fixture.store.keys().is_empty());
 
-    fixture.app.disconnect().await.unwrap();
+    within("unpair", fixture.app.disconnect())
+        .await
+        .unwrap()
+        .unwrap();
 
     assert!(fixture.store.keys().is_empty(), "the pairing is wiped");
     assert!(connection.is_cancelled());
@@ -219,9 +345,188 @@ async fn disconnect_wipes_revokes_and_closes() {
         (
             Method::Delete,
             "/v1/devices/me".to_owned(),
-            Some("tok-1".to_owned())
+            Some("Bearer tok-1".to_owned())
         )
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bootstrap_queued_before_an_unpair_does_not_pair_again() {
+    let fixture = fixture(options(HOST, false));
+
+    let bootstrap = fixture.app.bootstrap();
+    let unpair = fixture.app.disconnect();
+    within("bootstrap", bootstrap).await.unwrap();
+    within("unpair", unpair).await.unwrap().unwrap();
+    settle().await;
+
+    assert!(fixture.store.keys().is_empty(), "nothing was stored");
+    assert!(fixture.http.paths().is_empty(), "nothing was sent");
+    assert_eq!(fixture.factory.connection_count(), 0);
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registration_in_flight_when_unpair_starts_is_never_stored() {
+    let fixture = fixture(options(HOST, false));
+    let register = fixture.http.gate_register();
+    let wipe = fixture.credentials.gate_wipe();
+    within("bootstrap", fixture.app.bootstrap()).await.unwrap();
+    eventually("the register request", || fixture.http.paths().len() == 1).await;
+
+    let unpair = fixture.app.disconnect();
+    register.add_permits(1);
+    settle().await;
+    assert!(
+        fixture.store.keys().is_empty(),
+        "the session stopped before the wipe began"
+    );
+    assert_eq!(fixture.factory.connection_count(), 0);
+
+    wipe.add_permits(1);
+    within("unpair", unpair).await.unwrap().unwrap();
+    settle().await;
+    assert!(
+        fixture.store.keys().is_empty(),
+        "the late pairing is dropped"
+    );
+    assert_eq!(fixture.factory.connection_count(), 0);
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bootstrap_after_unpair_waits_for_the_wipe_and_pairs_fresh() {
+    let fixture = fixture(options(HOST, false));
+    fixture.connect_live().await;
+    let before = fixture.http.paths().len();
+    let gate = fixture.credentials.gate_wipe();
+
+    let unpair = fixture.app.disconnect();
+    let bootstrap = fixture.app.bootstrap();
+    settle().await;
+    assert_eq!(
+        fixture.http.paths().len(),
+        before,
+        "the old pairing is not used while the wipe runs"
+    );
+
+    gate.add_permits(1);
+    within("unpair", unpair).await.unwrap().unwrap();
+    within("bootstrap", bootstrap).await.unwrap();
+    let register = (Method::Post, "/v1/devices/me/register".to_owned());
+    eventually("a fresh registration", || {
+        fixture.http.paths()[before..].contains(&register)
+    })
+    .await;
+    assert!(
+        !fixture.http.paths()[before..]
+            .iter()
+            .any(|(method, _)| *method == Method::Get),
+        "the wiped pairing is never validated again"
+    );
+}
+
+#[tokio::test]
+async fn stores_from_a_session_that_is_no_longer_active_are_ignored() {
+    let fixture = fixture(options(HOST, false));
+    fixture.connect_live().await;
+    let rpc = lock(&fixture.app.inner.state).active_rpc.clone().unwrap();
+    let offline: Arc<dyn RpcDispatch> = Arc::new(OfflineRpcDispatch::new());
+    let stale = SessionStores {
+        workspace: WorkspaceStore::new(offline.clone(), ChangeNotifier::none()),
+        surface: SurfaceStore::new(offline.clone(), ChangeNotifier::none()),
+        host_status: HostStatusStore::new(offline, ChangeNotifier::none()),
+    };
+
+    let callbacks = fixture.app.inner.session_callbacks(u64::MAX);
+    (callbacks.on_stores_ready)(stale, rpc);
+
+    let stores = fixture.app.stores();
+    assert_eq!(stores.workspace.snapshot().workspaces[0].id, "w1");
+    assert_eq!(stores.host_status.battery().percent, Some(88));
+}
+
+#[tokio::test]
+async fn a_failed_revoke_still_wipes_resets_and_is_reported() {
+    let fixture = fixture(options(HOST, false));
+    fixture.connect_live().await;
+    *lock(&fixture.http.delete_status) = 500;
+
+    let error = within("unpair", fixture.app.disconnect())
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(error.step, UnpairStep::Revoke);
+    assert!(
+        matches!(error.error, AuthError::RelayUnavailable { status: 500, .. }),
+        "{error:?}"
+    );
+    assert!(fixture.store.keys().is_empty(), "the pairing is wiped");
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
+    assert!(
+        fixture
+            .app
+            .stores()
+            .workspace
+            .snapshot()
+            .workspaces
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_wipe_is_reported_and_the_ui_still_resets() {
+    let fixture = fixture(options(HOST, false));
+    fixture.connect_live().await;
+    fixture.credentials.fail_wipe.store(true, Ordering::SeqCst);
+
+    let error = within("unpair", fixture.app.disconnect())
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(error.step, UnpairStep::Wipe);
+    assert!(error.to_string().contains("locked"), "{error}");
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
+    assert!(
+        fixture
+            .app
+            .stores()
+            .workspace
+            .snapshot()
+            .workspaces
+            .is_empty()
+    );
+    assert_eq!(
+        fixture.http.paths().last(),
+        Some(&(Method::Delete, "/v1/devices/me".to_owned())),
+        "the revoke still goes out"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_read_skips_the_revoke_and_still_wipes() {
+    let fixture = fixture(options(HOST, false));
+    fixture.connect_live().await;
+    fixture.credentials.fail_reads.store(true, Ordering::SeqCst);
+
+    let error = within("unpair", fixture.app.disconnect())
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(error.step, UnpairStep::Read);
+    assert!(fixture.store.keys().is_empty(), "the pairing is wiped");
+    assert!(
+        !fixture
+            .http
+            .paths()
+            .iter()
+            .any(|(method, _)| *method == Method::Delete),
+        "nothing to revoke with"
+    );
+    assert_eq!(fixture.app.connection(), ConnectionState::Disconnected);
 }
 
 #[tokio::test]
@@ -311,4 +616,33 @@ async fn demo_bootstrap_fills_the_stores_then_the_inbox() {
     tokio::time::sleep(DEMO_NOTIFICATION_DELAY + Duration::from_millis(10)).await;
     assert_eq!(stores.notifications.snapshot().items.len(), 4);
     assert_eq!(fixture.factory.connection_count(), 0);
+}
+
+#[tokio::test]
+async fn credential_status_reports_the_auto_store_backend_once_chosen() {
+    let fixture = fixture(options(HOST, false));
+    assert_eq!(fixture.app.credential_status(), None, "not an AutoStore");
+
+    let path = std::env::temp_dir()
+        .join(format!("cmux-app-test-{}", uuid::Uuid::new_v4().simple()))
+        .join("credentials.json");
+    let refuse: crate::credentials::KeyringConnector = Arc::new(|| {
+        Box::pin(async { Err(CredentialError("secret service connect: no bus".into())) })
+    });
+    let store = Arc::new(AutoStore::with_keyring("cmux-remote", &path, refuse));
+    let mut deps = AppDeps::production().unwrap();
+    deps.credentials = store.clone();
+    deps.auto_store = Some(store.clone());
+    let app = AppController::new(
+        Handle::current(),
+        options(HOST, false),
+        deps,
+        ChangeNotifier::none(),
+    );
+    assert_eq!(app.credential_status(), None, "nothing chosen yet");
+
+    store.resolve_backend().await;
+    let status = app.credential_status().unwrap();
+    assert_eq!(status.backend, crate::credentials::CredentialBackend::File);
+    assert!(status.fallback_reason.unwrap().contains("no bus"));
 }

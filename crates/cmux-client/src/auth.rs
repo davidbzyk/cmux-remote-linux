@@ -16,13 +16,41 @@ use crate::util::BoxFuture;
 /// `Retry-After` value used when a 503 carries none, or a non-finite one.
 const DEFAULT_RETRY_AFTER_SECS: f64 = 5.0;
 
+/// The relay's bearer token. Debug output is redacted and there is no `Display`; the raw
+/// value only leaves through [`authorization`](Self::authorization), for the header. Tokens
+/// come from registration or the credential store (or [`AuthCredentials::new`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct BearerToken(String);
+
+impl BearerToken {
+    pub(crate) fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    /// The `Authorization` header value, `Bearer <token>`.
+    pub fn authorization(&self) -> String {
+        format!("Bearer {}", self.0)
+    }
+
+    /// Whether the token can sit in a header line: no control bytes and no spaces.
+    pub(crate) fn is_header_safe(&self) -> bool {
+        !self.0.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    }
+}
+
+impl fmt::Debug for BearerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BearerToken(<redacted>)")
+    }
+}
+
 /// A device id and the bearer token that authenticates it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AuthCredentials {
     /// The relay-assigned device id.
     pub device_id: String,
-    /// The bearer token. Never printed.
-    pub bearer: String,
+    /// The bearer token.
+    pub bearer: BearerToken,
 }
 
 impl AuthCredentials {
@@ -30,7 +58,7 @@ impl AuthCredentials {
     pub fn new(device_id: impl Into<String>, bearer: impl Into<String>) -> Self {
         Self {
             device_id: device_id.into(),
-            bearer: bearer.into(),
+            bearer: BearerToken::new(bearer),
         }
     }
 }
@@ -47,9 +75,12 @@ impl fmt::Debug for AuthCredentials {
 /// Why pairing or the credential preflight failed: Swift's `AuthError`.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum AuthError {
-    /// The relay answered something that is not the documented JSON.
-    #[error("the relay returned an invalid response")]
-    InvalidRelayResponse,
+    /// The relay answered something that is not the documented JSON, or a response this
+    /// client refuses (Linux: a body over the 1 MiB cap, a transfer encoding it does not
+    /// speak, a value that cannot go in a request head). The text names the cause, never
+    /// payload content.
+    #[error("the relay returned an invalid response ({0})")]
+    InvalidRelayResponse(String),
     /// No host is configured.
     #[error("no relay host is configured")]
     MissingHost,
@@ -96,8 +127,19 @@ impl AuthError {
 }
 
 impl From<HttpError> for AuthError {
+    /// Refusals unique to the Linux client are terminal: retrying gets the same answer.
+    /// Timeouts, connection errors and malformed responses stay retryable, as URLSession's
+    /// `URLError` is in Swift.
     fn from(error: HttpError) -> Self {
-        AuthError::Transport(error.to_string())
+        match error {
+            HttpError::Unsupported(cause) => AuthError::InvalidRelayResponse(cause.to_owned()),
+            HttpError::InvalidRequest(field) => {
+                AuthError::InvalidRelayResponse(format!("request refused: {field}"))
+            }
+            HttpError::Timeout | HttpError::Transport(_) | HttpError::InvalidResponse(_) => {
+                AuthError::Transport(error.to_string())
+            }
+        }
     }
 }
 
@@ -228,7 +270,7 @@ impl AuthClient {
         let Some(device_id) = self.store.get(KEY_DEVICE_ID).await? else {
             return Ok(None);
         };
-        Ok(Some(AuthCredentials { device_id, bearer }))
+        Ok(Some(AuthCredentials::new(device_id, bearer)))
     }
 
     /// Deletes the device id and bearer, as Swift's `AuthClient.wipe` does.
@@ -271,15 +313,12 @@ impl AuthClient {
         if response.status != 200 {
             return Err(classified_error(&response));
         }
-        let payload: RegisterResponse =
-            serde_json::from_slice(&response.body).map_err(|_| AuthError::InvalidRelayResponse)?;
+        let payload: RegisterResponse = serde_json::from_slice(&response.body)
+            .map_err(|_| AuthError::InvalidRelayResponse("undecodable register response".into()))?;
         self.store.set(KEY_DEVICE_ID, &payload.device_id).await?;
         self.store.set(KEY_BEARER, &payload.token).await?;
         self.store.set(KEY_RELAY_HOST, &self.host).await?;
-        Ok(AuthCredentials {
-            device_id: payload.device_id,
-            bearer: payload.token,
-        })
+        Ok(AuthCredentials::new(payload.device_id, payload.token))
     }
 
     async fn validate(&self, credentials: AuthCredentials) -> Result<AuthCredentials, AuthError> {
@@ -290,7 +329,9 @@ impl AuthClient {
         match response.status {
             200 => {
                 let payload: DeviceStatusResponse = serde_json::from_slice(&response.body)
-                    .map_err(|_| AuthError::InvalidRelayResponse)?;
+                    .map_err(|_| {
+                        AuthError::InvalidRelayResponse("undecodable device status".into())
+                    })?;
                 if payload.device_id != credentials.device_id {
                     self.store.set(KEY_DEVICE_ID, &payload.device_id).await?;
                 }
@@ -306,13 +347,13 @@ impl AuthClient {
         }
     }
 
-    fn request(&self, method: Method, path: &str, bearer: Option<&str>) -> HttpRequest {
+    fn request(&self, method: Method, path: &str, bearer: Option<&BearerToken>) -> HttpRequest {
         HttpRequest {
             method,
             host: self.host.clone(),
             port: self.port,
             path: path.to_owned(),
-            bearer: bearer.map(str::to_owned),
+            bearer: bearer.cloned(),
         }
     }
 }
@@ -430,7 +471,10 @@ pub(crate) mod tests {
         let http = MockHttp::new(|request| {
             assert_eq!(request.path, "/v1/devices/me");
             assert_eq!(request.method, Method::Get);
-            assert_eq!(request.bearer.as_deref(), Some("abc"));
+            assert_eq!(
+                request.bearer.as_ref().map(BearerToken::authorization),
+                Some("Bearer abc".to_owned())
+            );
             Ok(HttpResponse::new(200, r#"{"device_id":"d1"}"#))
         });
         let credentials = client(HOST, &store, http)
@@ -601,7 +645,90 @@ pub(crate) mod tests {
             .prepare_credentials()
             .await
             .unwrap_err();
-        assert_eq!(error, AuthError::InvalidRelayResponse);
+        assert!(
+            matches!(error, AuthError::InvalidRelayResponse(_)),
+            "{error:?}"
+        );
+        assert!(!error.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn responses_only_linux_refuses_are_terminal_and_name_the_cause() {
+        for refusal in [
+            HttpError::Unsupported("transfer-encoding is not supported"),
+            HttpError::Unsupported("response too large"),
+            HttpError::InvalidRequest("bearer"),
+        ] {
+            let http = MockHttp::new(move |_| Err(refusal.clone()));
+            let error = client(HOST, &MemoryStore::new(), http)
+                .prepare_credentials()
+                .await
+                .unwrap_err();
+            assert!(!error.is_retryable(), "{error:?}");
+            let AuthError::InvalidRelayResponse(cause) = &error else {
+                panic!("{error:?}");
+            };
+            assert!(!cause.is_empty());
+        }
+        for retryable in [
+            HttpError::Timeout,
+            HttpError::Transport("connection refused".into()),
+            HttpError::InvalidResponse("status line"),
+        ] {
+            let http = MockHttp::new(move |_| Err(retryable.clone()));
+            let error = client(HOST, &MemoryStore::new(), http)
+                .prepare_credentials()
+                .await
+                .unwrap_err();
+            assert!(error.is_retryable(), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chunked_registration_response_over_tcp_is_terminal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let auth = AuthClient::new(
+            "127.0.0.1",
+            port,
+            Arc::new(MemoryStore::new()),
+            Arc::new(crate::http::TcpHttpClient),
+        );
+        let error = auth.prepare_credentials().await.unwrap_err();
+        assert_eq!(
+            error,
+            AuthError::InvalidRelayResponse("transfer-encoding is not supported".into())
+        );
+        assert!(!error.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn a_host_change_whose_registration_fails_leaves_no_old_bearer() {
+        let store = MemoryStore::new();
+        seed(&store, "old-mac.tailnet.ts.net").await;
+        let http = MockHttp::new(|_| Ok(HttpResponse::new(500, "")));
+        let error = client(HOST, &store, http)
+            .prepare_credentials()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthError::RelayUnavailable { status: 500, .. }
+        ));
+        assert_eq!(store.get(KEY_BEARER).await.unwrap(), None);
+        assert_eq!(store.get(KEY_DEVICE_ID).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -632,7 +759,10 @@ pub(crate) mod tests {
         let http = MockHttp::new(|request| {
             assert_eq!(request.method, Method::Delete);
             assert_eq!(request.path, "/v1/devices/me");
-            assert_eq!(request.bearer.as_deref(), Some("abc"));
+            assert_eq!(
+                request.bearer.as_ref().map(BearerToken::authorization),
+                Some("Bearer abc".to_owned())
+            );
             Ok(HttpResponse::new(204, ""))
         });
         let auth = client(HOST, &MemoryStore::new(), http);
@@ -681,5 +811,8 @@ pub(crate) mod tests {
     fn debug_never_prints_the_bearer() {
         let text = format!("{:?}", AuthCredentials::new("d1", "very-secret"));
         assert!(!text.contains("very-secret"));
+        let token = BearerToken::new("very-secret");
+        assert_eq!(format!("{token:?}"), "BearerToken(<redacted>)");
+        assert_eq!(token.authorization(), "Bearer very-secret");
     }
 }

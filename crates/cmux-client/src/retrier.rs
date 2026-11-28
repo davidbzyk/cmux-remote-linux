@@ -75,7 +75,13 @@ impl RelayCredentialRetrier {
         let alive = || !cancel.is_cancelled() && should_continue();
         let mut transport_delay = Duration::from_secs(1);
         while alive() {
-            let error = match auth.prepare_credentials().await {
+            // Linux: a cancelled preparation drops the request in flight, as Swift's task
+            // cancellation does to URLSession, so a late registration is never stored.
+            let attempt = tokio::select! {
+                result = auth.prepare_credentials() => result,
+                () = cancel.cancelled() => return Err(PrepareError::Cancelled),
+            };
+            let error = match attempt {
                 Ok(credentials) if alive() => return Ok(credentials),
                 Ok(_) => return Err(PrepareError::Cancelled),
                 Err(error) => error,

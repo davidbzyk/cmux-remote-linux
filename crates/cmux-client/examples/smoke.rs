@@ -105,7 +105,7 @@ async fn run() -> Result<()> {
         format!("ws://{host}:{port}/v1/ws"),
         vec![
             ("Sec-WebSocket-Protocol".into(), WS_SUBPROTOCOL.into()),
-            ("Authorization".into(), format!("Bearer {}", me.bearer)),
+            ("Authorization".into(), me.bearer.authorization()),
         ],
         Arc::new(TungsteniteFactory),
         cmux_client::ws::default_reconnect_delay(),

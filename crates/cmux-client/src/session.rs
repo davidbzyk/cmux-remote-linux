@@ -280,17 +280,25 @@ impl LiveRelaySession {
         });
     }
 
+    /// Stops preparing credentials and the liveness probe at once, without waiting. Unpair
+    /// calls this before its wipe so a registration in flight cannot store a pairing after
+    /// it. [`close`](Self::close) does this too.
+    pub fn cancel_preparation(&self) {
+        let mut state = lock(&self.inner.state);
+        state.generation = state.generation.wrapping_add(1);
+        for token in [state.preparation.take(), state.liveness.take()]
+            .into_iter()
+            .flatten()
+        {
+            token.cancel();
+        }
+    }
+
     /// Stops preparing, stops the probe, and closes the client and its socket for good.
     pub async fn close(&self) {
+        self.cancel_preparation();
         let (rpc, stores) = {
             let mut state = lock(&self.inner.state);
-            state.generation = state.generation.wrapping_add(1);
-            for token in [state.preparation.take(), state.liveness.take()]
-                .into_iter()
-                .flatten()
-            {
-                token.cancel();
-            }
             (state.rpc.take(), state.stores.take())
         };
         if let Some(stores) = stores {
@@ -318,7 +326,7 @@ impl Inner {
             ),
             (
                 "Authorization".to_owned(),
-                format!("Bearer {}", credentials.bearer),
+                credentials.bearer.authorization(),
             ),
         ];
         let before_reconnect: PreflightFn = {

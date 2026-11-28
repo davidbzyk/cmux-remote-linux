@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::auth::BearerToken;
 use crate::util::BoxFuture;
 
 /// Largest response the client reads. The relay's JSON answers are a few hundred bytes.
@@ -56,7 +57,7 @@ pub struct HttpRequest {
     /// Absolute path, such as `/v1/devices/me`.
     pub path: String,
     /// Bearer token for the `Authorization` header, when the route needs one.
-    pub bearer: Option<String>,
+    pub bearer: Option<BearerToken>,
 }
 
 impl fmt::Debug for HttpRequest {
@@ -123,6 +124,10 @@ pub enum HttpError {
     /// The request contained a byte that cannot appear in a request line or header.
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
+    /// A well-formed response this client refuses: a body over the 1 MiB cap or a transfer
+    /// encoding it does not speak. Linux only; URLSession accepts both.
+    #[error("unsupported response: {0}")]
+    Unsupported(&'static str),
 }
 
 /// Sends one request and returns the response, the counterpart of `HTTPClientFacade`.
@@ -168,7 +173,7 @@ async fn send_once(request: HttpRequest, limit: Duration) -> Result<HttpResponse
         }
         raw.extend_from_slice(chunk.get(..read).unwrap_or_default());
         if raw.len() > MAX_RESPONSE_BYTES {
-            return Err(HttpError::InvalidResponse("response too large"));
+            return Err(HttpError::Unsupported("response too large"));
         }
         if let Some(response) = complete_response(&raw)? {
             return Ok(response);
@@ -195,11 +200,11 @@ pub(crate) fn encode_request(request: &HttpRequest) -> Result<String, HttpError>
         request.port
     );
     if let Some(bearer) = &request.bearer {
-        if !clean(bearer) {
+        if !bearer.is_header_safe() {
             return Err(HttpError::InvalidRequest("bearer"));
         }
-        head.push_str("Authorization: Bearer ");
-        head.push_str(bearer);
+        head.push_str("Authorization: ");
+        head.push_str(&bearer.authorization());
         head.push_str("\r\n");
     }
     if matches!(request.method, Method::Post | Method::Delete) {
@@ -280,9 +285,7 @@ fn parse_head(head: &[u8]) -> Result<(u16, Vec<(String, String)>), HttpError> {
     if headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("transfer-encoding") && !value.eq_ignore_ascii_case("identity")
     }) {
-        return Err(HttpError::InvalidResponse(
-            "transfer-encoding is not supported",
-        ));
+        return Err(HttpError::Unsupported("transfer-encoding is not supported"));
     }
     Ok((status, headers))
 }
@@ -310,7 +313,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 4399,
             path: path.into(),
-            bearer: bearer.map(str::to_owned),
+            bearer: bearer.map(BearerToken::new),
         }
     }
 
@@ -360,12 +363,12 @@ mod tests {
 
     #[test]
     fn rejects_chunked_and_malformed_responses() {
-        assert!(
+        assert_eq!(
             parse_response(
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
                 true
-            )
-            .is_err()
+            ),
+            Err(HttpError::Unsupported("transfer-encoding is not supported"))
         );
         assert!(parse_response(b"SSH-2.0\r\n\r\n", true).is_err());
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}", true).is_err());

@@ -6,6 +6,7 @@
 //! and do their work on the tokio runtime the app passes in; every change reaches the UI
 //! through the [`ChangeNotifier`].
 
+use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -13,11 +14,12 @@ use std::time::Duration;
 use cmux_proto::{NotificationRecord, PushFrame};
 use serde_json::json;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::auth::{AuthClient, AuthError};
 use crate::config::AppOptions;
-use crate::credentials::{AutoStore, CredentialError, CredentialStore};
+use crate::credentials::{AutoStore, CredentialError, CredentialStatus, CredentialStore};
 use crate::demo::{self, DemoRpcDispatch};
 use crate::dispatch::OfflineRpcDispatch;
 use crate::endpoint::is_allowed_relay_host;
@@ -43,7 +45,13 @@ pub const DISALLOWED_HOST_MESSAGE: &str = "Tailscale host or 100.64.0.0/10 addre
 /// How long demo mode waits before filling the inbox.
 pub const DEMO_NOTIFICATION_DELAY: Duration = Duration::from_millis(1500);
 
+/// Swift's fallback text for an auth failure it has no specific message for.
+const INVALID_RELAY_RESPONSE_MESSAGE: &str = "The relay returned an invalid response.";
+
 /// The text shown for an auth failure: Swift's `connectionMessage(for:)`.
+///
+/// Linux addition: a credential store failure names the keyring or file problem, where Swift
+/// shows the generic invalid-response text (the iOS Keychain rarely fails).
 pub fn connection_message(error: &AuthError) -> String {
     match error {
         AuthError::PairingRemoved => {
@@ -56,10 +64,15 @@ pub fn connection_message(error: &AuthError) -> String {
         AuthError::DisallowedHost => "Enter a Tailscale IP or tailnet DNS name.",
         AuthError::MissingHost => "Enter the Mac Tailscale address in Settings.",
         AuthError::Transport(_) => "The Mac relay is unreachable.",
-        AuthError::InvalidRelayResponse
+        AuthError::Credentials(CredentialError(cause)) => {
+            return format!(
+                "The pairing store failed ({cause}). Unlock the desktop keyring, or check the \
+                 credentials file."
+            );
+        }
+        AuthError::InvalidRelayResponse(_)
         | AuthError::MissingBearer
-        | AuthError::RelayRejected(_)
-        | AuthError::Credentials(_) => "The relay returned an invalid response.",
+        | AuthError::RelayRejected(_) => INVALID_RELAY_RESPONSE_MESSAGE,
     }
     .to_owned()
 }
@@ -73,9 +86,7 @@ pub fn connection_state_for_close(code: i32) -> ConnectionState {
         CLOSE_REGISTRATION_DENIED => {
             ConnectionState::Error(connection_message(&AuthError::RegistrationDenied))
         }
-        CLOSE_PREFLIGHT_FAILED => {
-            ConnectionState::Error(connection_message(&AuthError::InvalidRelayResponse))
-        }
+        CLOSE_PREFLIGHT_FAILED => ConnectionState::Error(INVALID_RELAY_RESPONSE_MESSAGE.to_owned()),
         _ => ConnectionState::Disconnected,
     }
 }
@@ -96,10 +107,13 @@ pub struct AppDeps {
     pub remote_files: Arc<dyn RemoteFilesHook>,
     /// Adjusts each session's config before it starts, for tests.
     pub configure_session: Option<ConfigureSession>,
+    /// The same store as `credentials` when it is the [`AutoStore`], so Settings can show
+    /// which backend holds the pairing and why.
+    pub auto_store: Option<Arc<AutoStore>>,
 }
 
-impl std::fmt::Debug for AppDeps {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for AppDeps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppDeps").finish_non_exhaustive()
     }
 }
@@ -112,12 +126,14 @@ impl AppDeps {
     ///
     /// Fails when neither `XDG_STATE_HOME` nor `HOME` is set.
     pub fn production() -> Result<Self, CredentialError> {
+        let store = Arc::new(AutoStore::for_app()?);
         Ok(Self {
-            credentials: Arc::new(AutoStore::for_app()?),
+            credentials: store.clone(),
             http: Arc::new(TcpHttpClient),
             ws_factory: Arc::new(TungsteniteFactory),
             remote_files: Arc::new(NoRemoteFiles),
             configure_session: None,
+            auto_store: Some(store),
         })
     }
 }
@@ -145,8 +161,46 @@ pub struct TestNotificationResult {
     pub round_trip: Option<JoinHandle<Result<(), RpcCallError>>>,
 }
 
+/// The unpair step that failed. The UI resets whichever step fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpairStep {
+    /// Reading the saved pairing, so there was nothing to revoke with.
+    Read,
+    /// Deleting the saved pairing from this machine.
+    Wipe,
+    /// Revoking the pairing on the Mac (`DELETE /v1/devices/me`).
+    Revoke,
+}
+
+impl fmt::Display for UnpairStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            UnpairStep::Read => "reading the saved pairing",
+            UnpairStep::Wipe => "deleting the saved pairing",
+            UnpairStep::Revoke => "revoking the pairing on the Mac",
+        })
+    }
+}
+
+/// An unpair that did not finish every step. New for Linux: Swift ignores a failed wipe
+/// (`try?`). When several steps fail, the wipe failure is the one returned, because it leaves
+/// the pairing on this machine; every failure is logged.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("unpair: {step} failed: {error}")]
+pub struct UnpairError {
+    /// The step that failed.
+    pub step: UnpairStep,
+    /// Why.
+    pub error: AuthError,
+}
+
 struct AppState {
     options: AppOptions,
+    /// Bumped by every unpair and reconnect. A bootstrap started under an older generation
+    /// does nothing, so an unpair cannot be undone by a bootstrap already queued.
+    generation: u64,
+    /// Unpairs started; a bootstrap waits until `AppInner::unpairs_done` catches up.
+    unpairs_started: u64,
     workspace: WorkspaceStore,
     surface: SurfaceStore,
     host_status: HostStatusStore,
@@ -162,6 +216,9 @@ struct AppInner {
     notifier: ChangeNotifier,
     notifications: NotificationStore,
     state: Mutex<AppState>,
+    /// Unpairs whose wipe has finished. Swift's wipe is synchronous; here a bootstrap waits on
+    /// this so it never reads a pairing that an unpair is deleting.
+    unpairs_done: watch::Sender<u64>,
 }
 
 /// The app's connection lifecycle. Cheap to clone.
@@ -170,8 +227,8 @@ pub struct AppController {
     inner: Arc<AppInner>,
 }
 
-impl std::fmt::Debug for AppController {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for AppController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = lock(&self.inner.state);
         f.debug_struct("AppController")
             .field("options", &state.options)
@@ -193,6 +250,8 @@ impl AppController {
         let notifications = NotificationStore::new(notifier.clone());
         let state = AppState {
             options,
+            generation: 0,
+            unpairs_started: 0,
             workspace: WorkspaceStore::new(offline(), notifier.clone()),
             surface: SurfaceStore::new(offline(), notifier.clone()),
             host_status: HostStatusStore::new(offline(), notifier.clone()),
@@ -208,6 +267,7 @@ impl AppController {
                 notifier,
                 notifications,
                 state: Mutex::new(state),
+                unpairs_done: watch::Sender::new(0),
             }),
         }
     }
@@ -221,6 +281,12 @@ impl AppController {
             host_status: state.host_status.clone(),
             notifications: self.inner.notifications.clone(),
         }
+    }
+
+    /// Which backend holds the pairing and, for the file, why; `None` until the store is
+    /// first used or when the store is not the [`AutoStore`]. New for Linux, for Settings.
+    pub fn credential_status(&self) -> Option<CredentialStatus> {
+        self.inner.deps.auto_store.as_ref()?.status()
     }
 
     /// The connection banner.
@@ -269,51 +335,82 @@ impl AppController {
         self.inner.runtime.spawn(future)
     }
 
-    /// Connects (or starts demo mode) once: Swift's `bootstrapOnce`.
+    /// Connects (or starts demo mode) once: Swift's `bootstrapOnce`. Does nothing if an
+    /// unpair or reconnect starts before it runs.
     pub fn bootstrap(&self) -> JoinHandle<()> {
+        let generation = lock(&self.inner.state).generation;
         let inner = self.inner.clone();
         self.inner
             .runtime
-            .spawn(async move { inner.bootstrap_once().await })
+            .spawn(async move { inner.bootstrap_once(generation).await })
     }
 
     /// Drops the session, resets the stores and bootstraps again.
     pub fn reconnect(&self) -> JoinHandle<()> {
-        let session = self.inner.forget_session();
+        let (session, generation) = self.inner.forget_session();
         let inner = self.inner.clone();
         self.inner.runtime.spawn(async move {
             inner.deps.remote_files.deactivate(false).await;
             if let Some(session) = session {
                 session.close().await;
             }
-            inner.bootstrap_once().await;
+            inner.bootstrap_once(generation).await;
         })
     }
 
     /// Unpairs: forgets the pairing, resets the stores and closes the session. New for Linux,
-    /// the relay is also asked to revoke the pairing (`DELETE /v1/devices/me`), best effort,
-    /// with the credentials read before the local wipe.
-    pub fn disconnect(&self) -> JoinHandle<()> {
+    /// the relay is also asked to revoke the pairing (`DELETE /v1/devices/me`), with the
+    /// credentials read before the local wipe, and the result says which step failed. The
+    /// stores reset at once whatever fails.
+    pub fn disconnect(&self) -> JoinHandle<Result<(), UnpairError>> {
         let (host, port) = {
-            let state = lock(&self.inner.state);
+            let mut state = lock(&self.inner.state);
+            state.unpairs_started = state.unpairs_started.wrapping_add(1);
             match &state.active_session {
                 Some(session) => (session.host().to_owned(), session.port()),
                 None => (state.options.host.clone(), state.options.port),
             }
         };
-        let session = self.inner.forget_session();
+        let (session, _) = self.inner.forget_session();
         let inner = self.inner.clone();
         self.inner.runtime.spawn(async move {
             let deps = &inner.deps;
             let auth = AuthClient::new(host, port, deps.credentials.clone(), deps.http.clone());
-            let captured = auth.stored_credentials().await.ok().flatten();
-            let _ = deps.credentials.wipe().await;
+            let mut failures = Vec::new();
+            let captured = auth.stored_credentials().await.unwrap_or_else(|error| {
+                failures.push(UnpairError {
+                    step: UnpairStep::Read,
+                    error,
+                });
+                None
+            });
+            if let Err(error) = deps.credentials.wipe().await {
+                failures.push(UnpairError {
+                    step: UnpairStep::Wipe,
+                    error: error.into(),
+                });
+            }
+            inner
+                .unpairs_done
+                .send_modify(|done| *done = done.wrapping_add(1));
             deps.remote_files.deactivate(true).await;
             if let Some(session) = session {
                 session.close().await;
             }
-            if let Some(credentials) = captured {
-                let _ = auth.unregister(&credentials).await;
+            if let Some(credentials) = captured
+                && let Err(error) = auth.unregister(&credentials).await
+            {
+                failures.push(UnpairError {
+                    step: UnpairStep::Revoke,
+                    error,
+                });
+            }
+            for failure in &failures {
+                log::warn!("{failure}");
+            }
+            match failures.iter().position(|f| f.step == UnpairStep::Wipe) {
+                Some(index) => Err(failures.swap_remove(index)),
+                None => failures.into_iter().next().map_or(Ok(()), Err),
             }
         })
     }
@@ -382,26 +479,38 @@ impl AppController {
 
 impl AppInner {
     /// Clears the session and resets the stores, the synchronous half of Swift's `reconnect`
-    /// and `disconnect`.
-    fn forget_session(&self) -> Option<LiveRelaySession> {
+    /// and `disconnect`. Also starts a new generation and stops the old session preparing
+    /// credentials at once, so neither a queued bootstrap nor a registration in flight can
+    /// pair again behind an unpair. Returns the new generation.
+    fn forget_session(&self) -> (Option<LiveRelaySession>, u64) {
         let mut state = lock(&self.state);
+        state.generation = state.generation.wrapping_add(1);
         let session = state.active_session.take();
+        if let Some(session) = &session {
+            session.cancel_preparation();
+        }
         state.active_rpc = None;
         state.workspace.reset();
         state.surface.reset();
         state.host_status.reset();
         state.bootstrapped = false;
-        session
+        (session, state.generation)
     }
 
     fn workspace(&self) -> WorkspaceStore {
         lock(&self.state).workspace.clone()
     }
 
-    async fn bootstrap_once(self: &Arc<Self>) {
+    async fn bootstrap_once(self: &Arc<Self>, generation: u64) {
+        let unpairs = lock(&self.state).unpairs_started;
+        let _ = self
+            .unpairs_done
+            .subscribe()
+            .wait_for(|done| *done >= unpairs)
+            .await;
         let (options, presenter) = {
             let mut state = lock(&self.state);
-            if state.bootstrapped {
+            if state.bootstrapped || state.generation != generation {
                 return;
             }
             state.bootstrapped = true;
@@ -469,6 +578,9 @@ impl AppInner {
                 let Some(app) = ready() else { return };
                 {
                     let mut state = lock(&app.state);
+                    if state.active_session.as_ref().map(LiveRelaySession::id) != Some(session_id) {
+                        return;
+                    }
                     state.workspace = stores.workspace;
                     state.surface = stores.surface;
                     state.host_status = stores.host_status;

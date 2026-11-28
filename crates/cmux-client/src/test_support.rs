@@ -43,7 +43,9 @@ impl CredentialPreparer for ScriptedPreparer {
         *lock(&self.calls) += 1;
         let step = lock(&self.steps)
             .pop_front()
-            .unwrap_or(Err(AuthError::InvalidRelayResponse));
+            .unwrap_or(Err(AuthError::InvalidRelayResponse(
+                "no scripted step".into(),
+            )));
         Box::pin(async move { step })
     }
 
