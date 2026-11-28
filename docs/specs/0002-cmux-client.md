@@ -95,8 +95,12 @@ store.
   admit this machine's Tailscale login (an independent `curl` got the same 403). The client
   reported the denial correctly; the WebSocket, RPC and checksum steps are not verified live
   yet.
-- **In-process fake relay** (a real tungstenite listener enforcing bearer, subprotocol, the
-  100 ms hello and the envelope rules): planned.
+- **In-process fake relay** (`src/fake_relay_tests.rs`): a tokio listener with a tungstenite
+  accept that enforces the bearer, the `cmuxremote.v1` subprotocol, the hello within 100 ms
+  and the request envelope. A `LiveRelaySession` on the production socket pairs, sends the
+  hello, runs the open sequence and streams a screen whose checksum matches; the socket
+  reports close codes 4401, 1000, 1005 (no code) and 0 (no close frame) as URLSession does;
+  a 2 MiB frame passes the 8 MiB cap.
 
 ## Out of scope
 

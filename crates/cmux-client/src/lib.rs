@@ -23,6 +23,8 @@ mod util;
 pub mod ws;
 
 #[cfg(test)]
+mod fake_relay_tests;
+#[cfg(test)]
 mod test_support;
 
 pub use util::{BoxFuture, CancelToken, ChangeNotifier};
