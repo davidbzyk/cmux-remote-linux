@@ -528,15 +528,32 @@ impl SurfaceStore {
                 return;
             }
         };
+        let rev = {
+            let internal = lock(&self.inner.internal);
+            let state = &internal.state;
+            if state.subscribed.as_deref() != Some(surface_id)
+                || state.subscribed_workspace_id.as_deref() != Some(workspace_id.as_str())
+            {
+                return;
+            }
+            state.rev
+        };
+        // Swift computes `rev + 1`, which traps at `Int.max`.
+        let screen = read_text_screen(&text, rev.saturating_add(1));
+        // Safety guard: no more rows than a `screen.full` may carry. Reading again would get
+        // the same reply, so it is dropped like a failed read.
+        if screen.rows.len() > MAX_ROWS {
+            log::info!("surface.read_text resync dropped: more rows than a screen may hold");
+            return;
+        }
         let mut internal = lock(&self.inner.internal);
         let state = &internal.state;
         if state.subscribed.as_deref() != Some(surface_id)
             || state.subscribed_workspace_id.as_deref() != Some(workspace_id.as_str())
+            || state.rev != rev
         {
             return;
         }
-        // Swift computes `rev + 1`, which traps at `Int.max`.
-        let screen = read_text_screen(&text, state.rev.saturating_add(1));
         let epoch = internal.epoch();
         internal.state.screen = TerminalScreen {
             rows: screen.rows,

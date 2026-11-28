@@ -5,19 +5,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use cmux_proto::diff::MAX_ROWS;
 use cmux_proto::{
     CursorPos, DiffOp, EventCategory, EventFrame, Key, KeyModifier, NotificationRecord, PushFrame,
-    ScreenChecksum, ScreenDiff, ScreenFull,
+    RpcResponse, ScreenChecksum, ScreenDiff, ScreenFull,
 };
 use serde_json::{Value, json};
 
 use super::*;
 use crate::ChangeNotifier;
-use crate::rpc::RpcDispatch;
+use crate::rpc::{RpcCallError, RpcDispatch};
 use crate::test_support::{
     Call, FailingRpc, RateLimitingRpc, StubRpc, SubscribeRejectingRpc, UnsubscribeGatingRpc,
-    eventually,
+    eventually, ok_response, within,
 };
+use crate::util::BoxFuture;
 
 fn workspace_store(rpc: Arc<dyn RpcDispatch>) -> WorkspaceStore {
     WorkspaceStore::new(rpc, ChangeNotifier::none())
@@ -707,6 +709,35 @@ async fn surface_store_reports_input_dispatch_failure() {
     };
     assert!(message.contains("closed") || message.contains("offline"));
     assert!(status.is_error());
+}
+
+// MARK: read_text resync
+
+/// Safety guard: a `read_text` reply with more rows than a screen frame may carry is
+/// dropped like a failed read, as `screen.full` frames over the cap are.
+#[tokio::test]
+async fn a_read_text_over_the_row_cap_leaves_the_screen_as_it_was() {
+    struct HugeRead;
+    impl RpcDispatch for HugeRead {
+        fn call<'a>(
+            &'a self,
+            method: &'a str,
+            _params: Value,
+        ) -> BoxFuture<'a, Result<RpcResponse, RpcCallError>> {
+            let result = match method {
+                "surface.read_text" => json!({"text": "x\n".repeat(MAX_ROWS + 1)}),
+                _ => json!({}),
+            };
+            Box::pin(async move { Ok(ok_response(result)) })
+        }
+    }
+    let store = surface_store(Arc::new(HugeRead));
+    within("subscribe", store.subscribe("w1", "s1")).await;
+    let state = store.snapshot();
+    assert_eq!(state.subscribed.as_deref(), Some("s1"));
+    assert_eq!(state.rev, 0);
+    assert!(state.screen.rows.len() <= MAX_ROWS);
+    assert!(state.screen.rows.iter().all(String::is_empty));
 }
 
 // MARK: checksum reconcile (ChecksumReconcileTests)
