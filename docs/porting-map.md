@@ -1,9 +1,10 @@
 # Porting map
 
 This app is a port of the iOS app in [cmux Remote](https://github.com/NewTurn2017/cmux-remote).
-The port source is pinned to commit `87bf21f` (version 1.1.4) of the maintainer's fork, which is
-also the relay version this client is tested against. Behavior comes from that Swift source. If
-the Swift code and this table disagree, the Swift code wins, and the table gets fixed.
+The port source is pinned to upstream commit [`87bf21f`](https://github.com/NewTurn2017/cmux-remote/tree/87bf21f) (version 1.1.4), which is also
+the relay version this client targets. Relay 2.0.0 is not verified. Behavior comes from that
+Swift source. If the Swift code and this table disagree, the Swift code wins, and the table gets
+fixed.
 
 Each row maps Swift files to the Rust module that ports them. "Divergences" lists every place
 the port behaves differently on purpose.
@@ -37,29 +38,63 @@ the port behaves differently on purpose.
 
 1. **Diff ops are validated before they are applied.** Swift traps on a negative row index and
    grows a screen without limit on a huge one. `diff::apply` checks every op first and returns
-   `DiffApplyError` without touching the screen, and it caps growth at `diff::MAX_ROWS` (10,000).
-   The client answers an error by asking the relay for a fresh `screen.full`.
+   `DiffApplyError` without touching the screen. It caps growth at `diff::MAX_ROWS` (10,000)
+   while always allowing edits to rows that exist. After the first `clear` in a batch, later
+   clears only blank the rows written since, so a frame of many clears costs linear time. The
+   client answers an error by asking the relay for a fresh `screen.full`.
 2. **camelCase key aliases are dropped for remote-file types.** Swift decodes results with
    `convertFromSnakeCase`, which also happens to accept camelCase keys. The relay only emits
    snake_case, so the port accepts snake_case only. `NotificationRecord` keeps both spellings,
    because event payloads come from cmux hooks with mixed conventions.
 3. **`sha256` must be ASCII hex.** Swift's `Character.isHexDigit` also accepts fullwidth digits.
    The relay validates begin requests itself, so this stricter check only affects the client.
-4. **The synthetic needs-input id is local only.** It uses Rust's `char::is_alphanumeric` and
-   truncates by characters. Swift uses `CharacterSet.alphanumerics`, which includes combining
-   marks, and truncates by grapheme clusters. The two can differ for text with combining marks.
-   The id only de-duplicates inside one client's inbox, so the clients never compare them.
-5. **Out-of-range `ts` values saturate.** Swift's `Int64(Double)` traps on a float outside the
-   `i64` range. The port saturates.
+4. **The synthetic needs-input id is local only, and carries a hash.** Swift cuts the slug at 96
+   characters. With cmux's 36-character workspace and surface UUIDs, that cut lands before the
+   prompt text, so two different approval prompts on one surface get the same id and the second
+   raises no banner. The port keeps the 96-character slug and appends the 16-hex `row_hash` of
+   the full input. It also uses Rust's `char::is_alphanumeric` and truncates by characters, where
+   Swift uses `CharacterSet.alphanumerics` and grapheme clusters. The id only de-duplicates
+   inside one client's inbox, so clients never compare them.
+5. **An out-of-range `ts` falls back to the current time.** Swift's `Int64(Double)` traps on a
+   float outside the `i64` range. The port treats it like an unparseable string.
 6. **`requiresFullReset` is not ported.** Only the relay decides when to send `screen.full`.
    The client treats every `screen.full` as a reset.
 7. **The `RenderGridANSITests` hash (`dd1f8d3b36031621`) is not reproduced.** That test runs the
    relay's render-grid-to-ANSI conversion (`CMUXClient`, relay side), which this client never
    performs. The checksum algorithm is instead pinned by vectors computed independently with
    Python's `hashlib`.
-8. **The `docs/specs/cmux-payload-samples/` fixtures were not copied.** They contain the upstream
-   author's local paths. Sanitized copies arrive with M2, which is the first milestone to parse
-   those payloads.
+8. **The `docs/specs/cmux-payload-samples/` fixtures were not copied.** They contain
+   machine-specific file paths. Sanitized copies arrive with M2, which is the first milestone to
+   parse those payloads.
+9. **`ok: false` without an error object is a failure.** Swift's `decodeResult` ignores `ok` and
+   decodes the result anyway. `RpcResponse::decode_result` returns `ProtoError::NotOk`, so it
+   agrees with `is_ok()`.
+10. **`screen.full` geometry is checked.** `ScreenFull::into_screen` rejects a negative `cols`, a
+    `rowsCount` outside `0..=MAX_ROWS`, and more than `MAX_ROWS` rows. Swift builds the screen
+    without these checks. A `rowsCount` that differs
+    from the rows sent is left to the M2 surface store, which pads the grid as iOS does.
+11. **Plain serde integer fields reject integral floats.** Swift's `Int` decoding accepts `5.0`.
+    The validated remote-file types accept it too (`validate::as_int`), but plain types such as
+    `DiffOp`, `Screen`, and most results reject it. The relay only sends integers there.
+12. **`Workspace` does not implement `WireDecode`.** iOS never decodes `Workspace` from the wire;
+    it reads workspace lists through a lenient payload (title, then name, then id) that the M2
+    store ports.
+
+### Review follow-ups, scheduled
+
+The baseline review found these gaps. They are not bugs in code that runs today, and each is
+scheduled for the milestone that first needs it.
+
+| Milestone | Follow-up |
+|---|---|
+| M1 | Cap columns and cursor values before the grid allocates from them. |
+| M2 | One entry point for inbound messages that tells unknown frame types apart from malformed `screen.*` frames (which must trigger `surface.read_text`), and keeps the `surface_id`. |
+| M2 | Decode the response `id` even when the error object is malformed, so the request is not left to time out. |
+| M2 | Tie each request type to its method and result type, and export the decode helpers for `cmux-client` payloads. |
+| M2 | Hand-written `Debug` for row-bearing types (`Screen`, `ScreenFull`, `ScreenDiff`, `DiffOp`, `RpcRequest`) before any logging lands. |
+| M4 | Reject key names that encode ambiguously (`ctrl++`, `ctrl+`), and settle how cmux names the plus key. |
+| M5 | Make `inbox::record_from_event` report why it fell back from the full-record decode. |
+| M6 | Store decoded bytes instead of base64 text in the upload and artifact types, add fallible constructors for requests the client builds, and port the iOS chunk and fetch continuity checks. |
 
 ## iOS app → Linux crates
 

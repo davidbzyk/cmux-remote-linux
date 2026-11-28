@@ -272,12 +272,19 @@ fn nested_string<'v>(payload: &'v Map<String, Value>, path: &[&str]) -> Option<&
 }
 
 /// Swift's `intValue(for:)`: an integer, a float truncated toward zero, or a decimal string.
+///
+/// A value outside the `i64` range gives `None` (the caller then uses the current time).
+/// Swift traps on an out-of-range float instead.
 fn int_value(value: Option<&Value>) -> Option<i64> {
+    // 2^63 is exactly representable as an f64; every truncated float in [-2^63, 2^63) fits.
+    const BOUND: f64 = 9_223_372_036_854_775_808.0;
     match value? {
         Value::Number(n) => n.as_i64().or_else(|| {
-            // Saturating truncation; Swift traps on out-of-range values instead.
-            #[allow(clippy::cast_possible_truncation)]
-            n.as_f64().map(|f| f as i64)
+            let truncated = n.as_f64()?.trunc();
+            #[allow(clippy::cast_possible_truncation)] // range checked on the line above
+            (-BOUND..BOUND)
+                .contains(&truncated)
+                .then_some(truncated as i64)
         }),
         Value::String(s) => s.parse().ok(),
         _ => None,
@@ -285,6 +292,10 @@ fn int_value(value: Option<&Value>) -> Option<i64> {
 }
 
 /// A stable id for a needs-input event that carries none, so repeats de-duplicate.
+///
+/// The readable slug is cut to [`SYNTHETIC_SLUG_CHARS`] as in Swift, which drops the prompt
+/// text whenever the ids are UUIDs. A hash of the full input is appended so that two
+/// different prompts on one surface never share an id.
 fn synthetic_needs_input_id(
     name: &str,
     workspace_id: &str,
@@ -306,7 +317,7 @@ fn synthetic_needs_input_id(
         .chars()
         .take(SYNTHETIC_SLUG_CHARS)
         .collect();
-    format!("needs-input-{trimmed}")
+    format!("needs-input-{trimmed}-{}", crate::hasher::row_hash(&raw))
 }
 
 #[cfg(test)]
@@ -488,18 +499,628 @@ mod tests {
 
     #[test]
     fn synthetic_id_collapses_and_trims_dashes() {
-        assert_eq!(
-            synthetic_needs_input_id("a.b", "w 1", None, "--t--", "b!"),
-            "needs-input-a-b-w-1-t-b"
-        );
+        let id = synthetic_needs_input_id("a.b", "w 1", None, "--t--", "b!");
+        let (slug, hash) = id.rsplit_once('-').unwrap();
+        assert_eq!(slug, "needs-input-a-b-w-1-t-b");
+        assert_eq!(hash, crate::hasher::row_hash("a.b|w 1||--t--|b!"));
         let long = "x".repeat(500);
         let id = synthetic_needs_input_id(&long, "w", None, "t", "b");
-        assert_eq!(id.len(), "needs-input-".len() + SYNTHETIC_SLUG_CHARS);
+        assert_eq!(
+            id.len(),
+            "needs-input-".len() + SYNTHETIC_SLUG_CHARS + 1 + 16
+        );
+    }
+
+    #[test]
+    fn synthetic_ids_differ_when_only_the_prompt_differs() {
+        // cmux ids are 36-character UUIDs, so the slug alone is cut off before the prompt
+        // text. Two different approval prompts on one surface must still get different ids.
+        let workspace = "EC6D3886-0000-4000-8000-00000000A001";
+        let surface = "EC6D3886-0000-4000-8000-00000000A002";
+        let ids: Vec<String> = ["run `rm -rf build/`", "push to origin/main"]
+            .iter()
+            .map(|body| {
+                let e = event(
+                    EventCategory::Agent,
+                    "codex.permission_prompt",
+                    json!({"workspace_id": workspace, "surface_id": surface,
+                           "source": "Codex", "message": body}),
+                );
+                record_from_event(&e, 0, no_random_id).unwrap().id
+            })
+            .collect();
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn out_of_range_ts_falls_back_to_now() {
+        for ts in [
+            json!(1e300),
+            json!(-1e300),
+            json!(18_446_744_073_709_551_615_u64),
+        ] {
+            let e = event(EventCategory::Notification, "n", json!({"ts": ts}));
+            assert_eq!(record_from_event(&e, 99, || "r".into()).unwrap().ts, 99);
+        }
+        let e = event(EventCategory::Notification, "n", json!({"ts": -9.2e18}));
+        assert_eq!(
+            record_from_event(&e, 99, || "r".into()).unwrap().ts,
+            -9_200_000_000_000_000_000
+        );
     }
 
     #[test]
     fn non_object_payload_without_record_returns_none() {
         let e = event(EventCategory::Notification, "n", json!("just text"));
         assert!(record_from_event(&e, 0, no_random_id).is_none());
+    }
+
+    // ---- Classification table -------------------------------------------------------------
+
+    // The six phrases from `InboxNotification.swift`, written out so that a typo in
+    // `NEEDS_HUMAN_PHRASES` cannot hide behind a test that reads the same constant.
+    const SWIFT_PHRASES: [&str; 6] = [
+        "needs input",
+        "waiting for your input",
+        "needs your attention",
+        "needs your approval",
+        "approval required",
+        "permission prompt",
+    ];
+
+    /// The agent words `hasKnownAgentSource` looks for, with the name a title uses for each.
+    const AGENT_SOURCES: [(&str, &str); 3] = [
+        ("claude", "Claude Code"),
+        ("codex", "Codex"),
+        ("openai", "OpenAI"),
+    ];
+
+    fn assert_needs_input(e: &EventFrame, context: &str) {
+        assert!(is_inbox_event(e), "{context}: is_inbox_event");
+        assert!(requires_user_input(e), "{context}: requires_user_input");
+    }
+
+    fn assert_not_inbox(e: &EventFrame, context: &str) {
+        assert!(!is_inbox_event(e), "{context}: is_inbox_event");
+        assert!(!requires_user_input(e), "{context}: requires_user_input");
+        assert!(
+            record_from_event(e, 0, || "r".into()).is_none(),
+            "{context}: record"
+        );
+    }
+
+    #[test]
+    fn phrase_list_matches_swift() {
+        assert_eq!(NEEDS_HUMAN_PHRASES, SWIFT_PHRASES);
+    }
+
+    #[test]
+    fn each_phrase_alone_needs_input_with_each_agent_source() {
+        for phrase in SWIFT_PHRASES {
+            for (source, display) in AGENT_SOURCES {
+                let by_key = event(
+                    EventCategory::System,
+                    "x.y",
+                    json!({"source": source, "message": phrase}),
+                );
+                let by_name = event(
+                    EventCategory::System,
+                    &format!("{source}.hook"),
+                    json!({"message": phrase}),
+                );
+                let by_nested_leaf = event(
+                    EventCategory::System,
+                    "x.y",
+                    json!({"extra": {"note": source}, "message": phrase}),
+                );
+                for e in [by_key, by_name, by_nested_leaf] {
+                    let context = format!("{phrase} / {source}");
+                    assert_needs_input(&e, &context);
+                    let record = record_from_event(&e, 0, no_random_id).unwrap();
+                    assert_eq!(record.title, format!("{display} needs input"), "{context}");
+                    assert!(record.id.starts_with("needs-input-"), "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_an_agent_source_only_direct_needs_input_counts() {
+        for phrase in SWIFT_PHRASES {
+            let direct = phrase == "needs input";
+            let plain = event(EventCategory::System, "x.y", json!({"message": phrase}));
+            let other_source = event(
+                EventCategory::Workspace,
+                "workspace.updated",
+                json!({"source": "billing", "message": phrase}),
+            );
+            for e in [plain, other_source] {
+                if direct {
+                    assert_needs_input(&e, phrase);
+                } else {
+                    assert_not_inbox(&e, phrase);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phrases_match_across_case_underscores_and_dashes() {
+        for phrase in SWIFT_PHRASES {
+            for variant in [
+                phrase.replace(' ', "_"),
+                phrase.replace(' ', "-"),
+                phrase.to_uppercase(),
+                phrase.replace(' ', "_").to_uppercase(),
+            ] {
+                let e = event(
+                    EventCategory::Agent,
+                    "x",
+                    json!({"agent": "CLAUDE", "message": variant}),
+                );
+                assert_needs_input(&e, &variant);
+            }
+        }
+    }
+
+    #[test]
+    fn near_miss_phrases_do_not_count_even_with_an_agent_source() {
+        for text in [
+            "need input",
+            "waiting for input",
+            "waiting for you input",
+            "needs attention",
+            "needs you attention",
+            "needs approval",
+            "approval requested",
+            "input needed",
+            "permission",
+        ] {
+            let e = event(
+                EventCategory::Agent,
+                "x",
+                json!({"agent": "claude", "message": text}),
+            );
+            assert_not_inbox(&e, text);
+        }
+    }
+
+    #[test]
+    fn agent_name_alone_carries_the_needs_input_signal() {
+        for category in [
+            EventCategory::Agent,
+            EventCategory::Hook,
+            EventCategory::System,
+            EventCategory::Unknown,
+        ] {
+            let e = event(category, "claude.needs_input", json!({"status": "waiting"}));
+            assert_needs_input(&e, category.as_str());
+            let record = record_from_event(&e, 0, no_random_id).unwrap();
+            assert_eq!(record.title, "Claude Code needs input");
+            assert_eq!(record.body, "waiting");
+        }
+    }
+
+    #[test]
+    fn phrases_nested_in_objects_and_arrays_are_found() {
+        for payload in [
+            json!({"details": {"state": "approval required"}, "agent": "claude"}),
+            json!({"note": "approval required", "agent": "claude"}),
+            json!({"details": {"agent": "claude", "state": "approval required"}}),
+            json!({"a": {"b": [{"c": "approval required"}]}, "agent": "claude"}),
+            json!({"items": ["approval required"], "source": "codex"}),
+        ] {
+            let e = event(EventCategory::Agent, "x", payload.clone());
+            assert_needs_input(&e, &payload.to_string());
+        }
+    }
+
+    // ---- Plain notifications --------------------------------------------------------------
+
+    #[test]
+    fn partial_notification_event_is_not_needs_input() {
+        let e = event(
+            EventCategory::Notification,
+            "notification.created",
+            json!({"id": "n-partial", "workspace_id": "w1", "message": "새 알림이 도착했습니다."}),
+        );
+        assert!(is_inbox_event(&e));
+        assert!(!requires_user_input(&e));
+    }
+
+    #[test]
+    fn notification_created_name_is_an_inbox_event_in_every_category() {
+        for category in EventCategory::ALL
+            .into_iter()
+            .chain([EventCategory::Unknown])
+        {
+            let e = event(category, "notification.created", json!({"body": "b"}));
+            assert!(is_inbox_event(&e), "{category}");
+            assert!(!requires_user_input(&e), "{category}");
+            let record = record_from_event(&e, 5, || "r".into()).unwrap();
+            assert_eq!(record.title, "cmux notification", "{category}");
+            assert_eq!(record.body, "b", "{category}");
+            assert_eq!(record.id, "r", "{category}");
+        }
+    }
+
+    #[test]
+    fn similar_names_outside_the_notification_category_are_not_inbox_events() {
+        for category in [
+            EventCategory::System,
+            EventCategory::Unknown,
+            EventCategory::Workspace,
+            EventCategory::Surface,
+            EventCategory::Agent,
+            EventCategory::Hook,
+        ] {
+            for name in [
+                "notification.updated",
+                "notification",
+                "Notification.created",
+                "x.notification.created",
+                "notification.created ",
+            ] {
+                assert_not_inbox(&event(category, name, json!({"body": "b"})), name);
+            }
+        }
+    }
+
+    #[test]
+    fn title_falls_back_to_the_event_name() {
+        let e = event(
+            EventCategory::Notification,
+            "custom.thing",
+            json!({"body": "b"}),
+        );
+        assert_eq!(
+            record_from_event(&e, 0, || "r".into()).unwrap().title,
+            "custom.thing"
+        );
+    }
+
+    // ---- Record fallbacks -----------------------------------------------------------------
+
+    /// The record for a notification event whose payload cannot decode as a record (it has no
+    /// `ts`), so the key-by-key fallbacks run.
+    fn fallback(payload: Value) -> NotificationRecord {
+        let e = event(EventCategory::Notification, "n", payload);
+        record_from_event(&e, 123, || "random".into()).unwrap()
+    }
+
+    fn payload_of(pairs: &[(&str, &str)]) -> Value {
+        Value::Object(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), json!(*v)))
+                .collect(),
+        )
+    }
+
+    /// Every key alone is read, and with all keys present the first one wins; dropping the
+    /// winners one at a time promotes the next key, so the order is pinned.
+    fn assert_key_chain(keys: &[&str], read: impl Fn(&NotificationRecord) -> Option<String>) {
+        for key in keys {
+            let record = fallback(payload_of(&[(key, "value")]));
+            assert_eq!(read(&record).as_deref(), Some("value"), "{key} alone");
+        }
+        for start in 0..keys.len() {
+            let values: Vec<(String, String)> = keys[start..]
+                .iter()
+                .map(|k| ((*k).to_owned(), format!("from-{k}")))
+                .collect();
+            let pairs: Vec<(&str, &str)> = values
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let record = fallback(payload_of(&pairs));
+            assert_eq!(
+                read(&record),
+                Some(format!("from-{}", keys[start])),
+                "winner among {:?}",
+                &keys[start..]
+            );
+        }
+    }
+
+    #[test]
+    fn record_fields_fall_back_through_swift_key_chains() {
+        assert_key_chain(
+            &["workspace_id", "workspaceId", "workspaceID", "workspace"],
+            |r| Some(r.workspace_id.clone()),
+        );
+        assert_key_chain(&["title", "headline"], |r| Some(r.title.clone()));
+        assert_key_chain(
+            &[
+                "body", "message", "text", "summary", "reason", "status", "prompt",
+            ],
+            |r| Some(r.body.clone()),
+        );
+        assert_key_chain(&["surface_id", "surfaceId", "surfaceID", "surface"], |r| {
+            r.surface_id.clone()
+        });
+        assert_key_chain(
+            &[
+                "id",
+                "notification_id",
+                "notificationId",
+                "event_id",
+                "eventId",
+            ],
+            |r| Some(r.id.clone()),
+        );
+        assert_key_chain(
+            &[
+                "subtitle",
+                "workspace_title",
+                "workspaceTitle",
+                "surface_title",
+                "surfaceTitle",
+            ],
+            |r| r.subtitle.clone(),
+        );
+        assert_key_chain(&["thread_id", "threadId"], |r| Some(r.thread_id.clone()));
+    }
+
+    #[test]
+    fn absent_keys_give_the_documented_defaults() {
+        let record = fallback(json!({}));
+        assert_eq!(record.id, "random");
+        assert_eq!(record.workspace_id, "unknown");
+        assert_eq!(record.surface_id, None);
+        assert_eq!(record.title, "n", "falls back to the event name");
+        assert_eq!(record.subtitle, None);
+        assert_eq!(record.body, "n", "falls back to the title");
+        assert_eq!(record.ts, 123);
+        assert_eq!(record.thread_id, "workspace-unknown");
+
+        let record = fallback(json!({"workspace_id": "w9"}));
+        assert_eq!(record.thread_id, "workspace-w9");
+    }
+
+    #[test]
+    fn body_falls_back_to_the_title_and_then_to_details() {
+        assert_eq!(fallback(json!({"title": "T"})).body, "T");
+        assert_eq!(fallback(json!({"headline": "H"})).body, "H");
+        // An empty string does not count as a value.
+        assert_eq!(
+            fallback(json!({"title": "T", "body": "", "details": {"message": ""}})).body,
+            "T"
+        );
+        assert_eq!(fallback(json!({"details": {"message": "dm"}})).body, "dm");
+        assert_eq!(fallback(json!({"details": {"body": "db"}})).body, "db");
+        assert_eq!(
+            fallback(json!({"details": {"message": "dm", "body": "db"}})).body,
+            "dm"
+        );
+        // Top-level keys beat `details`.
+        assert_eq!(
+            fallback(json!({"prompt": "p", "details": {"message": "dm"}})).body,
+            "p"
+        );
+    }
+
+    #[test]
+    fn details_id_is_used_after_every_top_level_key() {
+        assert_eq!(fallback(json!({"details": {"id": "did"}})).id, "did");
+        assert_eq!(
+            fallback(json!({"eventId": "e", "details": {"id": "did"}})).id,
+            "e"
+        );
+        assert_eq!(fallback(json!({"details": {"id": ""}})).id, "random");
+    }
+
+    #[test]
+    fn codex_wins_over_claude_and_openai_in_the_source_name() {
+        for (payload, expected) in [
+            (
+                json!({"agent": "claude", "model": "codex", "status": "needs input"}),
+                "Codex needs input",
+            ),
+            (
+                json!({"agent": "codex", "model": "claude", "status": "needs input"}),
+                "Codex needs input",
+            ),
+            (
+                json!({"agent": "claude", "model": "openai", "status": "needs input"}),
+                "OpenAI needs input",
+            ),
+            (
+                json!({"agent": "codex", "model": "openai", "status": "needs input"}),
+                "Codex needs input",
+            ),
+            (
+                json!({"agent": "claude", "model": "openai", "source": "codex", "status": "needs input"}),
+                "Codex needs input",
+            ),
+        ] {
+            let e = event(EventCategory::Agent, "x", payload.clone());
+            let record = record_from_event(&e, 0, no_random_id).unwrap();
+            assert_eq!(record.title, expected, "{payload}");
+        }
+        // A named agent beats the category fallbacks.
+        let e = event(
+            EventCategory::Hook,
+            "x",
+            json!({"agent": "claude", "status": "needs input"}),
+        );
+        assert_eq!(
+            record_from_event(&e, 0, no_random_id).unwrap().title,
+            "Claude Code needs input"
+        );
+    }
+
+    #[test]
+    fn synthetic_id_depends_on_every_input() {
+        let id_for = |name: &str, workspace: &str, surface: Option<&str>, message: &str| {
+            let mut payload =
+                json!({"workspace_id": workspace, "source": "Codex", "message": message});
+            if let Some(surface) = surface {
+                payload["surface_id"] = json!(surface);
+            }
+            let e = event(EventCategory::Hook, name, payload);
+            record_from_event(&e, 0, no_random_id).unwrap().id
+        };
+        let base = id_for(
+            "codex.permission_prompt",
+            "w",
+            Some("s1"),
+            "approval required",
+        );
+        assert_eq!(
+            base,
+            id_for(
+                "codex.permission_prompt",
+                "w",
+                Some("s1"),
+                "approval required"
+            ),
+            "stable"
+        );
+        for other in [
+            id_for(
+                "codex.permission_prompt",
+                "w",
+                Some("s2"),
+                "approval required",
+            ),
+            id_for("codex.permission_prompt", "w", None, "approval required"),
+            id_for(
+                "codex.permission_prompt",
+                "w2",
+                Some("s1"),
+                "approval required",
+            ),
+            id_for(
+                "codex.approval_required",
+                "w",
+                Some("s1"),
+                "approval required",
+            ),
+            id_for(
+                "codex.permission_prompt",
+                "w",
+                Some("s1"),
+                "permission prompt",
+            ),
+        ] {
+            assert_ne!(base, other);
+        }
+        // A missing surface and an empty one are the same input.
+        assert_eq!(
+            id_for("codex.permission_prompt", "w", None, "approval required"),
+            id_for(
+                "codex.permission_prompt",
+                "w",
+                Some(""),
+                "approval required"
+            )
+        );
+    }
+
+    #[test]
+    fn synthetic_ids_are_slug_then_hash_of_the_raw_string() {
+        // Expected values computed independently with Python (`hashlib.sha256`, `str.isalnum`):
+        // `needs-input-<slug cut to 96 characters>-<first 16 hex digits of sha256(raw)>`, where
+        // raw is `name|workspace|surface|title|body`.
+        let short = event(
+            EventCategory::Hook,
+            "codex.permission_prompt",
+            json!({"workspace_id": "w2", "surface_id": "s2", "source": "Codex",
+                   "message": "approval required"}),
+        );
+        assert_eq!(
+            record_from_event(&short, 0, no_random_id).unwrap().id,
+            "needs-input-codex-permission-prompt-w2-s2-Codex-needs-input-approval-required-142552380ba449fc"
+        );
+
+        // cmux ids are 36-character UUIDs, so the slug is cut inside the second one.
+        let long = event(
+            EventCategory::Hook,
+            "codex.permission_prompt",
+            json!({"workspace_id": "EC6D3886-0000-4000-8000-00000000A001",
+                   "surface_id": "EC6D3886-0000-4000-8000-00000000A002",
+                   "source": "Codex", "message": "run `rm -rf build/`"}),
+        );
+        let id = record_from_event(&long, 0, no_random_id).unwrap().id;
+        assert_eq!(
+            id,
+            "needs-input-codex-permission-prompt-EC6D3886-0000-4000-8000-00000000A001-EC6D3886-0000-4000-8000-00000000A00-e7a19470252832d3"
+        );
+        let slug = id
+            .strip_prefix("needs-input-")
+            .and_then(|rest| rest.rsplit_once('-'))
+            .map(|(slug, _hash)| slug)
+            .unwrap();
+        assert_eq!(slug.chars().count(), 96);
+
+        // No surface; non-ASCII letters stay in the slug, symbols become dashes.
+        let unicode = event(
+            EventCategory::Agent,
+            "claude.needs_input",
+            json!({"workspace_id": "작업", "title": "Ünïcode ✓ title", "status": "needs input"}),
+        );
+        assert_eq!(
+            record_from_event(&unicode, 0, no_random_id).unwrap().id,
+            "needs-input-claude-needs-input-작업-Ünïcode-title-needs-input-e86564796e40b6a2"
+        );
+    }
+
+    // ---- ts -------------------------------------------------------------------------------
+
+    fn ts_of(ts: Value) -> i64 {
+        let e = event(EventCategory::Notification, "n", json!({"ts": ts}));
+        record_from_event(&e, 99, || "r".into()).unwrap().ts
+    }
+
+    #[test]
+    fn ts_range_boundaries_fall_back_to_now_outside_i64() {
+        // Inside i64.
+        assert_eq!(ts_of(json!(i64::MAX)), i64::MAX);
+        assert_eq!(ts_of(json!(i64::MIN)), i64::MIN);
+        assert_eq!(ts_of(json!(-9_223_372_036_854_775_808.0_f64)), i64::MIN);
+        // The largest f64 below 2^63.
+        assert_eq!(
+            ts_of(json!(9_223_372_036_854_774_784.0_f64)),
+            9_223_372_036_854_774_784
+        );
+        // 2^63 as a float or as a u64, the next f64 below -2^63, and u64::MAX.
+        assert_eq!(ts_of(json!(9_223_372_036_854_775_808.0_f64)), 99);
+        assert_eq!(ts_of(json!(9_223_372_036_854_775_808_u64)), 99);
+        assert_eq!(ts_of(json!(-9_223_372_036_854_777_856.0_f64)), 99);
+        assert_eq!(ts_of(json!(u64::MAX)), 99);
+        assert_eq!(ts_of(json!(1e19)), 99);
+    }
+
+    #[test]
+    fn ts_truncates_floats_toward_zero_and_parses_decimal_strings() {
+        assert_eq!(ts_of(json!(1e2)), 100);
+        assert_eq!(ts_of(json!(7.9)), 7);
+        assert_eq!(ts_of(json!(-7.9)), -7);
+        assert_eq!(ts_of(json!(0.9)), 0);
+        assert_eq!(ts_of(json!(-0.5)), 0);
+        for (text, expected) in [
+            ("8", 8),
+            ("-8", -8),
+            ("+8", 8),
+            ("0", 0),
+            ("9223372036854775807", i64::MAX),
+            ("-9223372036854775808", i64::MIN),
+            // Not a decimal Int64: Swift's `Int64(String)` returns nil for each, and the
+            // record then uses `now`.
+            ("9223372036854775808", 99),
+            ("", 99),
+            (" 8", 99),
+            ("8 ", 99),
+            ("8.5", 99),
+            ("1e2", 99),
+            ("0x10", 99),
+            ("x", 99),
+        ] {
+            assert_eq!(ts_of(json!(text)), expected, "ts {text:?}");
+        }
+        for other in [json!(null), json!(true), json!([1]), json!({"a": 1})] {
+            assert_eq!(ts_of(other.clone()), 99, "ts {other}");
+        }
     }
 }

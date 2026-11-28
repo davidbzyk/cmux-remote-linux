@@ -18,7 +18,7 @@ not required.
 
 What to expect:
 
-- We acknowledge your report within 7 days.
+- We aim to acknowledge your report within 7 days.
 - We aim to ship a fix or a mitigation within 30 days of the report.
 - We coordinate disclosure with you. Reporters who follow this process are credited in the
   release notes and the published advisory, unless they ask to stay anonymous.
@@ -72,19 +72,25 @@ Any of these is worth reporting:
 
 ## Security design
 
-These are the rules the code is written to. The project is pre-alpha, so some are not
-implemented yet. Each one is covered by a test when it lands.
+These are the rules the code is written to. Each one is covered by a test when it lands.
+
+In place today:
+
+- `#![forbid(unsafe_code)]` is set across the workspace.
+- `cargo deny check` runs in CI for known advisories, yanked crates, licenses, and sources.
+- Diff ops are validated before any is applied. A crafted frame cannot grow a screen past
+  10,000 rows, and `screen.full` frames with impossible geometry are rejected.
+- Base64 payloads are checked for canonical form and against their size limit before use.
+
+Planned (M2 onward; not built yet):
 
 - The bearer token and device id live in the Secret Service (through the `keyring` crate).
   If no Secret Service is available, they live in a `0600` file under
   `$XDG_STATE_HOME/cmux-remote/`. The token is redacted in `Debug` output and in logs.
-- Only tailnet hosts are accepted: `100.64.0.0/10` addresses, `*.ts.net` names, MagicDNS
-  short names, and localhost for development. Plain `ws://` is safe on that path because
-  WireGuard encrypts the traffic.
+- The client only dials tailnet-shaped addresses: `100.64.0.0/10` IPs, `*.ts.net` names,
+  and `localhost` or `127.0.0.1` for development (a port of the iOS `EndpointPolicy`).
+  Plain `ws://` relies on WireGuard for encryption. The check is on the address, so it
+  cannot prove the route runs through Tailscale.
 - The client sends no `Origin` header.
-- A WebSocket message is capped at 4 MiB.
-- Diff ops have row index caps, so a crafted frame cannot make the grid grow without bound.
-- Base64 payloads must be canonical and within size limits before they are decoded.
-- `#![forbid(unsafe_code)]` is set across the workspace.
-- `cargo deny check` runs in CI for known advisories, yanked crates, licenses, and sources.
+- Inbound WebSocket messages are capped at 8 MiB before parsing.
 - There is no telemetry and no third-party network call.

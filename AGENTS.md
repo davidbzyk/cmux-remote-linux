@@ -36,8 +36,8 @@ them use `cmux-proto`.
 
 ## Rules
 
-- **Port, do not invent.** The port source is the Swift app at commit `87bf21f` of the
-  cmux-remote fork. Read the Swift file, port its behavior and edge cases, and record the
+- **Port, do not invent.** The port source is the Swift app at upstream commit
+  [`87bf21f`](https://github.com/NewTurn2017/cmux-remote/tree/87bf21f) of cmux Remote (relay and app version 1.1.4). Read the Swift file, port its behavior and edge cases, and record the
   Swift to Rust mapping in `docs/porting-map.md`. If the Swift source is silent, stop and
   ask instead of guessing at protocol behavior.
 - **Test first.** Write the failing test before the code. Reuse the fixtures under

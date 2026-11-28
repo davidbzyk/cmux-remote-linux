@@ -6,6 +6,10 @@ cmux Remote for Linux is a desktop client for [cmux](https://github.com/manaflow
 running on your own Mac, reached over your own Tailscale network. The project is pre-alpha
 and open source under the MIT license.
 
+**Status:** the desktop client is not built yet. This page describes how it is designed to
+behave. Each statement becomes a tested guarantee when the feature lands; see the roadmap in
+the README.
+
 ## Summary
 
 The app does not collect, send, or share any data with the developers or any third party.
@@ -40,7 +44,7 @@ them. The app wipes both when you change the relay host. Unpairing calls
 These connections end at the `cmux-relay` process on the Mac you configured. They do not
 pass through any server run by the developers. The relay is reached over plain HTTP and
 WebSocket because Tailscale's WireGuard tunnel provides the encryption. The client only
-accepts tailnet hosts.
+dials tailnet-shaped addresses (`100.64.0.0/10` IPs, `*.ts.net` names, and localhost).
 
 ## Notifications
 

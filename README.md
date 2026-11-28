@@ -10,8 +10,9 @@ colors, with Departure Mono and Geist Mono type.
 
 It connects to the `cmux-relay` daemon that already runs on your Mac, on port 4399, as one
 more paired device. A phone and one or more Linux PCs can be connected at the same time.
-The relay needs no changes. Nothing is exposed to the public internet, because every byte
-travels over your Tailscale network.
+The relay needs no changes. The client reaches the relay over your Tailscale network, never
+the public internet. Note that the relay itself listens on all of the Mac's interfaces by
+default (`listen` in `relay.json`, default `0.0.0.0:4399`).
 
 It targets Arch Linux (including Omarchy, with Hyprland on Wayland) and Ubuntu (GNOME).
 
@@ -137,9 +138,8 @@ Everything in this list is planned. Milestones are in the [Roadmap](#roadmap).
   There is no push service for Linux.
 - **Fast hello.** The relay requires the client's hello frame within 100 ms of the WebSocket
   upgrade, so the client has to send it right away.
-- **Tagged nodes.** The relay cannot match a tagged Tailscale node to the Mac's login
-  automatically. Allow it through `allow_login` in the relay config (see
-  [Configuration](#configuration)).
+- **Tagged nodes (not verified).** A tagged Tailscale node has no user login, so it does not
+  match the Mac's login. How to allow one through `allow_login` has not been tested.
 
 ---
 
@@ -164,8 +164,9 @@ Everything in this list is planned. Milestones are in the [Roadmap](#roadmap).
 ### Network
 
 - Tailscale on both ends. No Funnel and no public hostname.
-- The client accepts only tailnet hosts: `100.64.0.0/10` addresses, `*.ts.net` names,
-  MagicDNS short names, and localhost for development.
+- The client only dials tailnet-shaped addresses: `100.64.0.0/10` IPs, full MagicDNS names
+  ending in `.ts.net`, and `localhost` or `127.0.0.1` for development. This is a check on the
+  address you type; it cannot prove the route runs through Tailscale.
 
 ---
 
@@ -185,7 +186,8 @@ tailscale status      # Tailscale is signed in and online
 
 If you have not installed the relay, follow the install steps in the
 [cmux Remote](https://github.com/NewTurn2017/cmux-remote) README. If your phone already
-pairs with this Mac, the relay is installed.
+pairs with this Mac, the relay is installed. This client targets relay version 1.1.4
+(upstream commit [`87bf21f`](https://github.com/NewTurn2017/cmux-remote/tree/87bf21f)). Relay 2.0.0 is not verified.
 
 ### 2. Confirm the relay is up
 
@@ -214,14 +216,15 @@ its version and exits.
 
 When the app shell lands (M3), pairing will work like this:
 
-1. Enter the Mac's Tailscale IP or MagicDNS name and port `4399` in Settings.
+1. Enter the Mac's Tailscale IP or full MagicDNS name (`my-mac.<tailnet>.ts.net`) and port
+   `4399` in Settings.
 2. The app sends `POST /v1/devices/me/register` with no body. The relay identifies the
    caller with Tailscale whois and returns a bearer token bound to this computer's
    Tailscale node key.
 3. The app stores the token in the Secret Service.
 
-A computer on the same Tailscale login as the Mac pairs automatically. A different login,
-or a tagged node, needs an extra step on the Mac: add the login to `allow_login` in
+A computer on the same Tailscale login as the Mac pairs automatically. A different login
+needs an extra step on the Mac: add the login to `allow_login` in
 `~/.cmuxremote/relay.json`, then restart the relay (see [Configuration](#configuration)).
 
 Each device gets its own bearer token. Revoke one on the Mac with:
@@ -252,7 +255,7 @@ Credentials are wiped when you change the relay host.
 ### Mac relay
 
 The relay reads `~/.cmuxremote/relay.json`. It pairs devices on the same Tailscale login as
-the Mac automatically. To allow another login, or to pair a tagged node, add the login:
+the Mac automatically. To allow another login, add it:
 
 ```json
 {
@@ -286,7 +289,7 @@ Checks marked Mac run on the Mac, and checks marked Linux run on this PC.
 | 2. Is the relay up? (Mac) | `curl -s http://$(tailscale ip -4):4399/v1/health` returns `{"ok":true}` when healthy | Restart the relay as above. If it is still down, re-run the relay installer from the cmux Remote repository |
 | 3. Can this PC reach it? (Linux) | `curl -s http://100.x.y.z:4399/v1/health` | Check step 4. Check that the Mac is not asleep |
 | 4. Is Tailscale online on both ends? | `tailscale status` | Sign in on both machines, on the same tailnet |
-| 5. Right address in the app? | `tailscale ip -4` on the Mac | Use this IP, or the MagicDNS name, with port `4399` |
+| 5. Right address in the app? | `tailscale ip -4` on the Mac | Use this IP, or the full `.ts.net` name, with port `4399` |
 | 6. What does the relay say? (Mac) | `tail -n 40 ~/.cmuxremote/log/stderr.log` | See the log fixes below |
 
 Log fixes:
@@ -295,8 +298,7 @@ Log fixes:
   restart the relay.
 - Repeated `Connection refused`: cmux moved its socket. Re-run the relay installer.
 - `registration denied`: this computer's Tailscale login is not allowed. Add it to
-  `allow_login` in `~/.cmuxremote/relay.json`, then restart the relay. Tagged Linux nodes
-  always need this.
+  `allow_login` in `~/.cmuxremote/relay.json`, then restart the relay.
 - The health check passes but the app shows "waiting for relay": the relay cannot yet
   resolve the Mac's own Tailscale identity. The app retries. If it persists, check
   `tailscale status` on the Mac.
@@ -392,11 +394,12 @@ Today, `cmux-proto` validates relay frames before use: diff ops are bounds-check
 atomically, and base64 payloads are checked for canonical form and size. The rest of this list
 is the design the client is being built to (M2 onward):
 
-- The client accepts only tailnet hosts.
+- The client only dials tailnet-shaped addresses (`100.64.0.0/10`, `*.ts.net`, localhost).
 - The bearer token lives in the Secret Service, or in a `0600` file, and is redacted from
   logs and `Debug` output.
 - Notifications never contain terminal contents.
-- WebSocket messages are capped at 4 MiB.
+- Inbound WebSocket messages are capped at 8 MiB, which admits the largest legal relay
+  response.
 - No telemetry, no analytics, no third-party network calls.
 
 Report a vulnerability through the repository's **Security** tab, using GitHub private
@@ -415,17 +418,17 @@ This project is a Rust port of [cmux Remote](https://github.com/NewTurn2017/cmux
 (MIT, Copyright (c) 2026 cmux Remote contributors), the iOS app and Mac relay by
 NewTurn2017 and contributors. The wire protocol, the terminal behavior, and the design come
 from that project, and some test fixtures are copied from it. The copyright line in
-[`LICENSE`](LICENSE) is the same as upstream's because this is a port of MIT code.
+[`LICENSE`](LICENSE) is the same as upstream's because this is a port of MIT code. This is an
+independent port, not an official cmux Remote release, and its authors do not endorse it.
 
 ### Relationship to cmux
 
-[cmux](https://github.com/manaflow-ai/cmux) is copyright Manaflow, Inc. and is dual-licensed
-under GPL-3.0-or-later or a commercial license. cmux Remote for Linux is an independent
-network client. It does not include, link to, or modify any cmux source code. It talks to
-`cmux-relay` over a documented HTTP and WebSocket protocol, and the relay talks to cmux. The
-Free Software Foundation's general position is that a program that interacts with a GPL
-program purely over a documented network protocol is not a derivative work of that program,
-and this project is distributed on that basis.
+[cmux](https://github.com/manaflow-ai/cmux) is copyright Manaflow, Inc. Its license file
+puts most of it under GPL-3.0-or-later, with some parts under other terms. cmux Remote for
+Linux is an independent network client. It does not include, link to, or modify any cmux
+source code. It talks to `cmux-relay` over a documented HTTP and WebSocket protocol, and the
+relay talks to cmux. The FSF's GPL FAQ describes programs that communicate over sockets at
+arm's length as normally separate programs, and this project is distributed on that basis.
 
 ### Trademark notice
 

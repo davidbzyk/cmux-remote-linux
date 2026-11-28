@@ -92,23 +92,27 @@ impl RpcResponse {
         self.ok.unwrap_or(true) && self.error.is_none()
     }
 
-    /// Decodes a successful result into its typed payload.
+    /// Decodes a successful result into its typed payload, consuming the response.
     ///
     /// Mirrors Swift's `decodeResult`: an error object wins, then a missing result is an
     /// invalid `result` field, then the payload is decoded (with contract validation for the
-    /// remote-file types).
+    /// remote-file types). Unlike Swift, `ok: false` without an error object is a failure
+    /// too, so this agrees with [`RpcResponse::is_ok`].
     ///
     /// # Errors
     ///
-    /// Returns the relay's error, [`crate::RemoteProtocolError::InvalidField`] for a missing
-    /// result, or a decoding/validation error.
-    pub fn decode_result<T: WireDecode>(&self) -> Result<T, ProtoError> {
-        if let Some(error) = &self.error {
-            return Err(ProtoError::Rpc(error.clone()));
+    /// Returns the relay's error, [`ProtoError::NotOk`], an
+    /// [`crate::RemoteProtocolError::InvalidField`] for a missing result, or a
+    /// decoding/validation error.
+    pub fn decode_result<T: WireDecode>(self) -> Result<T, ProtoError> {
+        if let Some(error) = self.error {
+            return Err(ProtoError::Rpc(error));
+        }
+        if self.ok == Some(false) {
+            return Err(ProtoError::NotOk);
         }
         let result = self
             .result
-            .clone()
             .ok_or_else(|| crate::RemoteProtocolError::InvalidField("result".into()))?;
         T::from_wire(result)
     }
@@ -265,6 +269,17 @@ mod tests {
         assert!(matches!(
             empty.decode_result::<Value>(),
             Err(ProtoError::Contract(crate::RemoteProtocolError::InvalidField(f))) if f == "result"
+        ));
+    }
+
+    #[test]
+    fn ok_false_without_error_object_is_not_a_result() {
+        let resp: RpcResponse =
+            serde_json::from_str(r#"{"id":"r9","ok":false,"result":{"x":1}}"#).unwrap();
+        assert!(!resp.is_ok());
+        assert!(matches!(
+            resp.decode_result::<Value>(),
+            Err(ProtoError::NotOk)
         ));
     }
 }

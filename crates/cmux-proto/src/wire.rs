@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::diff::DiffOp;
+use crate::diff::{DiffOp, MAX_ROWS};
 use crate::models::EventCategory;
 use crate::screen::{CursorPos, Screen};
 
@@ -56,15 +56,48 @@ impl ScreenFull {
         }
     }
 
-    /// The snapshot as a [`Screen`].
-    pub fn to_screen(&self) -> Screen {
-        Screen {
+    /// Checks the frame's geometry and turns it into a [`Screen`].
+    ///
+    /// The relay always sends `rowsCount` equal to the number of rows. When the two differ,
+    /// the rows are kept as sent; the surface store decides how to size the grid, as the
+    /// iOS `SurfaceStore` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScreenFrameError`] for a negative column count, a row count outside
+    /// `0..=MAX_ROWS`, or more than [`crate::diff::MAX_ROWS`] rows.
+    pub fn into_screen(self) -> Result<Screen, ScreenFrameError> {
+        if self.cols < 0 {
+            return Err(ScreenFrameError::NegativeCols(self.cols));
+        }
+        let in_range = usize::try_from(self.rows_count).is_ok_and(|n| n <= MAX_ROWS);
+        if !in_range {
+            return Err(ScreenFrameError::RowCount(self.rows_count));
+        }
+        if self.rows.len() > MAX_ROWS {
+            return Err(ScreenFrameError::TooManyRows(self.rows.len()));
+        }
+        Ok(Screen {
             rev: self.rev,
-            rows: self.rows.clone(),
+            rows: self.rows,
             cols: self.cols,
             cursor: self.cursor,
-        }
+        })
     }
+}
+
+/// Why [`ScreenFull::into_screen`] rejected a frame.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ScreenFrameError {
+    /// `cols` was negative.
+    #[error("column count {0} is negative")]
+    NegativeCols(i64),
+    /// `rowsCount` was negative or above [`MAX_ROWS`].
+    #[error("row count {0} is outside 0..={MAX_ROWS}")]
+    RowCount(i64),
+    /// The frame carried more than [`MAX_ROWS`] rows.
+    #[error("frame carries {0} rows, more than {MAX_ROWS}")]
+    TooManyRows(usize),
 }
 
 /// Incremental row changes for one surface.
@@ -255,7 +288,41 @@ mod tests {
         };
         let full = ScreenFull::from_screen("s", &screen);
         assert_eq!(full.rows_count, 2);
-        assert_eq!(full.to_screen(), screen);
+        assert_eq!(full.into_screen(), Ok(screen));
+    }
+
+    #[test]
+    fn into_screen_rejects_impossible_geometry() {
+        let frame = |cols: i64, rows_count: i64, rows: usize| ScreenFull {
+            surface_id: "s".into(),
+            rev: 1,
+            rows: vec![String::new(); rows],
+            cols,
+            rows_count,
+            cursor: CursorPos::new(0, 0),
+        };
+        let max = i64::try_from(MAX_ROWS).unwrap();
+        assert_eq!(
+            frame(-5, 2, 2).into_screen(),
+            Err(ScreenFrameError::NegativeCols(-5))
+        );
+        assert_eq!(
+            frame(80, -1, 2).into_screen(),
+            Err(ScreenFrameError::RowCount(-1))
+        );
+        assert_eq!(
+            frame(80, max + 1, 2).into_screen(),
+            Err(ScreenFrameError::RowCount(max + 1))
+        );
+        assert_eq!(
+            frame(80, 2, MAX_ROWS + 1).into_screen(),
+            Err(ScreenFrameError::TooManyRows(MAX_ROWS + 1))
+        );
+        // A count that differs from the rows sent is left to the surface store, which pads
+        // the grid the way the iOS `SurfaceStore` does.
+        let padded = frame(80, 40, 2).into_screen().unwrap();
+        assert_eq!(padded.rows.len(), 2);
+        assert_eq!(padded.cols, 80);
     }
 
     #[test]
@@ -289,7 +356,26 @@ mod tests {
 
     #[test]
     fn push_frames_round_trip() {
+        let screen = Screen {
+            rev: 3,
+            rows: vec!["row \u{1b}[31mred\u{1b}[0m".into(), String::new()],
+            cols: 40,
+            cursor: CursorPos::new(2, 1),
+        };
         let frames = [
+            PushFrame::ScreenFull(ScreenFull::from_screen("s", &screen)),
+            PushFrame::ScreenDiff(ScreenDiff {
+                surface_id: "s".into(),
+                rev: 4,
+                ops: vec![
+                    DiffOp::Row {
+                        y: 1,
+                        text: "hello".into(),
+                    },
+                    DiffOp::Cursor { x: 0, y: 1 },
+                    DiffOp::Clear,
+                ],
+            }),
             PushFrame::ScreenChecksum(ScreenChecksum {
                 surface_id: "s".into(),
                 rev: 1,
@@ -300,11 +386,102 @@ mod tests {
                 name: "cmux.reset".into(),
                 payload: json!(null),
             }),
+            PushFrame::Event(EventFrame {
+                category: EventCategory::Agent,
+                name: "claude.needs_input".into(),
+                payload: json!({"status": "needs input", "nested": {"n": [1, 2.5, null]}}),
+            }),
+            PushFrame::Ping(PingFrame { ts: 7 }),
             PushFrame::Pong(PingFrame { ts: 1 }),
         ];
         for frame in frames {
             let text = serde_json::to_string(&frame).unwrap();
             assert_eq!(serde_json::from_str::<PushFrame>(&text).unwrap(), frame);
         }
+    }
+
+    #[test]
+    fn screen_diff_frame_encodes_type_surface_and_ops() {
+        // Port of the Swift `pushFrameEncodeRoundTrip` wire assertions.
+        let frame = PushFrame::ScreenDiff(ScreenDiff {
+            surface_id: "s1".into(),
+            rev: 7,
+            ops: vec![
+                DiffOp::Row {
+                    y: 1,
+                    text: "hello".into(),
+                },
+                DiffOp::Cursor { x: 0, y: 1 },
+            ],
+        });
+        assert_eq!(
+            serde_json::to_value(&frame).unwrap(),
+            json!({
+                "type": "screen.diff", "surface_id": "s1", "rev": 7,
+                "ops": [
+                    {"op": "row", "y": 1, "text": "hello"},
+                    {"op": "cursor", "x": 0, "y": 1},
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn screen_full_from_screen_carries_geometry_and_styled_rows() {
+        // Port of the Swift `screenFullFromSnapshotCarriesGeometryAndStyledRows`. The values
+        // are chosen so that no two numbers coincide (12 columns, 2 rows, rev 9, cursor
+        // (5, 0)); equal values would hide a field mix-up.
+        let styled = "\u{1b}[38;2;234;234;234;48;2;40;50;40mgreen\u{1b}[0m";
+        let screen = Screen {
+            rev: 9,
+            rows: vec![styled.to_owned(), String::new()],
+            cols: 12,
+            cursor: CursorPos::new(5, 0),
+        };
+
+        let full = ScreenFull::from_screen("surface", &screen);
+
+        assert_eq!(full.surface_id, "surface");
+        assert_eq!(full.rev, 9);
+        assert_eq!(full.rows, [styled, ""]);
+        assert_eq!(full.cols, 12);
+        assert_eq!(full.rows_count, 2);
+        assert_eq!(full.cursor, CursorPos::new(5, 0));
+
+        let value = serde_json::to_value(PushFrame::ScreenFull(full.clone())).unwrap();
+        assert_eq!(value["cols"], 12);
+        assert_eq!(value["rowsCount"], 2);
+        assert_eq!(value["rev"], 9);
+        assert_eq!(value["cursor"], json!({"x": 5, "y": 0}));
+        assert_eq!(full.into_screen(), Ok(screen));
+    }
+
+    #[test]
+    fn into_screen_accepts_the_geometry_limits() {
+        let frame = |cols: i64, rows_count: i64, rows: usize| ScreenFull {
+            surface_id: "s".into(),
+            rev: 1,
+            rows: vec![String::new(); rows],
+            cols,
+            rows_count,
+            cursor: CursorPos::HIDDEN,
+        };
+        let max = i64::try_from(MAX_ROWS).unwrap();
+        // An empty screen, and a screen at exactly the row limit, are valid.
+        assert_eq!(frame(0, 0, 0).into_screen().unwrap().cols, 0);
+        assert_eq!(
+            frame(80, max, MAX_ROWS).into_screen().unwrap().rows.len(),
+            MAX_ROWS
+        );
+        // The relay-reported count alone can be at the limit while few rows arrive.
+        assert!(frame(80, max, 1).into_screen().is_ok());
+        assert_eq!(
+            frame(80, max + 1, MAX_ROWS).into_screen(),
+            Err(ScreenFrameError::RowCount(max + 1))
+        );
+        assert_eq!(
+            frame(80, max, MAX_ROWS + 1).into_screen(),
+            Err(ScreenFrameError::TooManyRows(MAX_ROWS + 1))
+        );
     }
 }

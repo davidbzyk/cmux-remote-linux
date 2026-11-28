@@ -284,4 +284,83 @@ mod tests {
         assert_eq!(unknown, RemoteErrorCode::Unknown("future_code".into()));
         assert_eq!(serde_json::to_string(&unknown).unwrap(), r#""future_code""#);
     }
+
+    /// Every known code with its wire string, from `RemoteErrorCode.rawValue` in Swift.
+    fn all_codes() -> Vec<(RemoteErrorCode, &'static str)> {
+        use RemoteErrorCode::*;
+        vec![
+            (InvalidRequest, "invalid_request"),
+            (MissingField, "missing_field"),
+            (InvalidField, "invalid_field"),
+            (InvalidOffset, "invalid_offset"),
+            (ChunkTooLarge, "chunk_too_large"),
+            (SizeLimitExceeded, "size_limit_exceeded"),
+            (HashMismatch, "hash_mismatch"),
+            (Forbidden, "forbidden"),
+            (FileChanged, "file_changed"),
+            (NotFound, "not_found"),
+            (MethodNotFound, "method_not_found"),
+            (UploadConflict, "upload_conflict"),
+            (UploadNotFound, "upload_not_found"),
+            (InvalidBase64, "invalid_base64"),
+            (InvalidHash, "invalid_hash"),
+            (Expired, "expired"),
+            (UnsupportedMedia, "unsupported_media"),
+        ]
+    }
+
+    /// Fails to compile when a variant is added, so `all_codes` cannot silently fall behind.
+    fn assert_listed(code: &RemoteErrorCode) {
+        use RemoteErrorCode::*;
+        match code {
+            InvalidRequest | MissingField | InvalidField | InvalidOffset | ChunkTooLarge
+            | SizeLimitExceeded | HashMismatch | Forbidden | FileChanged | NotFound
+            | MethodNotFound | UploadConflict | UploadNotFound | InvalidBase64 | InvalidHash
+            | Expired | UnsupportedMedia | Unknown(_) => {}
+        }
+    }
+
+    #[test]
+    fn all_seventeen_error_codes_round_trip() {
+        let codes = all_codes();
+        assert_eq!(codes.len(), 17);
+        for (code, wire) in &codes {
+            assert_listed(code);
+            assert_eq!(code.as_str(), *wire);
+            assert_eq!(code.to_string(), *wire);
+            assert_eq!(RemoteErrorCode::from_wire(wire), *code, "{wire}");
+            assert_eq!(RemoteErrorCode::from_wire(code.as_str()), *code, "{wire}");
+
+            let json = serde_json::to_string(code).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            assert_eq!(
+                serde_json::from_str::<RemoteErrorCode>(&json).unwrap(),
+                *code
+            );
+        }
+        // No two codes share a wire string, and no wire string decodes to `Unknown`.
+        let mut wires: Vec<&str> = codes.iter().map(|(_, wire)| *wire).collect();
+        wires.sort_unstable();
+        wires.dedup();
+        assert_eq!(wires.len(), 17);
+    }
+
+    #[test]
+    fn near_miss_codes_stay_unknown_and_verbatim() {
+        for raw in [
+            "",
+            "Invalid_Request",
+            "invalid-request",
+            "invalid_request ",
+            " forbidden",
+            "file_change",
+            "chunk_to_large",
+            "unknown",
+        ] {
+            let code = RemoteErrorCode::from_wire(raw);
+            assert_eq!(code, RemoteErrorCode::Unknown(raw.to_owned()), "{raw:?}");
+            assert_eq!(code.as_str(), raw);
+            assert_eq!(code.to_string(), raw);
+        }
+    }
 }

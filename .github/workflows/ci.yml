@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly, so a new advisory against an existing dependency surfaces without a push.
+  schedule:
+    - cron: "17 6 * * 1"
 
 permissions:
   contents: read
@@ -24,8 +27,11 @@ jobs:
   check:
     name: fmt, clippy, test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       # rustup reads rust-toolchain.toml, so this installs exactly the pinned version
       # and its components.
       - name: Install the pinned toolchain
@@ -41,18 +47,24 @@ jobs:
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   arch:
     name: Arch Linux build and test
     runs-on: ubuntu-latest
     container: archlinux:latest
+    timeout-minutes: 45
     steps:
       - name: Install system packages
         run: pacman -Syu --noconfirm base-devel rustup git
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install the pinned toolchain
         run: |
           rustup toolchain install

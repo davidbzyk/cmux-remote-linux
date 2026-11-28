@@ -112,4 +112,52 @@ mod tests {
             "trailing newline"
         );
     }
+
+    #[test]
+    fn as_int_range_boundaries() {
+        // i64 integers pass at both ends.
+        assert_eq!(as_int(&json!(i64::MAX)), Some(i64::MAX));
+        assert_eq!(as_int(&json!(i64::MIN)), Some(i64::MIN));
+        // Floats: -2^63 is exact and inside; 2^63 is the first value outside.
+        assert_eq!(
+            as_int(&json!(-9_223_372_036_854_775_808.0_f64)),
+            Some(i64::MIN)
+        );
+        assert_eq!(as_int(&json!(9_223_372_036_854_775_808.0_f64)), None);
+        // The largest f64 below 2^63, and the next one below -2^63.
+        assert_eq!(
+            as_int(&json!(9_223_372_036_854_774_784.0_f64)),
+            Some(9_223_372_036_854_774_784)
+        );
+        assert_eq!(as_int(&json!(-9_223_372_036_854_777_856.0_f64)), None);
+        // Integral floats pass, fractions and other types do not.
+        assert_eq!(as_int(&json!(1e2)), Some(100));
+        assert_eq!(as_int(&json!(-0.0_f64)), Some(0));
+        assert_eq!(as_int(&json!(1.5)), None);
+        assert_eq!(as_int(&json!(-1.5)), None);
+        assert_eq!(as_int(&json!(true)), None);
+        assert_eq!(as_int(&json!([1])), None);
+        // u64 values above i64::MAX never pass.
+        assert_eq!(as_int(&json!(9_223_372_036_854_775_808_u64)), None);
+    }
+
+    #[test]
+    fn fields_distinguish_null_from_missing() {
+        let value = json!({"s": "x", "n": null, "i": 5, "b": true});
+        let f = Fields::of(&value).unwrap();
+        assert!(f.contains("n"), "an explicit null is present");
+        assert!(!f.contains("absent"));
+        assert_eq!(f.string("n"), None);
+        assert_eq!(f.int("n"), None);
+        assert_eq!(f.bool("n"), None);
+        assert_eq!(f.string("s"), Some("x"));
+        assert_eq!(f.int("i"), Some(5));
+        assert_eq!(f.bool("b"), Some(true));
+        assert_eq!(f.string("i"), None);
+        assert_eq!(f.bool("s"), None);
+        assert!(matches!(
+            Fields::of(&json!([1])),
+            Err(RemoteProtocolError::NotAnObject)
+        ));
+    }
 }

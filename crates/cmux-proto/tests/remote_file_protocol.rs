@@ -400,6 +400,7 @@ fn locked_boundary_constants_are_exact() {
     assert_eq!(TerminalArtifactLimits::MAX_IMAGE_BYTES, 32 * 1024 * 1024);
     assert_eq!(TerminalArtifactLimits::MAX_IMAGE_PIXELS, 40_000_000);
     assert_eq!(TerminalArtifactLimits::DEFAULT_THUMBNAIL_DIMENSION, 512);
+    assert_eq!(TerminalArtifactLimits::MIN_THUMBNAIL_DIMENSION, 64);
     assert_eq!(TerminalArtifactLimits::MAX_THUMBNAIL_DIMENSION, 1024);
     assert_eq!(TerminalArtifactLimits::MAX_THUMBNAIL_BYTES, 4 * 1024 * 1024);
 }
@@ -745,4 +746,501 @@ fn artifact_response_is_not_a_push_frame() {
 
 fn base64_of_len(raw_len: usize) -> String {
     ChunkUploadChunkRequest::new("u", 0, &vec![0; raw_len]).data_base64
+}
+
+// ---------------------------------------------------------------------------------------
+// Boundary, null-vs-missing, and divergence tests. Expected values come from the Swift
+// decoders in `Sources/SharedKit/ChunkUpload*.swift` and `TerminalArtifact*.swift` unless a
+// test says it pins a documented divergence (`docs/porting-map.md`).
+// ---------------------------------------------------------------------------------------
+
+/// A copy of `base` with each `(key, value)` pair set.
+fn overlay(base: Value, fields: &[(&str, Value)]) -> Value {
+    let mut value = base;
+    for (key, field) in fields {
+        value[*key] = field.clone();
+    }
+    value
+}
+
+/// A copy of `base` without `key`.
+fn without(base: Value, key: &str) -> Value {
+    let mut value = base;
+    value.as_object_mut().unwrap().remove(key);
+    value
+}
+
+fn valid_begin() -> Value {
+    serde_json::to_value(sample_begin()).unwrap()
+}
+
+fn valid_fetch_result() -> Value {
+    json!({
+        "artifact_id": "a", "offset": 0, "total_bytes": 1, "revision": "r",
+        "data_base64": "AA==", "eof": true
+    })
+}
+
+fn valid_thumbnail_result() -> Value {
+    json!({
+        "artifact_id": "a", "revision": "r", "dimension": 512, "width": 10, "height": 10,
+        "mime_type": "image/png", "data_base64": "AA=="
+    })
+}
+
+/// Decodes a value that must pass validation. Prints only the error, since some payloads
+/// are megabytes of base64.
+fn decode_ok<T: WireDecode>(value: Value) -> T {
+    match T::from_wire(value) {
+        Ok(decoded) => decoded,
+        Err(e) => panic!("expected the payload to decode, got {e}"),
+    }
+}
+
+/// Decodes a value that must fail contract validation.
+fn decode_value_err<T: WireDecode + std::fmt::Debug>(value: Value) -> RemoteProtocolError {
+    match T::from_wire(value) {
+        Err(ProtoError::Contract(e)) => e,
+        Err(other) => panic!("expected a contract error, got {other}"),
+        Ok(decoded) => panic!("expected a contract error, but it decoded: {decoded:?}"),
+    }
+}
+
+/// Checks one payload type at `limit - 1`, `limit`, and `limit + 1` raw bytes: the first two
+/// must decode and the last must be rejected as too large.
+fn assert_size_ceiling<T: WireDecode + std::fmt::Debug>(
+    name: &str,
+    limit: usize,
+    build: impl Fn(String) -> Value,
+    decoded_len: impl Fn(&T) -> usize,
+) {
+    for len in [limit - 1, limit] {
+        let decoded = decode_ok::<T>(build(base64_of_len(len)));
+        assert_eq!(decoded_len(&decoded), len, "{name} at {len} bytes");
+    }
+    assert_eq!(
+        decode_value_err::<T>(build(base64_of_len(limit + 1))),
+        RemoteProtocolError::ChunkTooLarge { max_bytes: limit },
+        "{name} one byte over"
+    );
+}
+
+#[test]
+fn payloads_at_exactly_the_size_ceiling_are_accepted() {
+    // `>` versus `>=` in a ceiling check would reject every full-size chunk.
+    assert_size_ceiling::<ChunkUploadChunkRequest>(
+        "upload chunk",
+        ChunkUploadLimits::RAW_CHUNK_BYTES,
+        |data| json!({"upload_id": "u", "offset": 0, "data_base64": data}),
+        |request| request.decoded_bytes().unwrap().len(),
+    );
+    assert_size_ceiling::<TerminalArtifactFetchResult>(
+        "fetch chunk",
+        TerminalArtifactLimits::FETCH_CHUNK_BYTES,
+        |data| overlay(valid_fetch_result(), &[("data_base64", json!(data))]),
+        |result| result.decoded_bytes().unwrap().len(),
+    );
+    assert_size_ceiling::<TerminalArtifactThumbnailResult>(
+        "thumbnail",
+        TerminalArtifactLimits::MAX_THUMBNAIL_BYTES,
+        |data| overlay(valid_thumbnail_result(), &[("data_base64", json!(data))]),
+        |result| result.decoded_bytes().unwrap().len(),
+    );
+}
+
+#[test]
+fn thumbnail_payload_validation() {
+    use RemoteProtocolError::InvalidBase64;
+    assert_eq!(
+        decode_err::<TerminalArtifactThumbnailResult>(
+            r#"{"artifact_id":"a","revision":"r","dimension":512,"width":10,"height":10,"mime_type":"image/png","data_base64":"!!"}"#
+        ),
+        InvalidBase64
+    );
+    for bad in ["AA", "AA=", "AB==", " AA==", "AA==\n", "AA==AA=="] {
+        assert_eq!(
+            decode_value_err::<TerminalArtifactThumbnailResult>(overlay(
+                valid_thumbnail_result(),
+                &[("data_base64", json!(bad))]
+            )),
+            InvalidBase64,
+            "{bad:?}"
+        );
+    }
+    // Swift lets a thumbnail (and a fetch chunk) carry an empty payload; only a chunk
+    // upload request insists on at least one byte.
+    let empty = decode_ok::<TerminalArtifactThumbnailResult>(overlay(
+        valid_thumbnail_result(),
+        &[("data_base64", json!(""))],
+    ));
+    assert!(empty.decoded_bytes().unwrap().is_empty());
+}
+
+#[test]
+fn single_file_batches_decode() {
+    for bytes in [0_i64, 1, 4096, ChunkUploadLimits::MAX_FILE_BYTES] {
+        let request = decode_ok::<ChunkUploadBeginRequest>(overlay(
+            valid_begin(),
+            &[
+                ("bytes", json!(bytes)),
+                ("batch_bytes", json!(bytes)),
+                ("batch_file_count", json!(1)),
+            ],
+        ));
+        assert_eq!(request.bytes, bytes);
+        assert_eq!(request.batch_bytes, bytes);
+        assert_eq!(request.batch_file_count, 1);
+    }
+    // One byte more than the batch total is the first invalid size.
+    assert_eq!(
+        decode_value_err::<ChunkUploadBeginRequest>(overlay(
+            valid_begin(),
+            &[("bytes", json!(5)), ("batch_bytes", json!(4))]
+        )),
+        RemoteProtocolError::InvalidField("batch_bytes".into())
+    );
+}
+
+#[test]
+fn fetch_result_accepts_an_empty_file() {
+    let result = decode_ok::<TerminalArtifactFetchResult>(overlay(
+        valid_fetch_result(),
+        &[
+            ("total_bytes", json!(0)),
+            ("data_base64", json!("")),
+            ("eof", json!(true)),
+        ],
+    ));
+    assert_eq!(result.total_bytes, 0);
+    assert!(result.eof);
+    assert!(result.decoded_bytes().unwrap().is_empty());
+}
+
+#[test]
+fn fetch_offsets_follow_swift_int_decoding() {
+    use RemoteProtocolError::{InvalidField, NegativeOffset};
+    let request = |offset: &str| format!(r#"{{"artifact_id":"a","offset":{offset}}}"#);
+
+    assert_eq!(
+        decode_err::<TerminalArtifactFetchRequest>(&request("-1")),
+        NegativeOffset
+    );
+    assert_eq!(
+        decode_err::<TerminalArtifactFetchRequest>(&request("-9223372036854775808")),
+        NegativeOffset
+    );
+    for (text, expected) in [
+        ("0", 0),
+        ("9223372036854775807", i64::MAX),
+        ("1e2", 100),
+        ("100.0", 100),
+        ("4096", 4096),
+    ] {
+        let decoded = decode_ok::<TerminalArtifactFetchRequest>(
+            serde_json::from_str(&request(text)).unwrap(),
+        );
+        assert_eq!(decoded.offset, expected, "offset {text}");
+    }
+    // Not an Int: past i64::MAX, fractional, wrong type, or absent.
+    for text in [
+        "9223372036854775808",
+        "18446744073709551615",
+        "1.5",
+        "1e300",
+        r#""0""#,
+        "true",
+        "null",
+        "[]",
+    ] {
+        assert_eq!(
+            decode_err::<TerminalArtifactFetchRequest>(&request(text)),
+            InvalidField("offset".into()),
+            "offset {text}"
+        );
+    }
+    assert_eq!(
+        decode_err::<TerminalArtifactFetchRequest>(r#"{"artifact_id":"a"}"#),
+        InvalidField("offset".into())
+    );
+
+    // The result and the chunk request share the integer rules.
+    let result = |offset: &str| {
+        serde_json::to_string(&valid_fetch_result())
+            .unwrap()
+            .replacen(r#""offset":0"#, &format!(r#""offset":{offset}"#), 1)
+    };
+    assert_eq!(
+        decode_ok::<TerminalArtifactFetchResult>(serde_json::from_str(&result("1e2")).unwrap())
+            .offset,
+        100
+    );
+    assert_eq!(
+        decode_err::<TerminalArtifactFetchResult>(&result("9223372036854775808")),
+        InvalidField("offset".into())
+    );
+    assert_eq!(
+        decode_err::<TerminalArtifactFetchResult>(&result("1.5")),
+        InvalidField("offset".into())
+    );
+    let chunk =
+        |offset: &str| format!(r#"{{"upload_id":"u","offset":{offset},"data_base64":"AA=="}}"#);
+    assert_eq!(
+        decode_ok::<ChunkUploadChunkRequest>(serde_json::from_str(&chunk("1e2")).unwrap()).offset,
+        100
+    );
+    assert_eq!(
+        decode_err::<ChunkUploadChunkRequest>(&chunk("9223372036854775808")),
+        InvalidField("offset".into())
+    );
+}
+
+#[test]
+fn thumbnail_dimension_bounds_hold_for_request_and_result() {
+    use RemoteProtocolError::InvalidThumbnailDimension;
+    let request = |dimension: Value| json!({"artifact_id": "a", "dimension": dimension});
+    let result = |dimension: Value| overlay(valid_thumbnail_result(), &[("dimension", dimension)]);
+
+    for dimension in [64_i64, 65, 512, 1023, 1024] {
+        assert_eq!(
+            decode_ok::<TerminalArtifactThumbnailRequest>(request(json!(dimension))).dimension,
+            dimension
+        );
+        assert_eq!(
+            decode_ok::<TerminalArtifactThumbnailResult>(result(json!(dimension))).dimension,
+            dimension
+        );
+    }
+    for dimension in [
+        json!(63),
+        json!(0),
+        json!(-64),
+        json!(1025),
+        json!(2048),
+        json!(i64::MAX),
+        json!(512.5),
+        json!("512"),
+        json!(null),
+        json!(true),
+    ] {
+        assert_eq!(
+            decode_value_err::<TerminalArtifactThumbnailRequest>(request(dimension.clone())),
+            InvalidThumbnailDimension,
+            "request {dimension}"
+        );
+        assert_eq!(
+            decode_value_err::<TerminalArtifactThumbnailResult>(result(dimension.clone())),
+            InvalidThumbnailDimension,
+            "result {dimension}"
+        );
+    }
+    // A missing dimension is the same error, not a missing-field error.
+    assert_eq!(
+        decode_value_err::<TerminalArtifactThumbnailRequest>(json!({"artifact_id": "a"})),
+        InvalidThumbnailDimension
+    );
+    assert_eq!(
+        decode_value_err::<TerminalArtifactThumbnailResult>(without(
+            valid_thumbnail_result(),
+            "dimension"
+        )),
+        InvalidThumbnailDimension
+    );
+}
+
+#[test]
+fn thumbnail_request_defaults_to_the_default_dimension() {
+    let request = TerminalArtifactThumbnailRequest::new("a");
+    assert_eq!(request.artifact_id, "a");
+    assert_eq!(request.dimension, 512);
+    assert_eq!(
+        request.dimension,
+        TerminalArtifactLimits::DEFAULT_THUMBNAIL_DIMENSION
+    );
+}
+
+#[test]
+fn batch_id_follows_swift_validation() {
+    use RemoteProtocolError::InvalidField;
+    let with_batch_id = |id: &str| overlay(valid_begin(), &[("batch_id", json!(id))]);
+
+    // Controls below 0x20 and DEL anywhere, edge whitespace of any Unicode kind (Swift trims
+    // `.whitespacesAndNewlines`: Zs, Zl, Zp, U+0009-U+000D, U+0085), and more than 128 UTF-8
+    // bytes. 43 Hangul syllables are 129 bytes, though only 43 characters.
+    let too_long = "한".repeat(43);
+    assert_eq!(too_long.len(), 129);
+    let invalid = [
+        "a\u{1b}b",
+        "a\tb",
+        "a\0b",
+        "a\u{1f}b",
+        "a\u{7f}b",
+        "\u{1b}",
+        too_long.as_str(),
+        "\u{a0}abc",
+        "abc\u{3000}",
+        "\u{85}abc",
+        "abc\u{2028}",
+        "\u{2003}abc",
+        "abc\u{1680}",
+        "abc\u{202f}",
+        " abc",
+        "abc ",
+    ];
+    for id in invalid {
+        assert_eq!(
+            decode_value_err::<ChunkUploadBeginRequest>(with_batch_id(id)),
+            InvalidField("batch_id".into()),
+            "{id:?}"
+        );
+    }
+
+    // 42 syllables and two ASCII letters are exactly 128 bytes. The C1 control U+009B is
+    // above 0x20, so Swift accepts it, and so does the port. Whitespace inside the id is fine.
+    let at_limit = format!("{}xx", "한".repeat(42));
+    assert_eq!(at_limit.len(), 128);
+    for id in [
+        at_limit.as_str(),
+        "a\u{9b}b",
+        "a b",
+        "a\u{a0}b",
+        "a\u{3000}b",
+        "한",
+        "~",
+    ] {
+        let decoded = decode_ok::<ChunkUploadBeginRequest>(with_batch_id(id));
+        assert_eq!(decoded.batch_id, id);
+    }
+}
+
+#[test]
+fn null_values_are_invalid_and_missing_keys_depend_on_the_field() {
+    use RemoteProtocolError::{InvalidField, MissingField};
+    let begin = |fields: &[(&str, Value)]| {
+        decode_value_err::<ChunkUploadBeginRequest>(overlay(valid_begin(), fields))
+    };
+
+    // Swift's `contains` is true for an explicit null, so null reaches the type check and
+    // fails as an invalid field. A fully absent key fails as missing only where Swift says so.
+    for key in [
+        "batch_id",
+        "filename",
+        "mime_type",
+        "bytes",
+        "sha256",
+        "batch_file_count",
+        "batch_bytes",
+    ] {
+        assert_eq!(
+            begin(&[(key, json!(null))]),
+            InvalidField(key.into()),
+            "null {key}"
+        );
+    }
+    for (key, expected) in [
+        ("batch_id", MissingField("batch_id".into())),
+        ("filename", MissingField("filename".into())),
+        ("mime_type", MissingField("mime_type".into())),
+        ("bytes", MissingField("bytes".into())),
+        ("sha256", InvalidField("sha256".into())),
+        ("batch_file_count", InvalidField("batch_file_count".into())),
+        ("batch_bytes", InvalidField("batch_bytes".into())),
+    ] {
+        assert_eq!(
+            decode_value_err::<ChunkUploadBeginRequest>(without(valid_begin(), key)),
+            expected,
+            "missing {key}"
+        );
+    }
+
+    // Chunk, fetch, and thumbnail ids: empty, null, and wrong-typed are all "missing".
+    for upload_id in [json!(""), json!(null), json!(5)] {
+        assert_eq!(
+            decode_value_err::<ChunkUploadChunkRequest>(
+                json!({"upload_id": upload_id, "offset": 0, "data_base64": "AA=="})
+            ),
+            MissingField("upload_id".into()),
+            "{upload_id}"
+        );
+    }
+    for artifact_id in [json!(""), json!(null), json!(5)] {
+        assert_eq!(
+            decode_value_err::<TerminalArtifactFetchRequest>(
+                json!({"artifact_id": artifact_id, "offset": 0})
+            ),
+            MissingField("artifact_id".into()),
+            "{artifact_id}"
+        );
+        assert_eq!(
+            decode_value_err::<TerminalArtifactThumbnailRequest>(
+                json!({"artifact_id": artifact_id, "dimension": 512})
+            ),
+            MissingField("artifact_id".into()),
+            "{artifact_id}"
+        );
+    }
+    // The chunk's other fields: a null offset is invalid, a null payload is missing.
+    assert_eq!(
+        decode_value_err::<ChunkUploadChunkRequest>(
+            json!({"upload_id": "u", "offset": null, "data_base64": "AA=="})
+        ),
+        InvalidField("offset".into())
+    );
+    assert_eq!(
+        decode_value_err::<ChunkUploadChunkRequest>(
+            json!({"upload_id": "u", "offset": 0, "data_base64": null})
+        ),
+        MissingField("data_base64".into())
+    );
+}
+
+#[test]
+fn documented_divergences_from_swift_are_pinned() {
+    use RemoteProtocolError::{InvalidField, MissingField};
+
+    // Divergence 2: camelCase keys are not accepted for remote-file types, although Swift's
+    // `convertFromSnakeCase` decoder would take them.
+    let camel = json!({
+        "artifactId": "a", "offset": 0, "total_bytes": 1, "revision": "r",
+        "data_base64": "AA==", "eof": true
+    });
+    assert_eq!(
+        decode_value_err::<TerminalArtifactFetchResult>(camel),
+        MissingField("artifact_id".into())
+    );
+    assert_eq!(
+        decode_value_err::<ChunkUploadBeginRequest>(json!({"batchId": BATCH})),
+        MissingField("batch_id".into())
+    );
+
+    // Divergence 3: sha256 is ASCII hex. Swift's `isHexDigit` also accepts fullwidth digits,
+    // so 64 fullwidth "ａ" would pass there.
+    let fullwidth = "\u{ff41}".repeat(64);
+    assert_eq!(
+        decode_value_err::<ChunkUploadBeginRequest>(overlay(
+            valid_begin(),
+            &[("sha256", json!(fullwidth))]
+        )),
+        InvalidField("sha256".into())
+    );
+    // 64 characters that are not 64 bytes.
+    let mixed = format!("{}{}", "a".repeat(32), "\u{ff41}".repeat(16));
+    assert_eq!(
+        decode_value_err::<ChunkUploadBeginRequest>(overlay(
+            valid_begin(),
+            &[("sha256", json!(mixed))]
+        )),
+        InvalidField("sha256".into())
+    );
+    // Upper and lower case ASCII hex are both fine.
+    for sha in [
+        "A".repeat(64),
+        "0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdef0123".to_owned(),
+    ] {
+        assert_eq!(sha.len(), 64);
+        assert_eq!(
+            decode_ok::<ChunkUploadBeginRequest>(overlay(valid_begin(), &[("sha256", json!(sha))]))
+                .sha256,
+            sha
+        );
+    }
 }

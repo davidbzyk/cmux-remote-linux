@@ -76,4 +76,39 @@ mod tests {
         );
         assert!(ids_in_workspace(&records, "zzz").is_empty());
     }
+
+    #[test]
+    fn swift_tally_cases_with_swift_ids() {
+        // Ports `WorkspaceNotificationTallyTests` with its own ids and workspace names, so a
+        // rule that special-cases one workspace cannot pass by accident.
+        let records = [record("1", "A"), record("2", "A"), record("3", "B")];
+        let read = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| (*id).to_owned())
+                .collect::<HashSet<_>>()
+        };
+
+        let counts = unread_counts(&records, &HashSet::new());
+        assert_eq!(counts, HashMap::from([("A".into(), 2), ("B".into(), 1)]));
+
+        let counts = unread_counts(&records, &read(&["1"]));
+        assert_eq!(counts, HashMap::from([("A".into(), 1), ("B".into(), 1)]));
+
+        let counts = unread_counts(&records, &read(&["1", "2"]));
+        assert_eq!(counts.get("A"), None);
+        assert_eq!(counts.get("B"), Some(&1));
+
+        assert_eq!(ids_in_workspace(&records, "A"), read(&["1", "2"]));
+        assert_eq!(ids_in_workspace(&records, "B"), read(&["3"]));
+    }
+
+    #[test]
+    fn workspace_names_are_matched_exactly() {
+        let records = [record("1", "w"), record("2", "W"), record("3", "w ")];
+        assert_eq!(
+            ids_in_workspace(&records, "w"),
+            HashSet::from(["1".to_owned()])
+        );
+        assert_eq!(unread_counts(&records, &HashSet::new()).len(), 3);
+    }
 }

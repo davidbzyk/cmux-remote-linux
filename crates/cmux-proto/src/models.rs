@@ -148,7 +148,9 @@ impl<'de> Deserialize<'de> for EventCategory {
     }
 }
 
-crate::rpc::serde_wire_decode!(Workspace, Surface, NotificationRecord, BootInfo);
+// `Workspace` is deliberately absent: iOS decodes workspace lists through a lenient payload
+// (title, then name, then id) that the M2 store ports. `Surface` matches its payload exactly.
+crate::rpc::serde_wire_decode!(Surface, NotificationRecord, BootInfo);
 
 #[cfg(test)]
 mod tests {

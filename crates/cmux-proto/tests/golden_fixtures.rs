@@ -53,6 +53,8 @@ fn applying_relay_ops_reproduces_the_after_screen() {
         diff::apply(&fix.expected_ops, &mut screen).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(screen.rows, fix.after.rows, "{name}: rows");
         assert_eq!(screen.cursor, fix.after.cursor, "{name}: cursor");
+        // Geometry never travels in a diff, so applying ops leaves the column count alone.
+        assert_eq!(screen.cols, fix.before.cols, "{name}: cols");
         assert_eq!(
             hasher::hash(&screen),
             hasher::hash(&fix.after),
@@ -63,8 +65,10 @@ fn applying_relay_ops_reproduces_the_after_screen() {
 
 #[test]
 fn compute_matches_relay_when_geometry_is_unchanged() {
+    let mut skipped = Vec::new();
     for (name, fix) in fixtures() {
         if fix.before.cols != fix.after.cols {
+            skipped.push(name);
             continue;
         }
         assert_eq!(
@@ -73,6 +77,9 @@ fn compute_matches_relay_when_geometry_is_unchanged() {
             "{name}"
         );
     }
+    // Only the resize fixture changes the column count. A new fixture that lands on this list
+    // by accident would silently lose its `compute` check.
+    assert_eq!(skipped, ["05-clear-resize.json"]);
 }
 
 #[test]

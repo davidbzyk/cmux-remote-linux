@@ -41,6 +41,9 @@ pub enum ProtoError {
     /// The relay answered with an error envelope.
     #[error("relay error: {0}")]
     Rpc(RpcError),
+    /// The response said `ok: false` but carried no error object.
+    #[error("relay reported failure without an error object")]
+    NotOk,
     /// The payload failed contract validation.
     #[error("contract violation: {0}")]
     Contract(#[from] RemoteProtocolError),

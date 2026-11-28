@@ -40,7 +40,9 @@ pub use models::{EventCategory, NotificationRecord, Surface, Workspace};
 pub use rpc::{RpcError, RpcRequest, RpcResponse, WireDecode};
 pub use screen::{CursorPos, Screen};
 pub use serde_json::Value as JsonValue;
-pub use wire::{EventFrame, HelloFrame, PushFrame, ScreenChecksum, ScreenDiff, ScreenFull};
+pub use wire::{
+    EventFrame, HelloFrame, PushFrame, ScreenChecksum, ScreenDiff, ScreenFrameError, ScreenFull,
+};
 
 /// The WebSocket path the relay upgrades.
 pub const WS_PATH: &str = "/v1/ws";
@@ -53,3 +55,26 @@ pub const PROTOCOL_VERSION: i64 = 1;
 
 /// The relay's default TCP port.
 pub const DEFAULT_PORT: u16 = 4399;
+
+/// The largest inbound WebSocket message the client accepts: 8 MiB.
+///
+/// The biggest response the contract allows is a terminal-artifact thumbnail of
+/// [`artifact::TerminalArtifactLimits::MAX_THUMBNAIL_BYTES`], which is about 5.6 MiB once
+/// base64-encoded. Relay 1.1.4 closes the connection instead of sending any message over its
+/// 2 MiB outbound queue, so in practice messages stay far below this cap.
+pub const MAX_INBOUND_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artifact::TerminalArtifactLimits;
+
+    #[test]
+    fn inbound_cap_admits_the_largest_legal_response() {
+        let base64_len = |raw: usize| raw.div_ceil(3) * 4;
+        let envelope_slack = 64 * 1024;
+        let largest = base64_len(TerminalArtifactLimits::MAX_THUMBNAIL_BYTES)
+            .max(base64_len(TerminalArtifactLimits::FETCH_CHUNK_BYTES));
+        assert!(MAX_INBOUND_MESSAGE_BYTES >= largest + envelope_slack);
+    }
+}

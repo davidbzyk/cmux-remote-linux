@@ -1,8 +1,9 @@
 # Relay protocol
 
-This document describes the contract between a client and `cmux-relay`, as implemented at commit
-`87bf21f` (1.1.4) of the cmux Remote fork this app is ported from. It was written from the code,
-not from older design notes. File references are to that Swift source tree.
+This document describes the contract between a client and `cmux-relay`, as implemented at
+upstream commit [`87bf21f`](https://github.com/NewTurn2017/cmux-remote/tree/87bf21f) of cmux Remote (version 1.1.4). It was written from the code,
+not from older design notes. File references are to that Swift source tree. Relay 2.0.0 is not
+verified against this document.
 
 The relay runs on the Mac next to cmux, listens on port **4399**, and speaks to cmux over its
 Unix socket. Clients reach it over Tailscale. The iOS app and this Linux app are both ordinary
@@ -13,13 +14,16 @@ clients, and any number of them can be paired at once.
 - Plain HTTP/1.1 and WebSocket. Tailscale (WireGuard) provides encryption and peer identity.
 - Every HTTP request uses its own connection (`Connection: close`). Query strings are not
   supported on HTTP routes.
-- The relay rejects any request that carries an `Origin` header. Clients must never send one.
-- The `Host` must be a tailnet address: a `100.64.0.0/10` IP, a MagicDNS short name, a
-  `*.ts.net` name, `localhost`, or an IPv6 literal.
+- The relay guards against browsers and DNS rebinding (`RequestOriginPolicy.swift`). The `Host`
+  must be a name an attacker cannot point at the relay: an IPv4 or IPv6 literal, `localhost`,
+  a `*.ts.net` name, or a single-label name. A request with an `Origin` header is allowed only
+  when that origin matches the `Host`. Native clients send no `Origin`, and neither does this
+  one.
 
-The client applies the same rule before connecting (port of `Network/EndpointPolicy.swift`). It
-only dials `localhost`, `127.0.0.1`, `*.ts.net` names, MagicDNS short names, and
-`100.64.0.0/10` addresses.
+The client has its own, stricter rule before connecting (port of
+`ios/CmuxRemote/Network/EndpointPolicy.swift`). It only dials `localhost`, `127.0.0.1`, names
+ending in `.ts.net`, and `100.64.0.0/10` IPv4 addresses. This is a check on the address string;
+it cannot prove the route runs through Tailscale.
 
 ## HTTP routes
 
@@ -40,8 +44,8 @@ only dials `localhost`, `127.0.0.1`, `*.ts.net` names, MagicDNS short names, and
 - the caller's Tailscale login is the same as the Mac's, or
 - the login is listed in `allow_login` in `~/.cmuxremote/relay.json`.
 
-A tagged node has no user login, so it always needs an `allow_login` entry. A denied request gets
-`403`. When the relay cannot reach Tailscale it answers `503` with
+Pairing from a tagged node is not verified: such a node has no user login, so it does not match
+the Mac's login. A denied request gets `403`. When the relay cannot reach Tailscale it answers `503` with
 `{"error":"tailscale_identity_unavailable","retry_after_seconds":5}` and a `Retry-After: 5`
 header. Clients clamp `Retry-After` to 1-60 seconds and use 5 when it is missing or invalid.
 
@@ -60,8 +64,10 @@ Connect to `ws://<host>:4399/v1/ws` with:
 - `Sec-WebSocket-Protocol: cmuxremote.v1`. If the bearer header cannot be set, offer
   `bearer.<token>` as a second subprotocol instead.
 
-Close codes the client handles: `4401` (pairing removed), `4403` (denied), `4500` (invalid
-request).
+The relay sends no application close codes. Before each connection attempt the iOS client checks
+its credential with `GET /v1/devices/me` and maps a failure to its own internal codes: `4401`
+(pairing removed), `4403` (registration denied), and `4500` (anything else). The Linux client
+uses the same mapping.
 
 ### Hello
 
@@ -105,7 +111,9 @@ A response is a success when `ok` is absent or `true` and there is no `error`.
 - The relay's outbound queue holds 2 MiB or 1,024 frames. Under backpressure it replaces a
   surface's queued terminal updates with the newest `screen.full`. When that is not enough, it
   closes the connection.
-- The Linux client will refuse inbound messages larger than 4 MiB (planned for M2).
+- The Linux client will refuse inbound messages larger than 8 MiB
+  (`cmux_proto::MAX_INBOUND_MESSAGE_BYTES`, enforced from M2). That admits the largest response
+  the contract allows, a 4 MiB thumbnail, which is about 5.6 MiB of base64.
 
 ## Methods
 
@@ -226,6 +234,9 @@ reconnect.
 - **No offline notifications on Linux.** The relay pushes APNs to iOS only. Linux clients see
   notifications while they are connected.
 - **The 100 ms hello deadline** is tight on DERP-relayed Tailscale paths.
-- **Large artifact fetches.** A 3 MiB fetch chunk becomes about 4 MiB of base64, which exceeds the
-  relay's 2 MiB outbound queue, so the relay may drop the socket. The client requests smaller
-  ranges and treats a drop during a fetch as a retryable failure.
+- **Large artifact fetches.** The relay reads up to 3 MiB per `terminal.artifact.fetch`, and the
+  request has no length field. Any single response larger than the 2 MiB outbound queue closes
+  the connection. So an artifact with more than about 1.5 MiB left after the requested offset
+  cannot be fetched from relay 1.1.4, and neither can a thumbnail larger than about 1.5 MiB. The
+  client treats a disconnect during such a request as a permanent failure for that artifact,
+  not as something to retry.

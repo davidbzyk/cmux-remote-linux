@@ -12,7 +12,9 @@ This is a Rust port of cmux Remote:
   MIT License, Copyright (c) 2026 cmux Remote contributors
 
 The protocol types, terminal parsing rules, and client behavior are ported
-from that project's Swift source. The test fixtures in
+from that project's Swift source, pinned at upstream commit 87bf21f (1.1.4).
+This is an independent port. It is not an official cmux Remote release, and
+the cmux Remote authors do not endorse it. The test fixtures in
 crates/cmux-proto/tests/fixtures/diff/ are copied from that project.
 
 Fonts
@@ -22,12 +24,15 @@ own license text next to the font files:
 
   Geist Mono
     Copyright (c) 2023 Vercel, in collaboration with basement.studio
+    Copyright 2024 The Geist Project Authors (font metadata, version 1.700)
     Licensed under the SIL Open Font License, Version 1.1
     License text: assets/fonts/LICENSE-GeistMono.txt
 
   Departure Mono
+    Copyright 2022-2024 Helena Zhang (helenazhang.com)
     https://departuremono.com
-    License text and copyright holders: assets/fonts/LICENSE-DepartureMono.txt
+    Licensed under the SIL Open Font License, Version 1.1
+    License text: assets/fonts/LICENSE-DepartureMono.txt
 
 cmux
 ----

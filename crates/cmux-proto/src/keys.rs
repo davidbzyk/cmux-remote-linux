@@ -221,4 +221,51 @@ mod tests {
     fn modified_known_name_decodes_as_named() {
         assert_eq!(Key::decode("shift+up"), Some(Key::named("up", [Shift])));
     }
+
+    #[test]
+    fn every_modifier_combination_encodes_in_swift_canonical_order() {
+        // `KeyEncoder.canonicalOrder` is [ctrl, alt, shift, cmd]. The set is unordered, so each
+        // subset must come out in that order whatever order the modifiers were given in.
+        let canonical = [
+            (Ctrl, "ctrl"),
+            (Alt, "alt"),
+            (Shift, "shift"),
+            (KeyModifier::Cmd, "cmd"),
+        ];
+        for mask in 1_u8..16 {
+            let present: Vec<_> = canonical
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, pair)| *pair)
+                .collect();
+            let expected = present
+                .iter()
+                .map(|(_, name)| *name)
+                .chain(["x"])
+                .collect::<Vec<_>>()
+                .join("+");
+            let forward = Key::named("x", present.iter().map(|(m, _)| *m));
+            let backward = Key::named("x", present.iter().rev().map(|(m, _)| *m));
+            assert_eq!(forward.encode(), expected, "mask {mask}");
+            assert_eq!(backward.encode(), expected, "mask {mask}");
+            // Decoding accepts any order and lands on the same key.
+            assert_eq!(Key::decode(&expected), Some(forward.clone()), "mask {mask}");
+            let reversed = present
+                .iter()
+                .rev()
+                .map(|(_, name)| *name)
+                .chain(["x"])
+                .collect::<Vec<_>>()
+                .join("+");
+            assert_eq!(Key::decode(&reversed), Some(forward), "mask {mask}");
+        }
+        assert_eq!(
+            Key::named("c", [KeyModifier::Cmd, Shift, Alt, Ctrl]).encode(),
+            "ctrl+alt+shift+cmd+c"
+        );
+        assert!(Ctrl < Alt);
+        assert!(Alt < Shift);
+        assert!(Shift < KeyModifier::Cmd);
+    }
 }

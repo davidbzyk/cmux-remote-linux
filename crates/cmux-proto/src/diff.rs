@@ -49,7 +49,7 @@ pub enum DiffApplyError {
     /// A row op had a negative index.
     #[error("row index {0} is negative")]
     NegativeRow(i64),
-    /// A row op would grow the screen past [`MAX_ROWS`].
+    /// A row op would grow the screen past [`MAX_ROWS`] rows.
     #[error("row index {0} exceeds the {MAX_ROWS}-row limit")]
     RowLimit(i64),
 }
@@ -87,26 +87,45 @@ pub fn compute(old: &Screen, new: &Screen) -> Vec<DiffOp> {
 
 /// Applies ops in order to `screen`.
 ///
-/// Every op is validated first; on error nothing is changed.
+/// Every op is validated first; on error nothing is changed. Rows that already exist can
+/// always be edited; only growth past [`MAX_ROWS`] is rejected. A `clear` after the first
+/// one only blanks the rows written since, so a frame full of clears costs time
+/// proportional to its length, not to its length times the row count.
 ///
 /// # Errors
 ///
-/// Returns [`DiffApplyError`] when a row index is negative or beyond [`MAX_ROWS`].
+/// Returns [`DiffApplyError`] when a row index is negative or would grow the screen past
+/// [`MAX_ROWS`].
 pub fn apply(ops: &[DiffOp], screen: &mut Screen) -> Result<(), DiffApplyError> {
+    // No op shrinks a screen, so the starting length bounds every existing row.
+    let existing = screen.rows.len();
+    let mut indices = Vec::with_capacity(ops.len());
     for op in ops {
         if let DiffOp::Row { y, .. } = op {
-            row_index(*y)?;
+            indices.push(row_index(*y, existing)?);
         }
     }
+    let mut indices = indices.into_iter();
+    // Rows written since the last clear; `None` until the first clear has blanked them all.
+    let mut written: Option<Vec<usize>> = None;
     for op in ops {
         match op {
-            DiffOp::Clear => screen.rows.iter_mut().for_each(String::clear),
-            DiffOp::Row { y, text } => {
-                let y = row_index(*y)?;
+            DiffOp::Clear => {
+                match written.as_mut() {
+                    None => screen.rows.iter_mut().for_each(String::clear),
+                    Some(rows) => rows.drain(..).for_each(|y| screen.rows[y].clear()),
+                }
+                written.get_or_insert_with(Vec::new);
+            }
+            DiffOp::Row { text, .. } => {
+                let Some(y) = indices.next() else { continue };
                 if y >= screen.rows.len() {
                     screen.rows.resize(y + 1, String::new());
                 }
                 screen.rows[y].clone_from(text);
+                if let Some(rows) = written.as_mut() {
+                    rows.push(y);
+                }
             }
             DiffOp::Cursor { x, y } => screen.cursor = CursorPos::new(*x, *y),
         }
@@ -114,9 +133,9 @@ pub fn apply(ops: &[DiffOp], screen: &mut Screen) -> Result<(), DiffApplyError> 
     Ok(())
 }
 
-fn row_index(y: i64) -> Result<usize, DiffApplyError> {
+fn row_index(y: i64, existing: usize) -> Result<usize, DiffApplyError> {
     let index = usize::try_from(y).map_err(|_| DiffApplyError::NegativeRow(y))?;
-    if index >= MAX_ROWS {
+    if index >= MAX_ROWS && index >= existing {
         return Err(DiffApplyError::RowLimit(y));
     }
     Ok(index)
@@ -229,18 +248,67 @@ mod tests {
     #[test]
     fn invalid_row_rejects_the_whole_batch() {
         let original = screen(&["a"], 0, 0);
-        for bad in [-1, i64::try_from(MAX_ROWS).unwrap(), i64::MAX] {
+        let limit = i64::try_from(MAX_ROWS).unwrap();
+        for (bad, expected) in [
+            (-1, DiffApplyError::NegativeRow(-1)),
+            (i64::MIN, DiffApplyError::NegativeRow(i64::MIN)),
+            (limit, DiffApplyError::RowLimit(10_000)),
+            (i64::MAX, DiffApplyError::RowLimit(i64::MAX)),
+        ] {
             let mut s = original.clone();
             let ops = [
                 DiffOp::Clear,
+                DiffOp::Cursor { x: 3, y: 3 },
+                DiffOp::Row {
+                    y: 0,
+                    text: "edited".into(),
+                },
                 DiffOp::Row {
                     y: bad,
                     text: "x".into(),
                 },
             ];
-            assert!(apply(&ops, &mut s).is_err(), "y = {bad}");
+            assert_eq!(apply(&ops, &mut s), Err(expected), "y = {bad}");
             assert_eq!(s, original, "screen must be untouched for y = {bad}");
         }
+    }
+
+    #[test]
+    fn row_limit_is_ten_thousand_rows() {
+        assert_eq!(MAX_ROWS, 10_000);
+    }
+
+    #[test]
+    fn cols_only_change_produces_no_ops() {
+        // Geometry never rides on a diff: Swift's `DiffOp.compute` ignores `cols` and the relay
+        // sends `screen.full` for a resize. So the same rows and cursor give no ops.
+        let a = screen(&["x", "y"], 1, 1);
+        let b = Screen {
+            cols: 120,
+            ..a.clone()
+        };
+        assert_ne!(a.cols, b.cols);
+        assert!(compute(&a, &b).is_empty());
+
+        // With one row edited, the ops are that row alone, not a clear and a full replace.
+        let c = Screen {
+            cols: 120,
+            rows: vec!["x".into(), "Y".into()],
+            ..a.clone()
+        };
+        let ops = compute(&a, &c);
+        assert_eq!(
+            ops,
+            [DiffOp::Row {
+                y: 1,
+                text: "Y".into()
+            }]
+        );
+        // And applying ops never changes `cols`.
+        let mut patched = a.clone();
+        apply(&ops, &mut patched).unwrap();
+        assert_eq!(patched.cols, a.cols);
+        assert_eq!(patched.rows, c.rows);
     }
 
     #[test]
@@ -265,6 +333,95 @@ mod tests {
             serde_json::to_string(&DiffOp::Clear).unwrap(),
             r#"{"op":"clear"}"#
         );
+    }
+
+    #[test]
+    fn row_limit_only_blocks_growth() {
+        let mut big = Screen {
+            rev: 0,
+            rows: vec![String::new(); MAX_ROWS + 1],
+            cols: 1,
+            cursor: CursorPos::HIDDEN,
+        };
+        let limit = i64::try_from(MAX_ROWS).unwrap();
+        apply(
+            &[DiffOp::Row {
+                y: limit,
+                text: "edit".into(),
+            }],
+            &mut big,
+        )
+        .unwrap();
+        assert_eq!(big.rows[MAX_ROWS], "edit");
+        assert_eq!(
+            apply(
+                &[DiffOp::Row {
+                    y: limit + 1,
+                    text: "grow".into()
+                }],
+                &mut big
+            ),
+            Err(DiffApplyError::RowLimit(limit + 1))
+        );
+
+        let mut small = screen(&["a"], 0, 0);
+        apply(
+            &[DiffOp::Row {
+                y: limit - 1,
+                text: "z".into(),
+            }],
+            &mut small,
+        )
+        .unwrap();
+        assert_eq!(small.rows.len(), MAX_ROWS);
+        assert_eq!(
+            apply(
+                &[DiffOp::Row {
+                    y: limit,
+                    text: "z".into()
+                }],
+                &mut small
+            ),
+            Err(DiffApplyError::RowLimit(limit))
+        );
+        assert_eq!(
+            apply(
+                &[DiffOp::Row {
+                    y: -1,
+                    text: "z".into()
+                }],
+                &mut small
+            ),
+            Err(DiffApplyError::NegativeRow(-1))
+        );
+    }
+
+    #[test]
+    fn interleaved_clears_blank_every_row_written_before_them() {
+        let mut s = screen(&["a", "b", "c"], 0, 0);
+        let ops = [
+            DiffOp::Clear,
+            DiffOp::Row {
+                y: 1,
+                text: "x".into(),
+            },
+            DiffOp::Clear,
+            DiffOp::Row {
+                y: 2,
+                text: "y".into(),
+            },
+            DiffOp::Row {
+                y: 4,
+                text: "z".into(),
+            },
+            DiffOp::Clear,
+            DiffOp::Row {
+                y: 0,
+                text: "w".into(),
+            },
+        ];
+        apply(&ops, &mut s).unwrap();
+        assert_eq!(s.rows, ["w", "", "", "", ""]);
     }
 
     #[test]
