@@ -34,6 +34,11 @@ pub const SELECTION_SYMBOL_RANGE: (f32, f32) = (15.0, 22.0);
 /// 2.5, a sine band over `y * pi / 2.5`).
 const SCANLINE_CYCLE: f32 = 5.0;
 
+/// How long a zoom gesture may pause before it ends. Ctrl+wheel and egui's pinch events have
+/// no end event, so a gesture ends after this long without one; the next event starts a new
+/// gesture anchored at the size then.
+pub const ZOOM_QUIET_SECS: f64 = 0.3;
+
 /// `TerminalSelectionActionControls.boundedSymbolSize`.
 pub fn bounded_symbol_size(proposed: f32) -> f32 {
     proposed.clamp(SELECTION_SYMBOL_RANGE.0, SELECTION_SYMBOL_RANGE.1)
@@ -44,6 +49,17 @@ pub fn bounded_symbol_size(proposed: f32) -> f32 {
 struct Press {
     origin: Pos2,
     started: f64,
+}
+
+/// A zoom gesture in progress (`pinchAnchorFontSize` and the magnification so far).
+#[derive(Debug, Clone, Copy)]
+struct ZoomGesture {
+    /// The font size when the gesture began.
+    anchor: f64,
+    /// The product of the gesture's zoom factors (`value.magnification`).
+    magnification: f64,
+    /// When the last zoom event arrived.
+    last_event: f64,
 }
 
 /// A handle drag and where the pointer went down.
@@ -57,6 +73,7 @@ struct HandleDrag {
 /// and the values its `onChange` handlers compare against.
 pub struct TerminalUi {
     font_size: f64,
+    zoom: Option<ZoomGesture>,
     controller: SelectionController,
     observed_epoch: u64,
     observed_surface: Option<String>,
@@ -79,6 +96,7 @@ impl TerminalUi {
     pub fn new(surface: &SurfaceState, large_screen: bool, scroll_request: u64) -> Self {
         Self {
             font_size: TerminalLayoutPolicy::default_font_size(large_screen),
+            zoom: None,
             controller: SelectionController::new(GridEpoch::INITIAL, surface.rev),
             observed_epoch: surface.grid.selection_epoch_id(),
             observed_surface: surface.subscribed.clone(),
@@ -128,14 +146,47 @@ impl TerminalUi {
         }
     }
 
-    /// Zooms by `factor` (the magnify gesture), clamped to 8-32 pt. Any zoom dismisses the
-    /// selection, as a pinch does.
-    pub fn zoom(&mut self, factor: f32) {
-        if (factor - 1.0).abs() <= f32::EPSILON {
+    /// Applies this frame's zoom `factor` at time `now` (seconds), as `MagnifyGesture`'s
+    /// `onChanged` does: the first event of a gesture dismisses the selection
+    /// (`pinchBegan`) and notes the font size, and each event sets the size to that anchor
+    /// times the gesture's total magnification, clamped to 8-32 pt. A factor of 1 (no zoom
+    /// event this frame) changes nothing; a gesture ends after [`ZOOM_QUIET_SECS`] without
+    /// one.
+    ///
+    /// Safety guard: a factor that is not finite and positive is ignored, as is an event that
+    /// would make the magnification so.
+    pub fn zoom(&mut self, factor: f32, now: f64) {
+        if self
+            .zoom
+            .is_some_and(|gesture| now - gesture.last_event >= ZOOM_QUIET_SECS)
+        {
+            self.zoom = None;
+        }
+        let factor = f64::from(factor);
+        if (factor - 1.0).abs() <= f64::from(f32::EPSILON) || !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        self.controller.pinch_began();
-        self.font_size = TerminalLayoutPolicy::clamp_font_size(self.font_size * f64::from(factor));
+        let gesture = match self.zoom {
+            Some(gesture) => gesture,
+            None => {
+                self.controller.pinch_began();
+                ZoomGesture {
+                    anchor: self.font_size,
+                    magnification: 1.0,
+                    last_event: now,
+                }
+            }
+        };
+        let magnification = gesture.magnification * factor;
+        if !magnification.is_finite() || magnification <= 0.0 {
+            return;
+        }
+        self.zoom = Some(ZoomGesture {
+            magnification,
+            last_event: now,
+            ..gesture
+        });
+        self.font_size = TerminalLayoutPolicy::clamp_font_size(gesture.anchor * magnification);
     }
 }
 
@@ -193,8 +244,8 @@ pub fn show(
         pos2(area.right(), (area.bottom() - bottom).max(area.top() + top)),
     );
     if interactive && ui.rect_contains_pointer(viewport) {
-        let factor = ui.input(|i| i.zoom_delta());
-        state.zoom(factor);
+        let (factor, now) = ui.input(|i| (i.zoom_delta(), i.time));
+        state.zoom(factor, now);
     }
     let metrics = measure(ui, state.font_size);
 
@@ -839,11 +890,11 @@ mod tests {
         let mut ui_state = TerminalUi::new(&shown, false, 0);
         assert_eq!(ui_state.font_size(), 8.0);
         assert_eq!(TerminalUi::new(&shown, true, 0).font_size(), 11.0);
-        ui_state.zoom(2.0);
+        ui_state.zoom(2.0, 0.0);
         assert_eq!(ui_state.font_size(), 16.0);
-        ui_state.zoom(10.0);
+        ui_state.zoom(10.0, 1.0);
         assert_eq!(ui_state.font_size(), 32.0);
-        ui_state.zoom(0.01);
+        ui_state.zoom(0.01, 2.0);
         assert_eq!(ui_state.font_size(), 8.0);
         let snapshot = shown.grid.selection_snapshot();
         ui_state.controller.recognize_press(
@@ -851,10 +902,43 @@ mod tests {
             &snapshot,
             GridGeometry::new(8.0, 14.0),
         );
-        ui_state.zoom(1.0);
+        // A frame without a zoom event changes nothing.
+        ui_state.zoom(1.0, 3.0);
         assert_eq!(ui_state.controller.phase(), SelectionPhase::Selecting);
-        ui_state.zoom(1.1);
+        ui_state.zoom(1.1, 3.1);
         assert_eq!(ui_state.controller.phase(), SelectionPhase::Idle);
+    }
+
+    /// `TerminalView.swift:184-203`: one gesture scales the font size it started at by the
+    /// gesture's whole magnification, so zooming past the clamp and back lands where the
+    /// fingers say, not where compounding the clamped size would.
+    #[test]
+    fn a_zoom_gesture_scales_its_anchor_by_the_total_magnification() {
+        let shown = surface(&["hello"]);
+        let mut ui_state = TerminalUi::new(&shown, false, 0);
+        ui_state.zoom(2.0, 0.0);
+        assert_eq!(ui_state.font_size(), 16.0);
+
+        // A new gesture after the quiet period anchors at 16.
+        let start = 1.0;
+        ui_state.zoom(4.0, start);
+        assert_eq!(ui_state.font_size(), 32.0, "clamped");
+        ui_state.zoom(1.5 / 4.0, start + 0.1);
+        assert_eq!(ui_state.font_size(), 24.0, "16 x 1.5");
+
+        // After the quiet period the next event starts over from the current size.
+        ui_state.zoom(0.5, start + 0.1 + ZOOM_QUIET_SECS + 0.01);
+        assert_eq!(ui_state.font_size(), 12.0);
+    }
+
+    #[test]
+    fn a_hostile_zoom_factor_is_ignored() {
+        let shown = surface(&["hello"]);
+        let mut ui_state = TerminalUi::new(&shown, false, 0);
+        for factor in [f32::NAN, f32::INFINITY, 0.0, -2.0] {
+            ui_state.zoom(factor, 0.0);
+            assert_eq!(ui_state.font_size(), 8.0, "{factor}");
+        }
     }
 
     #[test]
