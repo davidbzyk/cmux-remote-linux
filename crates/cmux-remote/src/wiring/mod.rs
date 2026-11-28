@@ -5,8 +5,8 @@
 //! Each frame, [`WiredApp`] polls the actions still running, copies the store snapshots into
 //! the shell's view model, draws the shell, then runs the actions the shell queued. Async
 //! actions run on the tokio runtime and report through a `oneshot` that the next frames poll
-//! with `try_recv`. ACTIVE's calls run in order on their own lane (`active`). Settings are
-//! saved by a background writer. A task that panics raises the internal-error banner. See
+//! with `try_recv`. ACTIVE's calls start on the UI thread in the order the view made them,
+//! and each runs on its own task (`active`). Settings are saved by a background writer. A task that panics raises the internal-error banner. See
 //! `docs/specs/0005-wiring.md` and `docs/specs/0006-active-wiring.md`.
 
 mod active;
@@ -28,7 +28,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
-use active::{ActiveJob, ActiveLane, ActivePending, CallResult};
+use active::{ActiveJob, ActivePending, CallResult};
 use faults::{Faults, StartupGate, stopped};
 use writer::{ConfigWriter, SaveReport};
 
@@ -222,7 +222,6 @@ struct Wiring {
     startup: StartupGate,
     pending: Vec<Pending>,
     refreshes: u64,
-    lane: ActiveLane,
     active_pending: Vec<ActivePending>,
     /// The surface store ACTIVE's grid was last copied from. A reconnect or the demo installs
     /// a new one, whose epochs start over.
@@ -249,7 +248,6 @@ impl Wiring {
             notifier.clone(),
         );
         let startup = StartupGate::after(&launch.runtime, controller.bootstrap(), faults.clone());
-        let lane = ActiveLane::start(&launch.runtime, &faults, notifier.clone());
         let writer = ConfigWriter::start(
             &launch.runtime,
             launch.config_path,
@@ -268,7 +266,6 @@ impl Wiring {
             startup,
             pending: Vec::new(),
             refreshes: 0,
-            lane,
             active_pending: Vec::new(),
             synced_surface: None,
         }
@@ -347,43 +344,24 @@ impl Wiring {
         }
         // Swift's code after the `await` reads the stores as they are now.
         self.sync(&mut shell.vm);
-        let vm = &mut shell.vm;
-        let follow_ups = match job {
-            ActiveJob::Subscribe => {
-                vm.active.subscribe_finished();
-                Vec::new()
-            }
-            ActiveJob::Unsubscribe => {
-                vm.active.unsubscribe_finished();
-                Vec::new()
-            }
-            ActiveJob::RefreshSurfaces { workspace_id } => {
-                vm.active.surfaces_refreshed(&vm.workspaces, &workspace_id)
-            }
-            ActiveJob::Input => {
-                vm.active.input_finished(outcome.map(drop));
-                Vec::new()
-            }
-            ActiveJob::Submit { command } => {
-                vm.active
-                    .submit_finished(command.as_str(), outcome.map(drop));
-                Vec::new()
-            }
-            ActiveJob::Create { workspace_id } => vm.active.surface_created(
-                &workspace_id,
-                outcome.and_then(|id| id.ok_or_else(|| stopped(ActiveJob::CREATE))),
-            ),
-            ActiveJob::Close => vm.active.surface_closed(&vm.workspaces, outcome.map(drop)),
-        };
+        let follow_ups = active::deliver(&mut shell.vm, job, outcome);
         self.run(shell, follow_ups);
     }
 
-    /// Queues an ACTIVE call on the lane; its result goes to `job`'s `ActiveState` method.
+    /// Runs the rest of an ACTIVE call on its own task; its result goes to `job`'s
+    /// `ActiveState` method.
     fn active_call<F>(&mut self, shell: &CmuxApp, job: ActiveJob, call: F)
     where
         F: Future<Output = CallResult> + Send + 'static,
     {
-        let pending = self.lane.call(job, shell.active_appearance(), call);
+        let pending = active::spawn(
+            &self.runtime,
+            &self.faults,
+            &self.notifier,
+            job,
+            shell.active_appearance(),
+            call,
+        );
         self.active_pending.push(pending);
     }
 
@@ -588,21 +566,22 @@ impl Wiring {
                     faults.outcome(Kind::Unpair.what(), unpair).await
                 });
             }
-            // ACTIVE: `subscribeAndPinToBottom`'s `await`.
+            // ACTIVE: `subscribeAndPinToBottom`'s `await`. The surface store's calls do their
+            // part before the first `await` here, in the order the view made them.
             UiAction::SubscribeSurface {
                 workspace_id,
                 surface_id,
             } => {
-                let surface = stores.surface;
+                let subscribe = stores.surface.subscribe(&workspace_id, &surface_id);
                 self.active_call(shell, ActiveJob::Subscribe, async move {
-                    surface.subscribe(&workspace_id, &surface_id).await;
+                    subscribe.await;
                     Ok(None)
                 });
             }
             UiAction::UnsubscribeSurface { surface_id } => {
-                let surface = stores.surface;
+                let unsubscribe = stores.surface.unsubscribe(&surface_id);
                 self.active_call(shell, ActiveJob::Unsubscribe, async move {
-                    surface.unsubscribe(&surface_id).await;
+                    unsubscribe.await;
                     Ok(None)
                 });
             }
@@ -621,28 +600,18 @@ impl Wiring {
                 surface_id,
                 text,
             } => {
-                let surface = stores.surface;
-                self.active_call(shell, ActiveJob::Input, async move {
-                    surface
-                        .send_text(&workspace_id, &surface_id, text.as_str())
-                        .await
-                        .map(|()| None)
-                        .map_err(|error| error.to_string())
-                });
+                let send = stores
+                    .surface
+                    .send_text(&workspace_id, &surface_id, text.as_str());
+                self.active_call(shell, ActiveJob::Input, input(send));
             }
             UiAction::SendKey {
                 workspace_id,
                 surface_id,
                 key,
             } => {
-                let surface = stores.surface;
-                self.active_call(shell, ActiveJob::Input, async move {
-                    surface
-                        .send_key(&workspace_id, &surface_id, &key)
-                        .await
-                        .map(|()| None)
-                        .map_err(|error| error.to_string())
-                });
+                let send = stores.surface.send_key(&workspace_id, &surface_id, &key);
+                self.active_call(shell, ActiveJob::Input, input(send));
             }
             // `sendOK`: the text, then Enter, stopping at the first failure.
             UiAction::SendOk {
@@ -650,11 +619,9 @@ impl Wiring {
                 surface_id,
             } => {
                 let surface = stores.surface;
+                let text = surface.send_text(&workspace_id, &surface_id, "OK");
                 self.active_call(shell, ActiveJob::Input, async move {
-                    surface
-                        .send_text(&workspace_id, &surface_id, "OK")
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    text.await.map_err(|error| error.to_string())?;
                     surface
                         .send_key(&workspace_id, &surface_id, &Key::Enter)
                         .await
@@ -667,17 +634,11 @@ impl Wiring {
                 surface_id,
                 command,
             } => {
-                let surface = stores.surface;
-                let job = ActiveJob::Submit {
-                    command: command.clone(),
-                };
-                self.active_call(shell, job, async move {
-                    surface
-                        .submit_command(&workspace_id, &surface_id, command.as_str())
-                        .await
-                        .map(|()| None)
-                        .map_err(|error| error.to_string())
-                });
+                let send =
+                    stores
+                        .surface
+                        .submit_command(&workspace_id, &surface_id, command.as_str());
+                self.active_call(shell, ActiveJob::Submit { command }, input(send));
             }
             UiAction::CreateSurface { workspace_id } => {
                 let workspace = stores.workspace;
@@ -708,9 +669,10 @@ impl Wiring {
             // `.task`'s last call, and the badge. The badge reads the store.
             UiAction::RefreshBattery => {
                 let host_status = stores.host_status;
-                self.lane.push("a battery refresh", async move {
+                let task = self.controller.spawn(async move {
                     host_status.refresh_battery().await;
                 });
+                self.watch("a battery refresh", task);
             }
             // `createSurface`'s `workspaceStore.selectedId = workspace.id`.
             UiAction::SetSelectedWorkspace { workspace_id } => {
@@ -723,6 +685,13 @@ impl Wiring {
     fn save(&self) {
         self.writer.save(&self.config);
     }
+}
+
+/// An input send's result, as ACTIVE takes it.
+async fn input(
+    send: impl Future<Output = Result<(), cmux_client::rpc::RpcCallError>>,
+) -> CallResult {
+    send.await.map(|()| None).map_err(|error| error.to_string())
 }
 
 /// The Settings banner for the settings file: why it could not be loaded at launch, until a

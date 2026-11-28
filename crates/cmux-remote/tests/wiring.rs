@@ -999,6 +999,66 @@ fn a_live_key_sends_a_key_after_focusing_the_surface() {
     );
 }
 
+/// Swift starts each key as its own task, and the main actor sends the requests in order
+/// without waiting for replies: a second key reaches the relay while the first one's reply
+/// is still out, and after it.
+#[test]
+fn a_second_key_reaches_the_relay_while_the_first_waits_for_its_reply() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    wired.tap_id("InputModeToggleButton");
+    let first = wired.relay.hold_next("surface.send_key");
+    wired.harness.key_press(Key::Tab);
+    wired.wait_until("the held key", |_| first.started());
+    wired.harness.key_press(Key::ArrowUp);
+    wired.wait_until("the second key at the relay", |w| {
+        w.relay.params_of("surface.send_key").len() == 2
+    });
+    assert!(!first.finished(), "the first key's reply is still held");
+    let keys: Vec<String> = wired
+        .relay
+        .params_of("surface.send_key")
+        .iter()
+        .map(|params| params["key"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(keys, ["tab", "up"]);
+    first.release();
+    wired.wait_until("both keys to report", |w| {
+        first.finished() && w.app().pending_actions() == 0
+    });
+    // The first key answered last and did not time out waiting for its turn.
+    assert_eq!(wired.status(), "Sent tab");
+}
+
+/// Swift's subscribe switches the store before its first `await`, so the old surface's rows
+/// never show under the new chip, even while another call is out.
+#[test]
+fn a_chip_switch_never_paints_the_old_rows_under_the_new_chip() {
+    let mut wired = Wired::start(configured_relay());
+    wired.open_agent_lab();
+    let battery = wired.relay.hold("host.battery");
+    wired.tap_id("HostBatteryBadge");
+    wired.wait_until("the held battery refresh", |_| battery.started());
+    let subscribe = wired.relay.hold_next("surface.subscribe");
+    wired.harness.get_by_label("codex").click();
+    wired.harness.run_steps(2);
+    let surface = &wired.active().surface;
+    assert_eq!(
+        wired.active().view.active_surface_id.as_deref(),
+        Some("SF-DEMO-1B")
+    );
+    assert_eq!(surface.subscribed.as_deref(), Some("SF-DEMO-1B"));
+    assert!(
+        surface.grid.raw_rows().iter().all(String::is_empty),
+        "the terminal is blank until codex's screen arrives"
+    );
+    subscribe.release();
+    battery.release();
+    wired.wait_until("codex on screen", |w| {
+        w.shows("SF-DEMO-1B") && battery.finished() && w.app().pending_actions() == 0
+    });
+}
+
 #[test]
 fn the_status_line_goes_sending_then_sent_then_failed() {
     let mut wired = Wired::start(configured_relay());

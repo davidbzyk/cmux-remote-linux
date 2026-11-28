@@ -1,21 +1,21 @@
 //! ACTIVE's store calls: what `WorkspaceView.swift` awaits on the surface, workspace and host
 //! status stores, and where each result goes back in. See `docs/specs/0006-active-wiring.md`.
 //!
-//! The calls run one at a time, in the order the view queued them, on one lane. Swift's
-//! main-actor tasks send their requests in the order they start; tokio tasks start in any
-//! order, and a key must reach the relay before the next key, an unsubscribe before the next
-//! subscribe. Each call runs on its own task, so a panic raises the internal-error banner and
-//! the lane goes on with the next call.
+//! Swift runs each call as its own main-actor task: the part before its first `await` runs in
+//! the order the view made the calls, and the replies are awaited side by side. The surface
+//! store's calls do that part when the wiring makes them, on the UI thread, and return the
+//! rest as a future. Each future runs on its own task here, so no call waits for another's
+//! reply, and a panic raises the internal-error banner and ends that call alone.
 
 use std::future::Future;
 
-use cmux_client::{BoxFuture, ChangeNotifier};
+use cmux_client::ChangeNotifier;
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{mpsc, oneshot};
 
 use super::faults::{Faults, stopped};
-use crate::view_model::TypedText;
+use crate::view_model::{TypedText, UiAction, ViewModel};
 
 /// What an ACTIVE call returns: the new surface's id for a create, nothing for the others.
 pub(super) type CallResult = Result<Option<String>, String>;
@@ -77,64 +77,151 @@ impl ActivePending {
     }
 }
 
-/// A queued call and what it is, for the banner.
-struct LaneCall {
-    what: &'static str,
-    call: BoxFuture<'static, ()>,
-}
-
-/// Runs ACTIVE's calls one at a time, in the order they were queued.
-pub(super) struct ActiveLane {
-    calls: mpsc::UnboundedSender<LaneCall>,
-    notifier: ChangeNotifier,
-}
-
-impl ActiveLane {
-    /// Starts the lane's worker on `runtime`. A panic in the worker itself is reported too.
-    pub(super) fn start(runtime: &Handle, faults: &Faults, notifier: ChangeNotifier) -> Self {
-        let (calls, mut queue) = mpsc::unbounded_channel::<LaneCall>();
-        let worker = runtime.spawn({
-            let runtime = runtime.clone();
-            let faults = faults.clone();
-            async move {
-                while let Some(LaneCall { what, call }) = queue.recv().await {
-                    faults.watch(what, runtime.spawn(call)).await;
-                }
-            }
-        });
-        let faults = faults.clone();
-        drop(runtime.spawn(async move {
-            faults.watch("the ACTIVE call lane", worker).await;
-        }));
-        Self { calls, notifier }
+/// Runs an ACTIVE call on its own task. The result arrives through the returned pending,
+/// and the UI repaints when it does.
+pub(super) fn spawn<F>(
+    runtime: &Handle,
+    faults: &Faults,
+    notifier: &ChangeNotifier,
+    job: ActiveJob,
+    appearance: u64,
+    call: F,
+) -> ActivePending
+where
+    F: Future<Output = CallResult> + Send + 'static,
+{
+    let (sender, result) = oneshot::channel();
+    let task = runtime.spawn(call);
+    let faults = faults.clone();
+    let notifier = notifier.clone();
+    let what = job.what();
+    drop(runtime.spawn(async move {
+        // A call that panicked, or was cancelled at shutdown, drops the sender, and its
+        // pending reads the banner's message.
+        if let Some(outcome) = faults.watch(what, task).await {
+            let _ = sender.send(outcome);
+        }
+        notifier.notify();
+    }));
+    ActivePending {
+        job,
+        appearance,
+        result,
     }
+}
 
-    /// Queues `call` for `job`. The result arrives through the returned pending, and the UI
-    /// repaints when it does.
-    pub(super) fn call<F>(&self, job: ActiveJob, appearance: u64, call: F) -> ActivePending
-    where
-        F: Future<Output = CallResult> + Send + 'static,
-    {
-        let (sender, result) = oneshot::channel();
-        let notifier = self.notifier.clone();
-        self.push(job.what(), async move {
-            let _ = sender.send(call.await);
-            notifier.notify();
-        });
-        ActivePending {
-            job,
-            appearance,
-            result,
+/// Hands an ACTIVE call's result to its `ActiveState` method, and returns the calls the view
+/// makes next. `vm` holds the stores as they are now, as Swift's code after the `await`
+/// reads them.
+pub(super) fn deliver(vm: &mut ViewModel, job: ActiveJob, outcome: CallResult) -> Vec<UiAction> {
+    match job {
+        ActiveJob::Subscribe => {
+            // Linux: the store shows a refusal itself; a subscribe that panicked shows the
+            // banner's message where the surface errors go.
+            if let Err(error) = outcome {
+                vm.active.view.surface_action_error = Some(error);
+            }
+            vm.active.subscribe_finished();
+            Vec::new()
+        }
+        ActiveJob::Unsubscribe => {
+            vm.active.unsubscribe_finished();
+            Vec::new()
+        }
+        ActiveJob::RefreshSurfaces { workspace_id } => {
+            vm.active.surfaces_refreshed(&vm.workspaces, &workspace_id)
+        }
+        ActiveJob::Input => {
+            vm.active.input_finished(outcome.map(drop));
+            Vec::new()
+        }
+        ActiveJob::Submit { command } => {
+            vm.active
+                .submit_finished(command.as_str(), outcome.map(drop));
+            Vec::new()
+        }
+        ActiveJob::Create { workspace_id } => vm.active.surface_created(
+            &workspace_id,
+            outcome.and_then(|id| id.ok_or_else(|| stopped(ActiveJob::CREATE))),
+        ),
+        ActiveJob::Close => vm.active.surface_closed(&vm.workspaces, outcome.map(drop)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::wiring::test_runtime;
+
+    /// Polls `pending` until its result arrives, failing after ten seconds.
+    fn result_of(pending: &mut ActivePending) -> CallResult {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(result) = pending.take() {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for a call");
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
-    /// Queues `call`, which reports through its store alone.
-    pub(super) fn push(&self, what: &'static str, call: impl Future<Output = ()> + Send + 'static) {
-        // The worker only stops with the runtime. A call queued after that is dropped, and
-        // its result reads as an internal error.
-        let _ = self.calls.send(LaneCall {
-            what,
-            call: Box::pin(call),
+    /// Each call runs alone: one whose reply is out holds up no other, and one that panics
+    /// reports the banner's words and stops no other.
+    #[test]
+    fn a_call_neither_waits_for_nor_stops_the_others() {
+        let runtime = test_runtime();
+        let handle = runtime.handle().clone();
+        let faults = Faults::new(ChangeNotifier::none());
+        let notifier = ChangeNotifier::none();
+        let (release, released) = oneshot::channel::<()>();
+        let mut held = spawn(
+            &handle,
+            &faults,
+            &notifier,
+            ActiveJob::Input,
+            1,
+            async move {
+                let _ = released.await;
+                Ok(None)
+            },
+        );
+        let mut panics = spawn(&handle, &faults, &notifier, ActiveJob::Close, 1, async {
+            panic!("secret row text")
         });
+        let mut quick = spawn(
+            &handle,
+            &faults,
+            &notifier,
+            ActiveJob::Subscribe,
+            1,
+            async { Ok(None) },
+        );
+
+        assert_eq!(result_of(&mut quick), Ok(None));
+        let message = "internal error: a surface close stopped unexpectedly. Restart cmux-remote.";
+        assert_eq!(result_of(&mut panics), Err(message.to_owned()));
+        assert_eq!(faults.banner().as_deref(), Some(message));
+        assert_eq!(held.take(), None, "the held call is still out");
+        release.send(()).unwrap();
+        assert_eq!(result_of(&mut held), Ok(None));
+    }
+
+    /// The store shows a refused subscribe itself; one that panicked has only its result, so
+    /// it is shown where the surface errors go, and the terminal still pins to the bottom.
+    #[test]
+    fn a_subscribe_that_panicked_shows_its_error_on_active() {
+        let mut vm = ViewModel::default();
+        let scroll = vm.active.view.scroll_to_bottom_request;
+        let message = stopped("a surface subscribe");
+        let follow_ups = deliver(&mut vm, ActiveJob::Subscribe, Err(message.clone()));
+        assert!(follow_ups.is_empty());
+        assert_eq!(vm.active.view.surface_action_error, Some(message));
+        assert_ne!(vm.active.view.scroll_to_bottom_request, scroll);
+
+        let mut vm = ViewModel::default();
+        deliver(&mut vm, ActiveJob::Subscribe, Ok(None));
+        assert_eq!(vm.active.view.surface_action_error, None);
     }
 }

@@ -44,12 +44,25 @@
     checksum resync and the resync after a frame the store cannot apply all come from the
     store. The app crate's `SurfaceState`, `TerminalInputStatus`, `HostBatteryState`, the
     status texts and the `read_text` parsing are deleted.
-  - The ACTIVE calls run one at a time, in the order the view queued them, on one lane: a
-    worker task that awaits each call before starting the next. Swift's main-actor tasks
-    reach the relay in order; tokio tasks do not, and an unsubscribe must land before the
-    next subscribe, a key before the next key. Each call runs on its own task, watched with
-    `Faults::watch`, so a panic raises the internal-error banner and the lane goes on; the
-    worker is watched too. A call that ends without a result reports `internal error`.
+  - The ACTIVE calls follow Swift's concurrency. In Swift each call is its own main-actor
+    task: the part before its first `await` runs in the order the view made the calls, and
+    the replies are awaited side by side. The surface store's `subscribe`, `unsubscribe`,
+    `send_text`, `send_key` and `submit_command` do that part when the wiring calls them, on
+    the UI thread: `subscribe` switches the selection and blanks the old rows
+    (`SurfaceStore.swift:30-33`), a send says Sending, and each starts its first request.
+    They return the rest as a future, which runs on its own task, watched with
+    `Faults::watch`. No call waits for another's reply.
+  - Requests reach the relay in the order they were started: `RpcClient::start` (new, with
+    tests) queues a request when the call is made, and the queue is written in order.
+    Racing subscribes are settled by the store, where the newest selection wins. The workspace
+    store's calls and the battery refresh run on their own tasks too.
+  - Linux fix: a send's input requests (`surface.send_text`, `surface.send_key`) start only
+    after the previous send's last one has. In Swift a text typed after a key can reach the
+    relay while the key waits for its focus reply, and land first.
+  - A call that panics raises the internal-error banner and ends that call alone. Its
+    result is the banner's message ("internal error: <what> stopped unexpectedly. Restart
+    cmux-remote."); a subscribe that panicked shows it where the surface errors go. A send
+    that stops before it ends leaves the status line on a failure, not Sending….
   - Results come back through `oneshot`s polled each frame, into the finish seams above.
     Before a result is handled the stores are copied again, so the seams see the store as
     Swift's code after the `await` does. A result is dropped when ACTIVE has appeared again
@@ -60,12 +73,12 @@
     (clear the surface error, set the active ids, subscribe and pin to the bottom), in
     `onPick`'s order. The `selectedId` change that follows keeps the picked surface (the
     Swift bug fix from 0004).
-  - `--demo` runs ACTIVE on cmux-client's `DemoRpcDispatch` through the same lane: the
+  - `--demo` runs ACTIVE on cmux-client's `DemoRpcDispatch` through the same wiring: the
     screen arrives through the subscribe hook, sends succeed with the store's `Sent …`
     line, and nothing echoes into the grid.
-- **Changed on purpose** (each in `docs/porting-map.md`): the one ACTIVE lane serializes
-  calls that Swift lets overlap after they reach the relay in order; the grid is a parsed
-  copy of the store's raw rows, kept current with row diffs. Swift bug fixed: a create or
+- **Changed on purpose** (each in `docs/porting-map.md`): input requests keep the order
+  they were typed in, across sends; the grid is a parsed copy of the store's raw rows, kept
+  current with row diffs. Swift bug fixed: a create or
   close that returns after ACTIVE appeared again no longer subscribes the store, which left
   the terminal showing one surface under another's chip.
 - **Tests**: wired tests on `cmux_client::testing::FakeRelay`, which gains `push` (with a
@@ -73,7 +86,9 @@
   with the demo screen:
   - opening ACTIVE subscribes and the `screen.full` push paints the rows;
   - a CMD submit records `surface.send_text` then `surface.send_key`;
-  - a LIVE key records `surface.send_key`;
+  - a LIVE key records `surface.focus` then `surface.send_key`;
+  - a second key reaches the relay, after the first, while the first one's reply is held;
+  - a chip switch blanks the old rows at once, while another call is out;
   - a `read_text` that returns after a surface switch does not paint;
   - closing the active surface falls back to the next one through the store;
   - the battery badge shows the store's battery;
