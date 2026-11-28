@@ -95,7 +95,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, cutout: 
         Icon::TerminalFill => {
             let body = Rect::from_min_max(at(0.04, 0.14), at(0.96, 0.86));
             painter.rect_filled(body, side * 0.14, color);
-            let detail = Stroke::new((side * 0.09).max(1.2), cutout);
+            let detail = Stroke::new(thin.width, cutout);
             painter.add(Shape::line(
                 vec![at(0.22, 0.34), at(0.36, 0.46), at(0.22, 0.58)],
                 detail,

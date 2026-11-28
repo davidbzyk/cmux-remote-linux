@@ -55,7 +55,7 @@ pub fn live_press(key: egui::Key, modifiers: egui::Modifiers) -> LivePress {
 }
 
 /// Whether a press leaves the LIVE field: Shift+Escape.
-pub fn leaves_live_field(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+fn leaves_live_field(key: egui::Key, modifiers: egui::Modifiers) -> bool {
     key == egui::Key::Escape && modifiers.shift && !modifiers.ctrl && !modifiers.alt
 }
 

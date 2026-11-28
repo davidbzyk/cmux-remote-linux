@@ -16,10 +16,10 @@ use crate::composer::{self, CommandComposer, LiveInputAction, TerminalInputMode}
 use crate::view_model::{SurfaceRow, TypedText, UiAction, WorkspacesState};
 
 /// The error a send gets with no surface on screen (`TerminalInputError.noActiveSurface`).
-pub const NO_ACTIVE_SURFACE: &str = "Select a workspace surface before sending input.";
+const NO_ACTIVE_SURFACE: &str = "Select a workspace surface before sending input.";
 
 /// The error a close of the only surface gets.
-pub const LAST_SURFACE: &str = "Cannot close the last surface.";
+const LAST_SURFACE: &str = "Cannot close the last surface.";
 
 /// How the command deck is laid out (`WorkspaceAccessoryLayout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,10 +360,7 @@ impl SurfaceState {
 
 /// `fallbackSurface(afterClosing:in:)`: the surface to show after closing `surface_id`, the
 /// next one, or the previous one when it was last.
-pub fn fallback_surface<'a>(
-    surface_id: &str,
-    surfaces: &'a [SurfaceRow],
-) -> Option<&'a SurfaceRow> {
+fn fallback_surface<'a>(surface_id: &str, surfaces: &'a [SurfaceRow]) -> Option<&'a SurfaceRow> {
     let first_other = || surfaces.iter().find(|s| s.id != surface_id);
     let Some(index) = surfaces.iter().position(|s| s.id == surface_id) else {
         return first_other();
@@ -900,15 +897,20 @@ impl ActiveState {
         {
             return true;
         }
+        self.unsubscribe_active_surface(actions);
+        self.view
+            .active_workspace_id
+            .clone_from(&workspaces.selected_id);
+        self.subscribe_first_surface_if_needed(workspaces, AfterRefresh::Switch, actions)
+    }
+
+    /// Unsubscribes the shown surface, if one is shown, and clears the active surface id.
+    fn unsubscribe_active_surface(&mut self, actions: &mut Vec<UiAction>) {
         if let Some(current) = self.view.active_surface_id.take() {
             actions.push(UiAction::UnsubscribeSurface {
                 surface_id: current,
             });
         }
-        self.view
-            .active_workspace_id
-            .clone_from(&workspaces.selected_id);
-        self.subscribe_first_surface_if_needed(workspaces, AfterRefresh::Switch, actions)
     }
 
     /// `consumePreferredSurfaceIfNeeded`.
@@ -937,32 +939,21 @@ impl ActiveState {
             self.preferred_surface_id = None;
             return;
         }
-        if let Some(current) = self.view.active_surface_id.take() {
-            actions.push(UiAction::UnsubscribeSurface {
-                surface_id: current,
-            });
-        }
+        self.unsubscribe_active_surface(actions);
         self.preferred_surface_id = None;
         self.show(workspace_id, &surface_id, actions);
     }
 }
 
-/// `currentWorkspace`: the selected workspace, if it is in the list.
+/// The id of [`WorkspacesState::current_workspace`].
 fn current_workspace(workspaces: &WorkspacesState) -> Option<&str> {
-    let id = workspaces.selected_id.as_deref()?;
-    workspaces
-        .workspaces
-        .iter()
-        .find(|w| w.id == id)
-        .map(|w| w.id.as_str())
+    workspaces.current_workspace().map(|w| w.id.as_str())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::composer::TerminalInputMode;
-    use crate::view_model::{SurfaceRow, TypedText, UiAction, WorkspacesState};
-    use cmux_proto::{CursorPos, DiffOp, Key, KeyModifier};
+    use cmux_proto::KeyModifier;
 
     fn row(id: &str, index: i64) -> SurfaceRow {
         SurfaceRow {

@@ -67,6 +67,12 @@ pub struct WorkspacesState {
 }
 
 impl WorkspacesState {
+    /// `currentWorkspace`: the selected workspace, if it is in the list.
+    pub fn current_workspace(&self) -> Option<&WorkspaceRow> {
+        let id = self.selected_id.as_deref()?;
+        self.workspaces.iter().find(|w| w.id == id)
+    }
+
     /// `surfaces(for:)`: the surfaces of one workspace, empty when unknown.
     pub fn surfaces(&self, workspace_id: &str) -> &[SurfaceRow] {
         self.surfaces_by_workspace_id

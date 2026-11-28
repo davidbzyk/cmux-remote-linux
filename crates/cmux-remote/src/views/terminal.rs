@@ -27,10 +27,10 @@ use crate::theme::{self, Weight};
 use crate::widgets;
 
 /// `TerminalSelectionActionControls.controlSize`.
-pub const SELECTION_CONTROL_SIZE: f32 = 44.0;
+const SELECTION_CONTROL_SIZE: f32 = 44.0;
 
 /// `TerminalSelectionActionControls.symbolSizeRange`.
-pub const SELECTION_SYMBOL_RANGE: (f32, f32) = (15.0, 22.0);
+const SELECTION_SYMBOL_RANGE: (f32, f32) = (15.0, 22.0);
 
 /// The CRT scanline cycle: the shader darkens the first half of every 5 pt (`lineHeight`
 /// 2.5, a sine band over `y * pi / 2.5`).
@@ -42,7 +42,7 @@ const SCANLINE_CYCLE: f32 = 5.0;
 pub const ZOOM_QUIET_SECS: f64 = 0.3;
 
 /// `TerminalSelectionActionControls.boundedSymbolSize`.
-pub fn bounded_symbol_size(proposed: f32) -> f32 {
+fn bounded_symbol_size(proposed: f32) -> f32 {
     proposed.clamp(SELECTION_SYMBOL_RANGE.0, SELECTION_SYMBOL_RANGE.1)
 }
 
@@ -120,14 +120,9 @@ impl TerminalUi {
         &self.controller
     }
 
-    /// The selection controller, for tests and accessibility actions.
-    pub fn controller_mut(&mut self) -> &mut SelectionController {
-        &mut self.controller
-    }
-
     /// The `onChange` handlers of `TerminalView.swift:174-183`, in their order: a new grid
     /// epoch, a new subscribed surface, and a new revision.
-    pub fn bridge_epochs(&mut self, surface: &SurfaceState) {
+    fn bridge_epochs(&mut self, surface: &SurfaceState) {
         let epoch = surface.grid.selection_epoch_id();
         if epoch != self.observed_epoch {
             self.observed_epoch = epoch;
@@ -202,7 +197,7 @@ pub struct Insets {
 
 /// Cell metrics for `font_size`, measured from the bundled Geist Mono faces like
 /// `TerminalFontMetrics`.
-pub fn measure(ui: &Ui, font_size: f64) -> FontMetrics {
+fn measure(ui: &Ui, font_size: f64) -> FontMetrics {
     // Font sizes are 8 to 32 pt, so narrowing is exact enough for drawing.
     #[allow(clippy::cast_possible_truncation)]
     let size = font_size as f32;
@@ -400,7 +395,7 @@ fn canvas_point(canvas: Rect, pos: Pos2) -> Point {
 /// Paints the grid, the selection, the cursor, and the handles. Rows outside `clip` are
 /// skipped; what is drawn matches drawing every row.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_canvas(
+fn paint_canvas(
     painter: &Painter,
     canvas: Rect,
     clip: Rect,
@@ -470,11 +465,7 @@ pub fn paint_canvas(
         for run in row.runs.iter().filter(|r| r.start_column < visible_columns) {
             let rect = run_rect(run, y);
             let color = theme::terminal_color(run.attr.fg.resolve());
-            let font = if run.attr.bold {
-                bold.clone()
-            } else {
-                regular.clone()
-            };
+            let font = if run.attr.bold { &bold } else { &regular };
             // egui draws a variation selector as a missing glyph; the text presentation it
             // asks for is what egui draws anyway.
             let text: Cow<'_, str> = if run.text.contains(TEXT_PRESENTATION_SELECTOR) {
@@ -483,7 +474,7 @@ pub fn paint_canvas(
                 Cow::Borrowed(run.text.as_str())
             };
             let run_painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-            let galley = run_painter.layout_no_wrap(text.clone().into_owned(), font.clone(), color);
+            let galley = run_painter.layout_no_wrap(text.to_string(), font.clone(), color);
             // Run widths are small column counts; the product is exact enough for drawing.
             #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
             let expected = (run.columns as f64 * metrics.cell_width) as f32;
@@ -562,7 +553,7 @@ pub fn paint_canvas(
 
 /// How long the scroll to the bottom takes. Swift springs there with a 0.25 s response and
 /// 0.9 damping (`TerminalView.swift:145-147`); egui eases in and out over a fixed time.
-pub const SCROLL_TO_BOTTOM_SECS: f32 = 0.25;
+const SCROLL_TO_BOTTOM_SECS: f32 = 0.25;
 
 /// How far a run's laid-out width may differ from its columns before each grapheme is placed
 /// at its own column. Text the bundled fonts hold lays out within 0.02 pt of its columns at
@@ -806,13 +797,7 @@ fn selection_controls(ui: &mut Ui, area: Rect, bottom_inset: f32, state: &mut Te
         }
         .as_shape(rect, corner),
     );
-    painter.rect_filled(rect, corner, theme::SURFACE);
-    painter.rect_stroke(
-        rect,
-        corner,
-        theme::hairline(theme::DIVIDER),
-        StrokeKind::Inside,
-    );
+    widgets::paint_bordered(painter, rect, corner, theme::SURFACE, theme::DIVIDER);
     let container = ui.interact(
         rect,
         ui.scope_id().with("selection-controls"),

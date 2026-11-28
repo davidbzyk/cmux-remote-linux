@@ -10,8 +10,8 @@ use std::sync::Arc;
 use cmux_proto::{Key, KeyModifier};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Event, EventFilter, Frame, Galley, Id, Margin,
-    Pos2, Rect, Response, Role, Sense, Shadow, Spinner, StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
-    pos2, text::LayoutJob, vec2,
+    Pos2, Rect, Response, Role, Sense, Shadow, Spinner, TextEdit, Ui, UiBuilder, Vec2, pos2,
+    text::LayoutJob, vec2,
 };
 
 use crate::active_state::{ActiveState, WorkspaceAccessoryLayout};
@@ -23,11 +23,11 @@ use crate::views::passthrough::{self, LivePress};
 use crate::widgets;
 
 /// The side of an `IconKey`, the submit button, and an attachment slot.
-pub const CONTROL: f32 = 44.0;
+const CONTROL: f32 = 44.0;
 
 /// Width of the stacked deck's control row (`HStack(spacing: 4)`): three utility keys
 /// 4 pt apart, two attachment slots 8 pt apart, scroll, and submit.
-pub const STACKED_CONTROL_ROW_WIDTH: f32 = 7.0 * CONTROL + 3.0 * 4.0 + 2.0 * 4.0 + 8.0;
+const STACKED_CONTROL_ROW_WIDTH: f32 = 7.0 * CONTROL + 3.0 * 4.0 + 2.0 * 4.0 + 8.0;
 
 /// `KeyButton`'s minimum height in the stacked rows, and in the landscape row.
 const KEY_HEIGHT: f32 = 34.0;
@@ -42,10 +42,10 @@ const PAD_FEEDBACK_MAX_WIDTH: f32 = 180.0;
 const PASTE_WAIT_SECS: f64 = 1.0;
 
 /// The status line when the clipboard sent nothing within [`PASTE_WAIT_SECS`].
-pub const CLIPBOARD_SENT_NOTHING: &str = "Clipboard did not return text";
+const CLIPBOARD_SENT_NOTHING: &str = "Clipboard did not return text";
 
 /// The status line before a LIVE key the relay has no name for, such as `f5`.
-pub const KEY_NOT_SENT: &str = "Not sent: ";
+const KEY_NOT_SENT: &str = "Not sent: ";
 
 /// The two text fields of the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,7 +357,7 @@ pub fn panel_height(
 
 /// How much the stacked control row shrinks to fit `inner` points. A safety guard: a window
 /// narrower than an iPhone would otherwise push the submit button out of the panel.
-pub fn control_scale(inner: f32) -> f32 {
+fn control_scale(inner: f32) -> f32 {
     (inner / STACKED_CONTROL_ROW_WIDTH).clamp(0.0, 1.0)
 }
 
@@ -386,13 +386,7 @@ pub fn show(
         }
         .as_shape(panel, corner),
     );
-    painter.rect_filled(panel, corner, theme::SURFACE);
-    painter.rect_stroke(
-        panel,
-        corner,
-        theme::hairline(theme::DIVIDER),
-        StrokeKind::Inside,
-    );
+    widgets::paint_bordered(painter, panel, corner, theme::SURFACE, theme::DIVIDER);
     // The panel takes the clicks and the wheel that would otherwise reach the terminal
     // under it.
     let container = ui.interact(panel, Id::unique("TerminalAccessoryPanel"), Sense::click());
@@ -689,18 +683,12 @@ impl Deck<'_> {
     fn composer(&mut self, ui: &mut Ui, rect: Rect) {
         let command_focused = ui.memory(|m| m.has_focus(field_id(Field::Command)));
         let corner = theme::radius(theme::KEYCAP_RADIUS);
-        let painter = ui.painter();
-        painter.rect_filled(rect, corner, theme::SURFACE_SUNKEN);
-        painter.rect_stroke(
-            rect,
-            corner,
-            theme::hairline(if command_focused {
-                theme::ACCENT_GREEN
-            } else {
-                theme::DIVIDER
-            }),
-            StrokeKind::Inside,
-        );
+        let border = if command_focused {
+            theme::ACCENT_GREEN
+        } else {
+            theme::DIVIDER
+        };
+        widgets::paint_bordered(ui.painter(), rect, corner, theme::SURFACE_SUNKEN, border);
 
         let mode = self.active.view.input_mode;
         let toggle_rect = Rect::from_min_size(
@@ -771,39 +759,34 @@ impl Deck<'_> {
                 field.width(),
                 1,
             );
-            let pos = pos2(
-                field.left(),
-                field.top() + (row.min(field.height()) - hint.size().y) / 2.0,
-            );
             let pos = match self.layout {
                 WorkspaceAccessoryLayout::PadLandscape => {
                     pos2(field.left(), field.center().y - hint.size().y / 2.0)
                 }
-                WorkspaceAccessoryLayout::Stacked => pos,
+                WorkspaceAccessoryLayout::Stacked => pos2(
+                    field.left(),
+                    field.top() + (row.min(field.height()) - hint.size().y) / 2.0,
+                ),
             };
             ui.painter().galley(pos, hint, theme::INK_PLACEHOLDER);
         }
 
         // The one-line iPad field centers its text in the whole 44 pt row, which stays the
         // click target.
-        let (edit_rect, align) = match self.layout {
-            WorkspaceAccessoryLayout::PadLandscape => (field, Align2::LEFT_CENTER),
-            WorkspaceAccessoryLayout::Stacked => (field, Align2::LEFT_TOP),
+        let align = match self.layout {
+            WorkspaceAccessoryLayout::PadLandscape => Align2::LEFT_CENTER,
+            WorkspaceAccessoryLayout::Stacked => Align2::LEFT_TOP,
         };
         let min_height = match self.layout {
             WorkspaceAccessoryLayout::PadLandscape => field.height(),
             WorkspaceAccessoryLayout::Stacked => row,
         };
-        let mut child = ui.new_child(
-            UiBuilder::new()
-                .max_rect(edit_rect)
-                .id_salt("command-field"),
-        );
-        child.set_clip_rect(edit_rect.intersect(ui.clip_rect()));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(field).id_salt("command-field"));
+        child.set_clip_rect(field.intersect(ui.clip_rect()));
         let draft = &mut self.active.view.composer.draft;
         let response = egui::ScrollArea::vertical()
             .id_salt("command-scroll")
-            .max_height(edit_rect.height())
+            .max_height(field.height())
             .auto_shrink([false, true])
             .stick_to_bottom(true)
             .show(&mut child, |ui| {
@@ -813,7 +796,7 @@ impl Deck<'_> {
                     .text_color(theme::INK)
                     .frame(Frame::NONE)
                     .margin(Margin::ZERO)
-                    .desired_width(edit_rect.width())
+                    .desired_width(field.width())
                     .desired_rows(1)
                     .min_size(vec2(0.0, min_height))
                     .align(align)
@@ -837,7 +820,7 @@ impl Deck<'_> {
     /// Escape included; Shift+Escape leaves it.
     fn live_field(&mut self, ui: &mut Ui, field: Rect) {
         let id = field_id(Field::Live);
-        let echo = self.active.view.live_input_echo.clone();
+        let echo = self.active.view.live_input_echo.as_str();
         if echo.is_empty() {
             let placeholder = limited(
                 ui,
@@ -862,13 +845,13 @@ impl Deck<'_> {
             .on_hover_cursor(CursorIcon::Text);
         widgets::accessibility_identifier(&response, "LiveInputField");
         widgets::describe(&response, Role::TextInput, "Live terminal input", true);
-        widgets::accessibility_value(&response, || echo.clone());
+        widgets::accessibility_value(&response, || echo.to_owned());
         if response.clicked() || self.state.focus == Some(Field::Live) {
             response.request_focus();
             self.state.focus = None;
         }
 
-        let galley = wrapped(ui, &echo, mono14(), theme::INK, field.width());
+        let galley = wrapped(ui, echo, mono14(), theme::INK, field.width());
         let text_pos = pos2(field.left(), field.top() + 4.0);
         let caret = caret_rect(&galley, text_pos);
         ui.painter()
@@ -1022,13 +1005,7 @@ fn icon_key(ui: &Ui, rect: Rect, icon: Icon, label: &str, identifier: &'static s
     let response = clickable(ui, rect, identifier, true);
     let corner = CornerRadius::same(theme::KEYCAP_RADIUS);
     let painter = ui.painter();
-    painter.rect_filled(rect, corner, theme::SURFACE_RAISED);
-    painter.rect_stroke(
-        rect,
-        corner,
-        theme::hairline(theme::DIVIDER),
-        StrokeKind::Inside,
-    );
+    widgets::paint_bordered(painter, rect, corner, theme::SURFACE_RAISED, theme::DIVIDER);
     icons::paint(
         painter,
         Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
@@ -1048,12 +1025,12 @@ fn attachment_placeholder(ui: &Ui, rect: Rect, icon: Icon, identifier: &'static 
     let dim = |color: Color32| color.gamma_multiply(theme::ATTACHMENT_DISABLED_OPACITY);
     let corner = CornerRadius::same(theme::KEYCAP_RADIUS);
     let painter = ui.painter();
-    painter.rect_filled(rect, corner, dim(theme::SURFACE_RAISED));
-    painter.rect_stroke(
+    widgets::paint_bordered(
+        painter,
         rect,
         corner,
-        theme::hairline(dim(theme::DIVIDER)),
-        StrokeKind::Inside,
+        dim(theme::SURFACE_RAISED),
+        dim(theme::DIVIDER),
     );
     icons::paint(
         painter,
@@ -1105,21 +1082,12 @@ fn mode_toggle(ui: &Ui, rect: Rect, mode: TerminalInputMode) -> Response {
     let live = mode == TerminalInputMode::Live;
     let corner = CornerRadius::same(theme::TOGGLE_RADIUS);
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        corner,
-        if live {
-            theme::ACCENT_GREEN
-        } else {
-            theme::SURFACE
-        },
-    );
-    painter.rect_stroke(
-        rect,
-        corner,
-        theme::hairline(theme::DIVIDER),
-        StrokeKind::Inside,
-    );
+    let fill = if live {
+        theme::ACCENT_GREEN
+    } else {
+        theme::SURFACE
+    };
+    widgets::paint_bordered(painter, rect, corner, fill, theme::DIVIDER);
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1150,13 +1118,7 @@ fn key_button(ui: &Ui, rect: Rect, spec: &KeySpec) -> Response {
     let response = clickable(ui, rect, spec.identifier, true);
     let corner = CornerRadius::same(theme::STEP_RADIUS);
     let painter = ui.painter();
-    painter.rect_filled(rect, corner, theme::SURFACE_SUNKEN);
-    painter.rect_stroke(
-        rect,
-        corner,
-        theme::hairline(theme::DIVIDER),
-        StrokeKind::Inside,
-    );
+    widgets::paint_bordered(painter, rect, corner, theme::SURFACE_SUNKEN, theme::DIVIDER);
     painter.with_clip_rect(rect.intersect(ui.clip_rect())).text(
         rect.center(),
         Align2::CENTER_CENTER,

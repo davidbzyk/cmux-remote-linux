@@ -162,6 +162,19 @@ pub fn panel_frame(corner: u8) -> Frame {
     bordered_frame(theme::SURFACE, theme::DIVIDER, corner, Margin::same(14))
 }
 
+/// Paints a filled box with its hairline border drawn inside the rectangle, as the keycaps,
+/// chips, and panels of the ACTIVE view are drawn.
+pub fn paint_bordered(
+    painter: &egui::Painter,
+    rect: Rect,
+    corner: egui::CornerRadius,
+    fill: Color32,
+    border: Color32,
+) {
+    painter.rect_filled(rect, corner, fill);
+    painter.rect_stroke(rect, corner, theme::hairline(border), StrokeKind::Inside);
+}
+
 /// Colors of a full-width bracketed action button.
 #[derive(Debug, Clone, Copy)]
 pub struct ButtonColors {

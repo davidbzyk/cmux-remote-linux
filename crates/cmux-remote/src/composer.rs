@@ -14,7 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const MAX_HISTORY_COUNT: usize = 80;
 
 /// How many characters the live echo keeps (`suffix(48)`).
-pub const LIVE_ECHO_LIMIT: usize = 48;
+const LIVE_ECHO_LIMIT: usize = 48;
 
 /// The command field's state (`CommandComposer`).
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -312,7 +312,6 @@ pub fn remember_live_key(echo: &mut String, key: &Key) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cmux_proto::{Key, KeyModifier};
 
     /// `submit(send:)` with a send that succeeds, recording what was sent.
     fn submit_ok(composer: &mut CommandComposer, sent: &mut Vec<String>) {

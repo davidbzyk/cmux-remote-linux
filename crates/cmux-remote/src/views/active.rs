@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Galley, Id, Rect, Role, Sense, Spinner,
-    StrokeKind, Ui, UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Galley, Id, Rect, Role, Sense, Spinner, Ui,
+    UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
 };
 
 use crate::active_state::{BatteryIcon, HostBatteryState, WorkspaceAccessoryLayout};
@@ -72,26 +72,18 @@ impl ActiveUi {
     pub fn terminal(&self) -> Option<&TerminalUi> {
         self.terminal.as_ref()
     }
-
-    /// The terminal's state, for tests.
-    pub fn terminal_mut(&mut self) -> Option<&mut TerminalUi> {
-        self.terminal.as_mut()
-    }
 }
 
-/// `currentWorkspace`: the selected workspace's id and name, if it still exists.
+/// The id and name of [`WorkspacesState::current_workspace`], if the selection is listed.
 fn current_workspace(vm: &ViewModel) -> Option<(&str, &str)> {
-    let id = vm.workspaces.selected_id.as_deref()?;
     vm.workspaces
-        .workspaces
-        .iter()
-        .find(|w| w.id == id)
+        .current_workspace()
         .map(|w| (w.id.as_str(), w.name.as_str()))
 }
 
 /// The bottom safe area the deck sits above. A desktop window has none, so the deck is
 /// placed as on the device the size class stands for, like the tab bar.
-pub fn bottom_safe_area(size_class: SizeClass) -> f32 {
+fn bottom_safe_area(size_class: SizeClass) -> f32 {
     tab_bar::device_bottom_inset(size_class)
 }
 
@@ -315,8 +307,8 @@ fn header(
         None => {}
     }
 
-    if let Some(error) = vm.active.view.surface_action_error.clone() {
-        let (marker, text) = error_galleys(ui, &error, right - left);
+    if let Some(error) = &vm.active.view.surface_action_error {
+        let (marker, text) = error_galleys(ui, error, right - left);
         let top = chips.bottom() + HEADER_STACK_SPACING;
         let height = marker.size().y.max(text.size().y);
         let rect = Rect::from_min_max(pos2(left, top), pos2(right, top + height));
@@ -329,7 +321,7 @@ fn header(
         );
         let response = ui.interact(rect, Id::unique("SurfaceActionError"), Sense::hover());
         widgets::accessibility_identifier(&response, "SurfaceActionError");
-        widgets::describe(&response, Role::Label, &error, true);
+        widgets::describe(&response, Role::Label, error, true);
     }
     event
 }
@@ -347,16 +339,12 @@ enum PillEvent {
 /// battery badge, and a `×` that also goes back.
 fn workspace_pill(ui: &mut Ui, vm: &ViewModel, rect: Rect) -> Option<PillEvent> {
     let painter = ui.painter();
-    painter.rect_filled(
+    widgets::paint_bordered(
+        painter,
         rect,
         theme::radius(theme::KEYCAP_RADIUS),
         theme::SURFACE_SUNKEN,
-    );
-    painter.rect_stroke(
-        rect,
-        theme::radius(theme::KEYCAP_RADIUS),
-        theme::hairline(theme::DIVIDER),
-        StrokeKind::Inside,
+        theme::DIVIDER,
     );
     let demo = vm.settings.demo_mode;
     let inner = rect.shrink2(vec2(12.0, 0.0));
@@ -478,12 +466,12 @@ fn battery_badge(ui: &Ui, rect: Rect, battery: &HostBatteryState) -> egui::Respo
     };
     let corner = CornerRadius::same(theme::STEP_RADIUS);
     let painter = ui.painter();
-    painter.rect_filled(rect, corner, theme::BATTERY_BADGE_FILL);
-    painter.rect_stroke(
+    widgets::paint_bordered(
+        painter,
         rect,
         corner,
-        theme::hairline(theme::DIVIDER),
-        StrokeKind::Inside,
+        theme::BATTERY_BADGE_FILL,
+        theme::DIVIDER,
     );
     let icon = match battery.icon() {
         BatteryIcon::Bolt => Icon::Battery100Bolt,
@@ -515,13 +503,7 @@ fn artifact_placeholder(ui: &Ui, rect: Rect) {
     let response = ui.interact(rect, Id::unique("TerminalFilesButton"), Sense::hover());
     let corner = CornerRadius::same(theme::KEYCAP_RADIUS);
     let painter = ui.painter();
-    painter.rect_filled(rect, corner, theme::SURFACE_RAISED);
-    painter.rect_stroke(
-        rect,
-        corner,
-        theme::hairline(theme::DIVIDER),
-        StrokeKind::Inside,
-    );
+    widgets::paint_bordered(painter, rect, corner, theme::SURFACE_RAISED, theme::DIVIDER);
     icons::paint(
         painter,
         Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
@@ -617,25 +599,17 @@ fn surface_chip(
     let fade = |c: Color32| c.gamma_multiply(opacity);
     let corner = CornerRadius::same(theme::STEP_RADIUS);
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        corner,
-        fade(if selected {
-            theme::SURFACE_RAISED
-        } else {
-            theme::SURFACE_SUNKEN
-        }),
-    );
-    painter.rect_stroke(
-        rect,
-        corner,
-        theme::hairline(fade(if selected {
-            theme::ACCENT_GREEN
-        } else {
-            theme::DIVIDER
-        })),
-        StrokeKind::Inside,
-    );
+    let fill = if selected {
+        theme::SURFACE_RAISED
+    } else {
+        theme::SURFACE_SUNKEN
+    };
+    let border = if selected {
+        theme::ACCENT_GREEN
+    } else {
+        theme::DIVIDER
+    };
+    widgets::paint_bordered(painter, rect, corner, fade(fill), fade(border));
     let fg = if selected {
         theme::ACCENT_GREEN
     } else {
@@ -709,12 +683,12 @@ fn new_surface_chip(ui: &mut Ui, busy: bool) -> bool {
     };
     let corner = CornerRadius::same(theme::STEP_RADIUS);
     let painter = ui.painter();
-    painter.rect_filled(rect, corner, theme::SURFACE_SUNKEN);
-    painter.rect_stroke(
+    widgets::paint_bordered(
+        painter,
         rect,
         corner,
-        theme::hairline(theme::ACCENT_GREEN_BORDER),
-        StrokeKind::Inside,
+        theme::SURFACE_SUNKEN,
+        theme::ACCENT_GREEN_BORDER,
     );
     let glyph_rect = Rect::from_min_size(
         pos2(rect.left() + 10.0, rect.center().y - glyph / 2.0),
