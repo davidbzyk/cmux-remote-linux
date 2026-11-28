@@ -196,11 +196,11 @@ async fn settle() {
 
 impl Fixture {
     async fn connect_live(&self) -> Arc<crate::ws::tests::FakeConnection> {
-        self.app.bootstrap().await.unwrap();
+        within("bootstrap", self.app.bootstrap()).await.unwrap();
         eventually("the socket", || self.factory.connection_count() == 1).await;
         let connection = self.factory.connection(0);
         tokio::spawn(play_relay(connection.clone()));
-        connection.emit_open().await;
+        within("open event", connection.emit_open()).await;
         eventually("connected", || {
             self.app.connection() == ConnectionState::Connected
         })
@@ -255,14 +255,14 @@ fn messages_and_close_codes_follow_swift() {
 #[tokio::test]
 async fn bootstrap_refuses_a_missing_or_non_tailscale_host() {
     let missing = fixture(options("", false));
-    missing.app.bootstrap().await.unwrap();
+    within("bootstrap", missing.app.bootstrap()).await.unwrap();
     assert_eq!(
         missing.app.connection(),
         ConnectionState::Error("Enter the Mac Tailscale address in Settings.".into())
     );
 
     let public = fixture(options("example.com", false));
-    public.app.bootstrap().await.unwrap();
+    within("bootstrap", public.app.bootstrap()).await.unwrap();
     assert_eq!(
         public.app.connection(),
         ConnectionState::Error(DISALLOWED_HOST_MESSAGE.into())
@@ -295,7 +295,7 @@ async fn live_bootstrap_pairs_swaps_stores_and_connects_once() {
         .collect();
     assert_eq!(paths, ["/v1/devices/me/register"]);
 
-    fixture.app.bootstrap().await.unwrap();
+    within("bootstrap", fixture.app.bootstrap()).await.unwrap();
     assert_eq!(fixture.factory.connection_count(), 1, "bootstrap runs once");
 }
 
@@ -304,7 +304,7 @@ async fn pairing_removed_close_shows_the_unpair_message() {
     let fixture = fixture(options(HOST, false));
     let connection = fixture.connect_live().await;
 
-    connection.emit_close(CLOSE_PAIRING_REMOVED).await;
+    within("close event", connection.emit_close(CLOSE_PAIRING_REMOVED)).await;
 
     eventually("the banner", || {
         matches!(fixture.app.connection(), ConnectionState::Error(_))
@@ -534,7 +534,7 @@ async fn reconnect_closes_the_old_socket_and_opens_a_new_one() {
     let fixture = fixture(options(HOST, false));
     let first = fixture.connect_live().await;
 
-    fixture.app.reconnect().await.unwrap();
+    within("reconnect", fixture.app.reconnect()).await.unwrap();
 
     assert!(first.is_cancelled());
     eventually("the new socket", || fixture.factory.connection_count() == 2).await;
@@ -564,7 +564,10 @@ async fn test_notification_raises_a_banner_and_round_trips() {
     let result = fixture.app.trigger_test_notification();
 
     assert!(result.local_banner_requested);
-    result.round_trip.unwrap().await.unwrap().unwrap();
+    within("round trip", result.round_trip.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(*banners.lock().unwrap(), ["cmux test notification"]);
     let items = fixture.app.stores().notifications.snapshot().items;
     assert_eq!(items[0].workspace_id, "w1");
@@ -597,7 +600,7 @@ async fn test_notification_offline_stays_in_the_inbox_when_banners_are_off() {
 async fn demo_bootstrap_fills_the_stores_then_the_inbox() {
     let fixture = fixture(options("", true));
 
-    fixture.app.bootstrap().await.unwrap();
+    within("bootstrap", fixture.app.bootstrap()).await.unwrap();
 
     let stores = fixture.app.stores();
     assert_eq!(stores.workspace.snapshot().workspaces.len(), 7);
@@ -607,7 +610,11 @@ async fn demo_bootstrap_fills_the_stores_then_the_inbox() {
     assert_eq!(inbox.len(), 1, "the agent alert from the workspace list");
     assert_eq!(inbox[0].title, "Claude Code needs input");
 
-    stores.surface.subscribe("WS-DEMO-1", "SF-DEMO-1A").await;
+    within(
+        "subscribe",
+        stores.surface.subscribe("WS-DEMO-1", "SF-DEMO-1A"),
+    )
+    .await;
     assert_eq!(
         stores.surface.read(|s| s.screen.rows[0].clone()),
         "$ claude code"
@@ -641,7 +648,7 @@ async fn credential_status_reports_the_auto_store_backend_once_chosen() {
     );
     assert_eq!(app.credential_status(), None, "nothing chosen yet");
 
-    store.resolve_backend().await;
+    within("backend", store.resolve_backend()).await;
     let status = app.credential_status().unwrap();
     assert_eq!(status.backend, crate::credentials::CredentialBackend::File);
     assert!(status.fallback_reason.unwrap().contains("no bus"));

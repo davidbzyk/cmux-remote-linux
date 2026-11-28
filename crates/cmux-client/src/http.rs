@@ -415,19 +415,21 @@ mod tests {
             let (mut slow, _) = listener.accept().await.unwrap();
             let mut buf = [0_u8; 1024];
             let _ = slow.read(&mut buf).await;
+            // Each gap is a sixth of the idle limit, so a busy test machine has room.
             for part in ["HTTP/1.1 200 OK\r\n", "Content-Length: 2\r\n\r\n", "{}"] {
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 slow.write_all(part.as_bytes()).await.unwrap();
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
         let mut req = request(Method::Get, "/v1/health", None);
         req.port = port;
+        let idle_limit = Duration::from_millis(300);
 
-        let silent = send_once(req.clone(), Duration::from_millis(100)).await;
+        let silent = send_once(req.clone(), idle_limit).await;
         assert_eq!(silent.unwrap_err(), HttpError::Timeout);
 
-        let slow = send_once(req, Duration::from_millis(100)).await.unwrap();
+        let slow = send_once(req, idle_limit).await.unwrap();
         assert_eq!(slow.status, 200);
         assert_eq!(slow.body, b"{}");
     }

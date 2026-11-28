@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cmux_proto::{
     CursorPos, DiffOp, EventCategory, EventFrame, Key, KeyModifier, NotificationRecord, PushFrame,
-    ScreenChecksum, ScreenDiff, ScreenFull, hasher,
+    ScreenChecksum, ScreenDiff, ScreenFull,
 };
 use serde_json::{Value, json};
 
@@ -723,7 +723,7 @@ async fn mismatch_triggers_full_request() {
     assert_eq!(store.snapshot().rev, 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn matching_checksum_uses_raw_ansi_rows_and_avoids_full_request() {
     let rpc = Arc::new(StubRpc::new());
     let store = surface_store(rpc.clone());
@@ -742,18 +742,19 @@ async fn matching_checksum_uses_raw_ansi_rows_and_avoids_full_request() {
         cursor,
     }));
 
-    let hash = hasher::hash_parts(&raw, cursor.x, cursor.y);
+    // The checksum of these raw rows and cursor (1, 0), computed with Python's hashlib; the
+    // same vector is pinned in cmux-proto's hasher tests.
     store.ingest(&PushFrame::ScreenChecksum(ScreenChecksum {
         surface_id: "s".into(),
         rev: 2,
-        hash,
+        hash: "7326c9e46608aab3".into(),
     }));
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!has_call(&rpc.calls(), "surface.read_text", &[]));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn checksum_for_another_surface_is_ignored() {
     let rpc = Arc::new(StubRpc::new());
     let store = surface_store(rpc.clone());
@@ -763,20 +764,20 @@ async fn checksum_for_another_surface_is_ignored() {
         rev: 1,
         hash: "deadbeef00000000".into(),
     }));
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(rpc.calls().is_empty());
 }
 
 // MARK: Linux additions, safety guards and Swift bug fixes
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn malformed_screen_frame_reads_the_subscribed_surface_again() {
     let rpc = Arc::new(StubRpc::new());
     let store = surface_store(rpc.clone());
     store.set_selection(Some("w"), Some("s"));
 
     store.resync_after_malformed_frame(Some("other"));
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
         rpc.calls().is_empty(),
         "a frame for another surface is ignored"
@@ -1203,15 +1204,16 @@ fn notification_store_unread_count_drops_when_workspace_seen() {
 
 #[test]
 fn evicting_an_old_duplicate_keeps_the_newer_copy_read_and_seen() {
-    // Swift bug fixed: Swift forgets the id of every evicted record, even when a newer
-    // record with the same id is still in the inbox.
+    // Swift bug fixed (NotificationStore.swift:25-31): evicting a record forgets its id in
+    // `seenIds` and `readIds` even when a newer record with the same id is still in the
+    // inbox, so that copy turns unread again and the next duplicate raises a second banner.
     let store = notification_store();
     let fired = collect_banners(&store);
     store.append(
         record("dup", "w", 0),
         NotificationDeliveryPolicy::UserInputRequired,
     );
-    for i in 1..NOTIFICATION_LIMIT {
+    for i in 1..NOTIFICATION_LIMIT - 1 {
         store.append(
             record(&format!("n{i}"), "w", 1),
             NotificationDeliveryPolicy::InboxOnly,
@@ -1221,8 +1223,14 @@ fn evicting_an_old_duplicate_keeps_the_newer_copy_read_and_seen() {
         record("dup", "w", 2),
         NotificationDeliveryPolicy::UserInputRequired,
     );
+    assert_eq!(
+        store.snapshot().items.len(),
+        NOTIFICATION_LIMIT,
+        "nothing evicted yet"
+    );
     store.mark_all_read();
-    // One more evicts the oldest record, the first "dup".
+
+    // One more record evicts the oldest, the first "dup", after everything was read.
     store.append(
         record("last", "w", 3),
         NotificationDeliveryPolicy::InboxOnly,
@@ -1230,7 +1238,10 @@ fn evicting_an_old_duplicate_keeps_the_newer_copy_read_and_seen() {
 
     let state = store.snapshot();
     assert_eq!(state.items.iter().filter(|r| r.id == "dup").count(), 1);
-    assert_eq!(state.unread_count, 1, "only the new record is unread");
+    assert_eq!(
+        state.unread_count, 1,
+        "only \"last\" is unread; the kept \"dup\" stays read"
+    );
     store.append(
         record("dup", "w", 4),
         NotificationDeliveryPolicy::UserInputRequired,

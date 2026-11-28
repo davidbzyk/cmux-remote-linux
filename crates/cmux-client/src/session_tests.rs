@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::stores::ConnectionState;
-use crate::test_support::{ScriptedPreparer, eventually};
+use crate::test_support::{ScriptedPreparer, SleepGate, eventually, within};
 use crate::ws::tests::{FakeConnection, FakeFactory};
 
 #[tokio::test]
@@ -72,6 +72,15 @@ struct Harness {
 
 impl Harness {
     fn new(preparer: ScriptedPreparer, liveness: Option<Duration>, rpc_timeout: Duration) -> Self {
+        Self::with(preparer, liveness, rpc_timeout, |_| {})
+    }
+
+    fn with(
+        preparer: ScriptedPreparer,
+        liveness: Option<Duration>,
+        rpc_timeout: Duration,
+        adjust: impl FnOnce(&mut SessionConfig),
+    ) -> Self {
         let factory = FakeFactory::new();
         let notifications = NotificationStore::new(ChangeNotifier::none());
         let mut config = SessionConfig::new(
@@ -87,6 +96,7 @@ impl Harness {
         config.reconnect_delay = Arc::new(|_| Box::pin(async {}));
         config.rpc_timeout = rpc_timeout;
         config.liveness_interval = liveness;
+        adjust(&mut config);
         Self {
             factory,
             session: LiveRelaySession::new(config),
@@ -130,7 +140,7 @@ impl Harness {
         eventually("the connection", || self.factory.connection_count() > index).await;
         let connection = self.factory.connection(index);
         tokio::spawn(play_relay(connection.clone()));
-        connection.emit_open().await;
+        within("open event", connection.emit_open()).await;
         connection
     }
 }
@@ -205,7 +215,7 @@ async fn connect_opens_with_bearer_and_runs_the_open_sequence_in_order() {
         ["workspace.list", "surface.list", "host.battery"]
     );
     assert!(harness.session.rpc().is_some());
-    harness.session.close().await;
+    within("close", harness.session.close()).await;
 }
 
 #[tokio::test]
@@ -232,7 +242,7 @@ async fn preflight_close_codes_reach_on_closed() {
     harness.connect();
     let connection = harness.open(0).await;
 
-    connection.emit_close(1006).await;
+    within("close event", connection.emit_close(1006)).await;
 
     eventually("the preflight close", || {
         harness.events().contains(&"closed 4401".to_owned())
@@ -247,7 +257,7 @@ async fn preflight_close_codes_reach_on_closed() {
         1,
         "no reconnect after 4401"
     );
-    harness.session.close().await;
+    within("close", harness.session.close()).await;
 }
 
 #[tokio::test]
@@ -262,7 +272,7 @@ async fn retryable_reconnect_preflight_reports_a_five_second_wait() {
     harness.connect();
     let connection = harness.open(0).await;
 
-    connection.emit_close(1006).await;
+    within("close event", connection.emit_close(1006)).await;
 
     eventually("the replacement", || {
         harness.factory.connection_count() == 2
@@ -272,10 +282,10 @@ async fn retryable_reconnect_preflight_reports_a_five_second_wait() {
         harness.events(),
         ["stores-ready", "closed 1006", "waiting 5"]
     );
-    harness.session.close().await;
+    within("close", harness.session.close()).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn close_cancels_the_socket_and_ignores_later_callbacks() {
     let harness = Harness::new(
         ScriptedPreparer::new(vec![Ok(credentials())]),
@@ -285,12 +295,12 @@ async fn close_cancels_the_socket_and_ignores_later_callbacks() {
     harness.connect();
     let connection = harness.open(0).await;
 
-    harness.session.close().await;
+    within("close", harness.session.close()).await;
 
     assert!(connection.is_cancelled());
     assert!(harness.session.rpc().is_none());
-    connection.emit_close(1006).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    within("close event", connection.emit_close(1006)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(harness.events(), ["stores-ready"]);
 }
 
@@ -304,7 +314,7 @@ async fn cmux_reset_resubscribes_the_selected_surface() {
     harness.connect();
     let connection = harness.open(0).await;
     let stores = harness.stores();
-    stores.surface.subscribe("w1", "s1").await;
+    within("subscribe", stores.surface.subscribe("w1", "s1")).await;
     let subscribes = |c: &FakeConnection| {
         methods(c)
             .iter()
@@ -321,7 +331,83 @@ async fn cmux_reset_resubscribes_the_selected_surface() {
     connection.deliver(serde_json::to_string(&reset).unwrap());
 
     eventually("the resubscribe", || subscribes(&connection) == 2).await;
-    harness.session.close().await;
+    within("close", harness.session.close()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cmux_reset_from_another_category_does_not_resubscribe() {
+    let harness = Harness::new(
+        ScriptedPreparer::new(vec![Ok(credentials())]),
+        None,
+        Duration::from_secs(5),
+    );
+    harness.connect();
+    let connection = harness.open(0).await;
+    within("subscribe", harness.stores().surface.subscribe("w1", "s1")).await;
+    let subscribes = |c: &FakeConnection| {
+        methods(c)
+            .iter()
+            .filter(|m| *m == "surface.subscribe")
+            .count()
+    };
+    let reset = |category| {
+        let frame = PushFrame::Event(EventFrame {
+            category,
+            name: "cmux.reset".into(),
+            payload: Value::Null,
+        });
+        serde_json::to_string(&frame).unwrap()
+    };
+
+    for category in [
+        EventCategory::Workspace,
+        EventCategory::Agent,
+        EventCategory::Unknown,
+    ] {
+        connection.deliver(reset(category));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        subscribes(&connection),
+        1,
+        "only a system cmux.reset resubscribes"
+    );
+
+    connection.deliver(reset(EventCategory::System));
+    eventually("the resubscribe", || subscribes(&connection) == 2).await;
+    within("close", harness.session.close()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_resubscribes_before_refreshing_workspaces_and_battery() {
+    let harness = Harness::new(
+        ScriptedPreparer::new(vec![Ok(credentials())]),
+        None,
+        Duration::from_secs(5),
+    );
+    harness.connect();
+    let first = harness.open(0).await;
+    within("subscribe", harness.stores().surface.subscribe("w1", "s1")).await;
+
+    within("close event", first.emit_close(1006)).await;
+    let second = harness.open(1).await;
+    let battery = "host.battery".to_owned();
+    eventually("the open sequence", || methods(&second).contains(&battery)).await;
+
+    let open_steps: Vec<String> = methods(&second)
+        .into_iter()
+        .filter(|m| ["surface.subscribe", "workspace.list", "host.battery"].contains(&m.as_str()))
+        .collect();
+    assert_eq!(
+        open_steps,
+        ["surface.subscribe", "workspace.list", "host.battery"]
+    );
+    assert_eq!(
+        methods(&second).first().map(String::as_str),
+        Some("surface.subscribe"),
+        "the resubscribe is the first request after the hello"
+    );
+    within("close", harness.session.close()).await;
 }
 
 #[tokio::test]
@@ -334,7 +420,7 @@ async fn malformed_screen_frame_reads_the_screen_again() {
     harness.connect();
     let connection = harness.open(0).await;
     let stores = harness.stores();
-    stores.surface.subscribe("w1", "s1").await;
+    within("subscribe", stores.surface.subscribe("w1", "s1")).await;
     let reads = |c: &FakeConnection| {
         methods(c)
             .iter()
@@ -346,15 +432,15 @@ async fn malformed_screen_frame_reads_the_screen_again() {
     connection.deliver(r#"{"type":"screen.full","surface_id":"s1","rev":"not a number"}"#);
 
     eventually("the read", || reads(&connection) == before + 1).await;
-    harness.session.close().await;
+    within("close", harness.session.close()).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timed_out_liveness_probe_forces_one_reconnect() {
     let harness = Harness::new(
         ScriptedPreparer::new(vec![Ok(credentials())]),
-        Some(Duration::from_millis(30)),
-        Duration::from_millis(50),
+        Some(Duration::from_secs(2)),
+        Duration::from_secs(1),
     );
     harness.connect();
     let connection = harness.open(0).await;
@@ -367,15 +453,15 @@ async fn timed_out_liveness_probe_forces_one_reconnect() {
     assert!(connection.is_cancelled());
     assert!(methods(&connection).contains(&LIVENESS_METHOD.to_owned()));
     assert_eq!(harness.events(), ["stores-ready", "closed 1006"]);
-    harness.session.close().await;
+    within("close", harness.session.close()).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn answered_liveness_probe_keeps_the_socket() {
     let harness = Harness::new(
         ScriptedPreparer::new(vec![Ok(credentials())]),
-        Some(Duration::from_millis(20)),
-        Duration::from_millis(200),
+        Some(Duration::from_secs(2)),
+        Duration::from_secs(10),
     );
     harness.connect();
     eventually("the connection", || harness.factory.connection_count() == 1).await;
@@ -392,14 +478,49 @@ async fn answered_liveness_probe_keeps_the_socket() {
             }
         }
     });
-    connection.emit_open().await;
+    within("open event", connection.emit_open()).await;
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let probes = methods(&connection)
+        .iter()
+        .filter(|m| *m == LIVENESS_METHOD)
+        .count();
+    assert!(probes >= 5, "{probes} probes");
     assert_eq!(
         harness.factory.connection_count(),
         1,
         "an error answer proves liveness"
     );
     assert!(!connection.is_cancelled());
-    harness.session.close().await;
+    within("close", harness.session.close()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_liveness_probe_is_skipped_while_the_socket_is_closed() {
+    let gate = SleepGate::new();
+    let harness = Harness::with(
+        ScriptedPreparer::new(vec![Ok(credentials())]),
+        Some(Duration::from_secs(2)),
+        Duration::from_secs(30),
+        |config| config.reconnect_delay = gate.sleep_fn(),
+    );
+    harness.connect();
+    let first = harness.open(0).await;
+    let battery = "host.battery".to_owned();
+    eventually("the open sequence", || methods(&first).contains(&battery)).await;
+
+    within("close event", first.emit_close(1006)).await;
+    gate.next_wait().await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    gate.release();
+    let second = harness.open(1).await;
+    eventually("the open sequence", || methods(&second).contains(&battery)).await;
+
+    let probe = LIVENESS_METHOD.to_owned();
+    assert!(!methods(&first).contains(&probe));
+    assert!(
+        !methods(&second).contains(&probe),
+        "no probe was queued while the socket was closed"
+    );
+    within("close", harness.session.close()).await;
 }
