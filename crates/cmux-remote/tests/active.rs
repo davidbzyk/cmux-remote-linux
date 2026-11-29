@@ -637,7 +637,7 @@ fn live_keys_are_each_sent_once() {
     );
 }
 
-/// A Swift bug fixed, for Dave to confirm: iOS keeps Hangul in the LIVE field and never
+/// A Swift bug fixed, found by reading the source and not confirmed on a device: iOS keeps Hangul in the LIVE field and never
 /// sends it (`shouldUseLocalEditing`, `WorkspaceView.swift:1370-1386`). Here the desktop input
 /// method composes it, and LIVE sends what it commits.
 #[test]
