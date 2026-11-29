@@ -128,7 +128,7 @@ A response is a success when `ok` is absent or `true` and there is no `error`.
 | `surface.subscribe` | `{"workspace_id","surface_id","fps","lines"}` | `{}`; the relay then pushes `screen.full`. The clients send `fps: 15` and `lines: 120`, as iOS does; relay 1.1.4 ignores `fps`, and `lines` defaults to 200 |
 | `surface.unsubscribe` | `{"surface_id"}` | `{}` |
 | `surface.read_text` | `{"workspace_id","surface_id","lines"}` | `{}`; the relay pushes an authoritative `screen.full`. Relay 1.1.4 reads only `surface_id`; the clients also send `workspace_id` and `lines` (the screen's row count, at least 120), as iOS does |
-| `surface.read_history` | `{"workspace_id","surface_id","lines"}` | `{"surface_id","rows","cols","scrollback_rows"?,"truncated"}`, rows oldest first; plain text with no `scrollback_rows` when cmux's reply has no render grid. **Relay fork only** ([`davidbzyk/cmux-remote` PR #1](https://github.com/davidbzyk/cmux-remote/pull/1)); relay 1.1.4 answers `method_not_found`. `lines` is clamped to 1 to 2000, default 2000. See `crates/cmux-proto/src/history.rs` and `docs/specs/0008-terminal-history.md` |
+| `surface.read_history` | `{"workspace_id","surface_id","lines"}` | `{"surface_id","rows","cols","scrollback_rows"?,"truncated"}`, rows oldest first; plain text with no `scrollback_rows` when cmux's reply has no render grid. **Relay fork only** (not yet published); relay 1.1.4 answers `method_not_found`. `lines` is clamped to 1 to 2000, default 2000. See `crates/cmux-proto/src/history.rs` and `docs/specs/0008-terminal-history.md` |
 | `file.upload.begin/chunk/commit/cancel` | see `crates/cmux-proto/src/upload.rs` | |
 | `terminal.artifact.scan/stat/fetch/thumbnail` | see `crates/cmux-proto/src/artifact.rs` | |
 

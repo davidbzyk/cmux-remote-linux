@@ -4,9 +4,8 @@
   mirrors, the screen plus a little; on a desktop people expect to scroll up through output
   that has already gone by.
 - **Swift source** (upstream commit `87bf21f`): none. This is a desktop addition. The relay
-  method it uses, `surface.read_history`, exists only on the relay fork
-  ([`davidbzyk/cmux-remote` PR #1](https://github.com/davidbzyk/cmux-remote/pull/1), merged as
-  `c5d1547`). Stock relay 1.1.4 does not have it. The parts that do follow Swift:
+  method it uses, `surface.read_history`, exists only on a relay fork that is not yet
+  published. Stock relay 1.1.4 does not have it, so history stays off there. The parts that do follow Swift:
   - `ios/CmuxRemote/Stores/RemoteFileFeatureCoordinator.swift:43-54`: capabilities come from
     `host.capabilities`, and an answer that comes back after the socket changed is dropped
     (Swift's `hostGeneration` check). Swift reads any failed call, a lost connection included,
