@@ -164,9 +164,6 @@ Everything in this list is planned. Milestones are in the [Roadmap](#roadmap).
 
 ## Quickstart
 
-> The app cannot pair or show terminals yet. Steps 1 to 3 work today. Step 4 describes the
-> intended flow.
-
 ### 1. Check the Mac
 
 On the Mac:
@@ -201,19 +198,38 @@ cargo build --release
 ./target/release/cmux-remote
 ```
 
-rustup installs the pinned toolchain on the first build. At this stage the binary prints
-its version and exits.
+rustup installs the pinned toolchain on the first build. To look around without a Mac, run
+`./target/release/cmux-remote --demo`.
 
-### 4. Pair this computer (planned)
+### 4. Point the app at your Mac
 
-When the app shell lands (M3), pairing will work like this:
+On first launch the app does not know where your Mac is. The Workspaces tab shows
+`[ no workspaces ]` with a red "needs attention" dot until you set a host. Do one of these:
 
-1. Enter the Mac's Tailscale IP or full MagicDNS name (`my-mac.<tailnet>.ts.net`) and port
-   `4399` in Settings.
-2. The app sends `POST /v1/devices/me/register` with no body. The relay identifies the
+- In **Settings**, under Mac connection, enter the Mac's full MagicDNS name
+  (`my-mac.<tailnet>.ts.net`) or its `100.x.y.z` Tailscale IP, keep port `4399`, and select
+  **Save and Reconnect**.
+- Or write `~/.config/cmux-remote/config.toml` yourself, then start the app (it reads the file
+  once, at startup):
+
+  ```toml
+  host = "my-mac.<tailnet>.ts.net"
+  port = 4399
+  ```
+
+The MagicDNS name is the better choice: it keeps working if the Mac's Tailscale IP changes.
+The app does not read `~/.ssh/config`, because it talks HTTP and WebSocket to the relay, not
+SSH. If you already have a `Host` alias for the Mac there, copy its `HostName` value into
+`host`. On another Linux PC, copy the same file over; that PC pairs with its own token.
+
+### 5. Pairing
+
+Once the host is set, the app pairs on its own:
+
+1. The app sends `POST /v1/devices/me/register` with no body. The relay identifies the
    caller with Tailscale whois and returns a bearer token bound to this computer's
    Tailscale node key.
-3. The app stores the token in the Secret Service.
+2. The app stores the token in the Secret Service.
 
 A computer on the same Tailscale login as the Mac pairs automatically. A different login
 needs an extra step on the Mac: add the login to `allow_login` in
@@ -225,24 +241,24 @@ Each device gets its own bearer token. Revoke one on the Mac with:
 ~/.cmuxremote/bin/cmux-relay devices revoke <id>
 ```
 
-On the Linux side, Unpair calls `DELETE /v1/devices/me` on the relay and removes the stored
+On the Linux side, **Unpair this device** in Settings calls `DELETE /v1/devices/me` on the relay and removes the stored
 credentials.
 
 ---
 
 ## Configuration
 
-### Linux app (planned)
+### Linux app
 
 | What | Where |
 |---|---|
 | Relay host and port, preferences | `$XDG_CONFIG_HOME/cmux-remote/config.toml` |
-| Bearer token and device id | Secret Service, through the `keyring` crate |
-| Fallback for the token and device id | A `0600` file in `$XDG_STATE_HOME/cmux-remote/` |
-| Cache | `$XDG_CACHE_HOME/cmux-remote/` |
+| Bearer token and device id | Secret Service (GNOME Keyring, KWallet) over D-Bus |
+| Fallback for the token and device id | `$XDG_STATE_HOME/cmux-remote/credentials.json`, mode `0600` |
 
-The XDG variables default to `~/.config`, `~/.local/state`, and `~/.cache` when unset.
-Credentials are wiped when you change the relay host.
+The XDG variables default to `~/.config` and `~/.local/state` when unset. Settings writes
+`config.toml` for you; the keys are `host`, `port`, `demo_mode`, and
+`local_notifications_enabled`. Credentials are wiped when you change the relay host.
 
 ### Mac relay
 
