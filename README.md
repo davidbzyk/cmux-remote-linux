@@ -20,6 +20,10 @@ It targets Arch Linux (including Omarchy, with Hyprland on Wayland) and Ubuntu (
 
 This is a community project. It is **not** built or endorsed by Manaflow, the makers of cmux.
 
+![The WORKSPACES tab, listing the cmux workspaces on the Mac with their surface counts](docs/screenshots/workspaces.png)
+
+![The ACTIVE tab, showing one cmux terminal with its surface tabs, command bar, and key row](docs/screenshots/active-terminal.jpg)
+
 ---
 
 ## Status
