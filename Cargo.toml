@@ -37,7 +37,7 @@ log = "0.4.35"
 # GUI (crates/cmux-remote). egui's bundled fonts are off: the app ships its own fonts and
 # finds missing glyphs (Korean, CJK, emoji) through the system font fallback. Verified on
 # Ubuntu by the ignored test in crates/cmux-remote/tests/fonts.rs; other systems not verified.
-eframe = { version = "0.37.0", default-features = false, features = [
+eframe = { version = "0.38.0", default-features = false, features = [
     "accesskit",
     "clipboard",
     "system_fonts",
