@@ -47,7 +47,7 @@ eframe = { version = "0.37.0", default-features = false, features = [
 ] }
 egui_kittest = { version = "0.37.0", features = ["eframe", "snapshot", "wgpu"] }
 # Dev only: the system font fallback eframe installs, for the test in tests/fonts.rs.
-egui_system_font_provider = "0.37.0"
+egui_system_font_provider = "0.38.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
