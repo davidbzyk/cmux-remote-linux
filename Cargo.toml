@@ -45,7 +45,7 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "wgpu",
     "x11",
 ] }
-egui_kittest = { version = "0.37.0", features = ["eframe", "snapshot", "wgpu"] }
+egui_kittest = { version = "0.38.0", features = ["eframe", "snapshot", "wgpu"] }
 # Dev only: the system font fallback eframe installs, for the test in tests/fonts.rs.
 egui_system_font_provider = "0.37.0"
 
